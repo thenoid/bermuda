@@ -17,7 +17,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import floor_registry as fr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, MockEntityPlatform
 
 from custom_components.bermuda import sensor
 from custom_components.bermuda.const import (
@@ -91,12 +91,22 @@ def _entry(coordinator):
 
 def _entity(hass, device) -> sensor.BermudaSensorPosition:
     coordinator = _coordinator(hass, {DEVICE_ADDRESS: device})
-    return sensor.BermudaSensorPosition(coordinator, _entry(coordinator), DEVICE_ADDRESS)
+    entity = sensor.BermudaSensorPosition(coordinator, _entry(coordinator), DEVICE_ADDRESS)
+    # Not added to hass: count the state writes a coordinator update asks for instead.
+    entity.writes = 0
+
+    def write_ha_state():
+        entity.writes += 1
+
+    entity.async_write_ha_state = write_ha_state
+    return entity
 
 
 def _published(entity):
-    """Run one rate-limit step (as a coordinator update does) and return (state, attributes)."""
-    entity._position_ratelimit()
+    """Run one coordinator update (the production path) and return (state, attributes)."""
+    writes = entity.writes
+    entity._handle_coordinator_update()
+    assert entity.writes == writes + 1
     return entity.native_value, entity.extra_state_attributes
 
 
@@ -364,3 +374,54 @@ async def test_disabling_trilat_and_reloading_removes_position_entities(hass: Ho
     assert entry.state == ConfigEntryState.LOADED
     assert registry.async_get(position.entity_id) is None
     assert registry.async_get(other.entity_id) is not None  # other entities are left alone
+
+
+async def test_coordinator_updates_reach_the_state_machine(hass: HomeAssistant, clock):
+    """Drive a real added entity through coordinator updates and read what HA publishes."""
+    device = _device(is_scanner=False, address=DEVICE_ADDRESS, address_type=None)
+    coordinator = _coordinator(hass, {DEVICE_ADDRESS: device})
+    coordinator.last_update_success = True
+    coordinator.async_add_listener = lambda update_callback, context=None: lambda: None
+    entity = sensor.BermudaSensorPosition(coordinator, _entry(coordinator), DEVICE_ADDRESS)
+    # Pre-create an enabled registry entry, as if the user had enabled the (disabled-by-default) entity.
+    er.async_get(hass).async_get_or_create(
+        "sensor", DOMAIN, f"{DEVICE_ADDRESS}_position", suggested_object_id="test_device_position"
+    )
+    platform = MockEntityPlatform(hass, domain="sensor", platform_name=DOMAIN)
+    await platform.async_add_entities([entity])
+    await hass.async_block_till_done()
+
+    def published():
+        state = hass.states.get(entity.entity_id)
+        assert state is not None
+        return state
+
+    state = published()
+    assert state.state == "1.0"
+    assert state.attributes["x"] == 1.0
+    assert state.attributes["status"] == "ok"
+
+    # A 0.2 m move is inside the deadband: the published state does not change.
+    clock.now = T0 + 1
+    device.position_stamp = clock.now
+    device.position_x = 1.2
+    entity._handle_coordinator_update()
+    await hass.async_block_till_done()
+    assert published().attributes["x"] == 1.0
+
+    # A 1 m move is published on the next coordinator update.
+    clock.now = T0 + 2
+    device.position_stamp = clock.now
+    device.position_x = 2.0
+    entity._handle_coordinator_update()
+    await hass.async_block_till_done()
+    assert published().attributes["x"] == 2.0
+
+    # No new fix for longer than TRILAT_STALE_AFTER: the entity goes stale by itself.
+    clock.now = T0 + 2 + TRILAT_STALE_AFTER + 1
+    entity._handle_coordinator_update()
+    await hass.async_block_till_done()
+    state = published()
+    assert state.state == "unknown"
+    assert state.attributes["status"] == "stale"
+    assert state.attributes["x"] is None
