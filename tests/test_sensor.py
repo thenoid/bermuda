@@ -118,3 +118,48 @@ async def test_one_unresolved_scanner_does_not_block_the_others(hass: HomeAssist
     # skipped, not blocking, so exactly one Range + one RangeRaw exist.
     assert len(scanner_entities) == 2
     assert all(e._scanner.address == ready_scanner.address for e in scanner_entities)
+
+
+def _scanner_range_entity(hass, adverts):
+    """Build a real BermudaSensorScannerRange against fake device/scanner objects."""
+    scanner_address = "11:22:33:44:55:66"
+    scanner_device = SimpleNamespace(
+        name="Kitchen Proxy",
+        unique_id=scanner_address,
+        address=scanner_address,
+        address_wifi_mac=None,
+        area_id="kitchen",
+        area_name="Kitchen",
+    )
+    device = SimpleNamespace(
+        name="Test Device",
+        unique_id=DEVICE_ADDRESS,
+        get_scanner=adverts.get,
+    )
+    devices = {DEVICE_ADDRESS: device, scanner_address: scanner_device}
+    coordinator = _fake_coordinator(hass, devices, [])
+    entry = _fake_entry(coordinator)
+    return sensor.BermudaSensorScannerRange(coordinator, entry, DEVICE_ADDRESS, scanner_address), scanner_address
+
+
+async def test_scanner_range_attributes_populated_when_advert_exists(hass: HomeAssistant):
+    """Regression: the per-scanner distance sensor must expose the scanner's area
+    attributes when the device has an advert for that scanner. Previously the
+    check was `hasattr(devscanner, "source")`, which BermudaAdvert never has, so
+    these attributes were never returned."""
+    advert = SimpleNamespace(rssi_distance=2.5)  # BermudaAdvert stand-in; deliberately no `source`
+    entity, scanner_address = _scanner_range_entity(hass, {"11:22:33:44:55:66": advert})
+
+    assert entity.extra_state_attributes == {
+        "area_id": "kitchen",
+        "area_name": "Kitchen",
+        "area_scanner_mac": scanner_address,
+        "area_scanner_name": "Kitchen Proxy",
+    }
+
+
+async def test_scanner_range_attributes_none_without_advert(hass: HomeAssistant):
+    """If the device has never been seen by that scanner, there are no attributes."""
+    entity, _ = _scanner_range_entity(hass, {})
+
+    assert entity.extra_state_attributes is None
