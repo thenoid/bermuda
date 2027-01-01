@@ -25,9 +25,11 @@ Optional extras, each off by default and each built on the position:
 - **Position history**: an SQLite file or InfluxDB, with a `record_marker`
   action and an offline evaluation script for measuring accuracy.
 
-Two smaller changes affect every user (see [Behaviour changes](#behaviour-changes-for-existing-users)):
-per-scanner RSSI offsets now follow a scanner whose address changes, and the
-Calibration 2 save no longer drops offsets of offline scanners.
+Three smaller changes affect every user (see [Behaviour changes](#behaviour-changes-for-existing-users)):
+per-scanner RSSI offsets now follow a scanner whose address changes, the
+Calibration 2 save no longer drops offsets of offline scanners, and the
+per-scanner distance sensors now carry their `area_id` / `area_name`
+attributes.
 
 ## Why
 
@@ -140,7 +142,7 @@ Home Assistant side:
 | Global Options | `floor_vote` (False) |
 | Trilateration: scanner positions | `trilat_enabled` (False), `scanner_positions` ({}) |
 | Room shapes (Position area) | `room_polygons` ({}) |
-| Position history | `history_backend` ("off"), `history_devices` ([]), `history_retention_days` (7), `history_max_size_mb` (1024), `history_influx_url`, `history_influx_org`, `history_influx_bucket`, `history_influx_token`, `history_influx_verify_ssl` (True) |
+| Position history | `history_backend` ("off"), `history_devices` ([]), `history_retention_days` (7), `history_max_size_mb` (256), `history_influx_url`, `history_influx_org`, `history_influx_bucket`, `history_influx_token`, `history_influx_verify_ssl` (True) |
 | Map output (latitude/longitude) | `geo_enabled` (False), `geo_latitude` / `geo_longitude` (None: HA's home location), `geo_rotation` (0), `geo_y_down` (True), `geo_scale` (1) |
 
 Plus `scanner_identities` ({}), written alongside `rssi_offsets`. All keys are
@@ -185,8 +187,15 @@ These apply whether or not trilateration is enabled:
   them from the scanners that are online: offline scanners keep their
   offsets, a deleted or renamed row no longer raises `KeyError`, and a
   non-numeric value is a form error instead of an exception.
-- **Per-scanner distance sensors** now return their `area_*` attributes. The
-  old `hasattr(advert, "source")` check was always false.
+- **Per-scanner distance sensors** now return their `area_id` and
+  `area_name` attributes. The old `hasattr(advert, "source")` check was
+  always false.
+- **New keys in existing outputs**, empty or `None` while the features are
+  off: the diagnostics download gains `trilateration` and
+  `position_history`, `bermuda.dump_devices` gains each device's
+  `position_*` and floor vote fields (plus each scanner's resolved
+  `rssi_offset`), and the options menu and Global Options gain the new (off)
+  entries.
 - CI: test requirements are re-resolved against HA's
   `package_constraints.txt` (upstream CI failed because a newer habluetooth
   dropped a function the pytest fixtures patch), and the workflow can be run
@@ -219,10 +228,19 @@ These apply whether or not trilateration is enabled:
   through a real `BermudaDevice`.
 - Solver tests cover collinear layouts, too few anchors, saddles, LM falling
   back to the centroid, and bad parameters never raising.
-- The options flow is walked through HA's flow manager. `tests/test_translations.py`
-  checks that every step, field, error, exception, entity translation key and
-  service has text in `en.json`, and that no `en.json` key is left for
-  something that does not exist.
+- The options flow is walked through HA's flow manager.
+  `tests/test_translations.py` checks `en.json` against the code both ways
+  (everything used has text, and no text is left for something that does not
+  exist) for: the options and config flow steps and form fields, as shown by
+  HA's flow manager (and that each step's placeholders are filled); flow error
+  codes and abort reasons read from the source (`errors[...] = ...`,
+  `errors = {...}`, `errors={...}` and `async_abort(reason=...)`, per flow);
+  `translation_key=` arguments (exceptions, repair issues, selectors); entity
+  translation keys, whether a class attribute or set in a method such as
+  `__init__`; and the services, against `services.yaml`. Strings already
+  unused upstream (the config flow's username/password/auth, three options
+  errors, two entity names) and Calibration 1's literal error sentence are
+  allow-listed.
 - The new options have tests that they reach `coordinator.options` (the
   whitelist silently drops unknown keys).
 - History: SQLite batching, retention, the size cap, shutdown, bad data, the

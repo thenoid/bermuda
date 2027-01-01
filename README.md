@@ -91,9 +91,18 @@ for any person/user.
 > **Experimental and opt-in.** Everything in this section is off by default.
 > With it off there are no new entities and no extra work in the update loop,
 > and the Area, Floor, Distance and device_tracker entities work as before.
-> The one change that applies to everyone is in
-> [Scanner identity](#scanner-identity-addresses-that-change): saved RSSI
-> offsets now follow a scanner whose address changes.
+> Three changes apply to everyone:
+>
+> - Saved RSSI offsets now follow a scanner whose address changes (see
+>   [Scanner identity](#scanner-identity-addresses-that-change)).
+> - Saving **Calibration 2: Scanner RSSI Offsets** keeps the offsets of
+>   scanners that are offline, instead of dropping them.
+> - The per-scanner distance sensors now have their `area_id` and
+>   `area_name` attributes (they were always missing before).
+>
+> The options menu also has the new (off) entries, and the diagnostics
+> download and `bermuda.dump_devices` output have a few new keys, mostly
+> empty while the features are off.
 
 Bermuda can estimate a rough x/y position for each tracked device from its
 distances to scanners whose positions you have entered. You can show it as a
@@ -307,16 +316,23 @@ the last floor change are in the `floor_vote` attribute of each device's
 ### Calibration
 
 Good distances matter more than anything else here: in simulations,
-calibration made more difference to accuracy than any solver setting. Two
-settings turn signal strength into distance: the **attenuation** (how fast the
-signal fades, for the whole home; default 3) and a per-scanner **RSSI
-offset** (some scanners simply hear everything a few dB louder or quieter).
+calibration made more difference to accuracy than any solver setting. Three
+settings turn signal strength into distance:
 
-You can set them by hand in Bermuda's options (**Calibration 1: Global** and
-**Calibration 2: Scanner RSSI Offsets**), but with more than a few scanners
-the **calibration helper** is far easier: you stand with your phone at a few
-measured spots, and Bermuda fits the attenuation and every placed scanner's
-offset to what it heard.
+- the **reference power** (the RSSI 1 m from the device: a global value, and
+  each device's **Calibration Ref Power at 1m** number, where 0 means use the
+  global value);
+- the **attenuation** (how fast the signal fades, for the whole home;
+  default 3);
+- a per-scanner **RSSI offset** (some scanners simply hear everything a few
+  dB louder or quieter).
+
+You can set them all by hand (**Calibration 1: Global** and **Calibration 2:
+Scanner RSSI Offsets** in Bermuda's options, and the per-device number), but
+with more than a few scanners the **calibration helper** is far easier for
+the last two: you stand with your phone at a few measured spots, and Bermuda
+fits the attenuation and every placed scanner's offset to what it heard. It
+does not fit the reference power.
 
 - `bermuda.calibration_capture` records one spot (`device`, `x`, `y`,
   `floor`, `duration_s`, default 60 s). Spots are saved and survive restarts.
@@ -444,7 +460,8 @@ writes to the HA recorder, and it needs trilateration to be set up.
   reloads Bermuda.
 - **Devices to record**: empty by default, and **nothing is recorded until
   you pick devices** (markers, below, are still written). Pick only the few
-  you want to test: each device adds roughly 2-90 MB per day.
+  you want to test: each device adds roughly 2-90 MB per day, depending on
+  how much it moves and how many scanners hear it.
 - Each chosen device is recorded at most every 2 s and at least every 30 s
   while it is heard (a move under 0.5 m with nothing else changed is
   skipped), with the position, its status, the device's Area, and per scanner
@@ -454,7 +471,7 @@ writes to the HA recorder, and it needs trilateration to be set up.
 **SQLite file** (the easier choice, and the one the evaluation script reads)
 writes to `<your HA config folder>/bermuda/position_history.sqlite`, in
 batches, off the event loop. **Keep history for** (default 7 days) deletes
-older rows every hour, and **Maximum file size** (default 1024 MB) deletes the
+older rows every hour, and **Maximum file size** (default 256 MB) deletes the
 oldest rows once the file reaches it (you will see a warning in the log).
 Markers, the scanner layout and the room shapes are never deleted.
 

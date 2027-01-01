@@ -69,7 +69,7 @@ The options and entities used here are described in the README's
 4. In **Devices to record**, pick **only the devices you will test** (your
    phone, your watch). The list shows the devices Bermuda tracks. Nothing is
    recorded until you pick at least one.
-5. Leave **Keep history for** at 7 days and **Maximum file size** at 1024 MB
+5. Leave **Keep history for** at 7 days and **Maximum file size** at 256 MB
    unless you have a reason to change them.
 6. Tap **Submit**. Bermuda reloads and starts recording.
 
@@ -82,17 +82,18 @@ each scanner, to:
 
 **How big it gets.** Each device adds roughly:
 
-| The device...                  | 12 scanners in range | 36 scanners in range |
+| The device...                  | 10 scanners in range | 30 scanners in range |
 |--------------------------------|----------------------|----------------------|
 | sits still (one row per 30 s)  | about 2 MB per day   | about 6 MB per day   |
 | keeps moving (one row per 2 s) | about 30 MB per day  | about 90 MB per day  |
 
-A couple of test devices for a week is well under 1 GB. Recording **every**
-device is a different story: a few hundred devices can add several GB per
-day, so don't do that.
+A couple of test devices for a week usually comes to tens of MB, since a
+phone sits still most of the day; if it grows past the size limit below, the
+oldest rows go first. Recording **every** device is a different story: a few
+hundred devices can add several GB per day, so don't do that.
 
 The two limits from item 5 above (rows older than **7 days**, and the oldest
-rows once the file reaches **1024 MB**) keep the file in check; your markers
+rows once the file reaches **256 MB**) keep the file in check; your markers
 are never deleted. Turn history off again when you are done if you don't need it.
 
 Bermuda can write to **InfluxDB** instead (see the README's

@@ -39,8 +39,8 @@ migration.
 
 File size
 ---------
-Measured: a sample takes about 0.75 KB on disk with 12 ranges and about
-2.1 KB with 36 (indexes included). A device that sits still is recorded every
+Measured: a sample takes about 0.75 KB on disk with 10 ranges and about
+2.1 KB with 30 (indexes included). A device that sits still is recorded every
 ``max_interval`` (2-6 MB per device per day); one that keeps moving every
 ``min_interval`` (30-90 MB per device per day). With hundreds of devices that
 is many GB, so the recorder can be limited to chosen devices (``devices``),
