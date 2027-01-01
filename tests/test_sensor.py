@@ -32,6 +32,7 @@ def _fake_coordinator(hass, devices, scanners):
         hass=hass,
         devices=devices,
         have_floors=False,
+        options={},
         scanner_list={s.address for s in scanners},
         get_scanners=list(scanners),
         sensor_created=lambda address: None,
@@ -40,6 +41,7 @@ def _fake_coordinator(hass, devices, scanners):
 
 def _fake_entry(coordinator):
     return SimpleNamespace(
+        entry_id="test_entry",
         runtime_data=SimpleNamespace(coordinator=coordinator),
         options={},
         async_on_unload=lambda cb: None,
