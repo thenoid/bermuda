@@ -238,6 +238,17 @@ class HistoryBackend(ABC):
     async def async_record_marker(self, marker: Marker) -> bool:
         """Persist one ground-truth marker."""
 
+    def unwritten(self, samples: Sequence[PositionSample]) -> Sequence[PositionSample]:
+        """
+        After :meth:`async_record` returned False for ``samples``: those still to be written.
+
+        The recorder puts back only these, so a backend that writes a batch in
+        parts can report that some of it was written (or refused, and counted
+        in its ``rejected``) before a transient failure. Optional: the default,
+        nothing was written, suits a backend that writes a batch all or nothing.
+        """
+        return samples
+
     async def async_record_layout(self, entries: Sequence[LayoutEntry]) -> bool:
         """Persist a scanner-layout snapshot. Optional: the default discards it."""
         return True
@@ -1233,25 +1244,48 @@ class PositionHistoryRecorder:
         rejected = getattr(self.backend, "rejected", 0)
         return rejected if isinstance(rejected, int) else 0
 
-    async def _write_batch(self, batch: list[PositionSample]) -> tuple[bool | None, int]:
-        """Write a batch: the backend's result (see _call) and how many of its samples the backend rejected."""
+    async def _write_batch(self, batch: list[PositionSample]) -> tuple[bool | None, int, list[PositionSample]]:
+        """
+        Write a batch: the backend's result (see _call), how many of its samples it rejected, and the unwritten ones.
+
+        The unwritten samples matter only for a False result (see HistoryBackend.unwritten).
+        """
         before = self._backend_rejected()
         result = await self._call(self.backend.async_record(batch))
-        return result, min(max(self._backend_rejected() - before, 0), len(batch))
+        rejected = min(max(self._backend_rejected() - before, 0), len(batch))
+        unwritten = batch
+        if result is False:
+            try:
+                unwritten = list(self.backend.unwritten(batch))
+            except Exception:  # noqa: BLE001 - a broken backend must never take Bermuda down
+                _LOGGER.exception("Position history: backend %s failed", type(self.backend).__name__)
+            if len(unwritten) + rejected > len(batch):
+                unwritten, rejected = batch, 0  # inconsistent: assume nothing was written
+        return result, rejected, unwritten
 
     def _settle(self, task: asyncio.Task, batch: list[PositionSample]) -> bool:
         """Account for a finished batch write. Returns True if the batch was written."""
-        result, rejected = (None, 0) if task.cancelled() else task.result()
+        if task.cancelled():
+            # Cancelled inside the backend: assumed not to have happened (see HistoryBackend).
+            result, rejected, unwritten = False, 0, batch
+        else:
+            result, rejected, unwritten = task.result()
         if result:
             self.written += len(batch) - rejected
             self.dropped += rejected
             return True
-        if (result is False or task.cancelled()) and self.backend.available:
-            # Transient (or cancelled inside the backend): keep the batch and retry on the next flush.
-            self._requeue(batch)
-        else:
-            # The backend raised (never retry what may be poison data) or gave up.
+        if result is None:
+            # The backend raised: never retry what may be poison data.
             self.dropped += len(batch)
+            return False
+        # Transient, possibly after writing (or refusing) part of the batch: account for
+        # that part, and retry only the rest on the next flush (unless the backend gave up).
+        self.written += len(batch) - rejected - len(unwritten)
+        self.dropped += rejected
+        if self.backend.available:
+            self._requeue(unwritten)
+        else:
+            self.dropped += len(unwritten)
         return False
 
     async def _wait_write(self, task: asyncio.Task, batch: list[PositionSample]) -> bool:

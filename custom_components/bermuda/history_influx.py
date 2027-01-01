@@ -28,7 +28,7 @@ a partial failure never duplicates data: retries are safe.
 
 Failures:
 
-* a timeout, a network error, HTTP 429 or 5xx is retried in place with a
+* a timeout, a network error, HTTP 408, 429 or 5xx is retried in place with a
   short backoff; if it keeps failing the batch is handed back to the recorder
   (which keeps it and tries again at the next flush, dropping the oldest
   samples with a rate-limited warning if its buffer fills up);
@@ -37,7 +37,11 @@ Failures:
 * any other 4xx means the data itself was refused: only the request that got
   it is lost. A batch is sent in chunks of whole samples, so the other chunks
   of the batch are still written and only the samples of the refused chunk
-  are counted as rejected.
+  are counted as rejected. The status decides, even if the reply's body
+  cannot be read (eg it times out);
+* if a chunk fails transiently after earlier chunks of the batch were written
+  or refused, only that chunk and the ones after it are handed back
+  (:meth:`InfluxHistoryBackend.unwritten`): a refused chunk is never sent again.
 
 Markers are written with a single short request (no in-place retries), so
 ``record_marker`` answers within a few seconds; the recorder queues a marker
@@ -102,6 +106,8 @@ ERROR_INVALID_AUTH = "influx_invalid_auth"
 ERROR_NOT_FOUND = "influx_not_found"
 ERROR_SSL = "influx_ssl"
 ERROR_ORG_REQUIRED = "influx_org_required"
+ERROR_BUCKET_REQUIRED = "influx_bucket_required"
+ERROR_TOKEN_REQUIRED = "influx_token_required"  # noqa: S105 - a translation key, not a token
 ERROR_REJECTED = "influx_rejected"
 
 # The point the config-flow check writes (see async_validate_influx).
@@ -285,7 +291,7 @@ def is_valid_url(url: Any) -> bool:
 
 class _Outcome(Enum):
     OK = "ok"
-    RETRY = "retry"  # transient: timeout, network error, 429, 5xx
+    RETRY = "retry"  # transient: timeout, network error, 408, 429, 5xx
     FATAL = "fatal"  # the backend has been disabled (auth, not found, TLS)
     BAD_DATA = "bad_data"  # the server refused the data itself
 
@@ -330,6 +336,8 @@ class InfluxHistoryBackend(HistoryBackend):
         # The timeout scopes of the writes in progress, cut short by begin_shutdown().
         self._scopes: set[asyncio.Timeout] = set()
         self.rejected = 0  # samples the server refused, or that could not be encoded
+        # After async_record returned False: the samples of that batch still to be written.
+        self._unwritten: list[PositionSample] | None = None
 
     def __repr__(self) -> str:
         """Identify the backend without its token."""
@@ -390,6 +398,8 @@ class InfluxHistoryBackend(HistoryBackend):
         timeout = self._timeout if request_timeout is None else request_timeout
         if self._shutting_down:
             timeout = min(timeout, SHUTDOWN_TIMEOUT)
+        status: int | None = None
+        detail = ""
         try:
             # asyncio's timeout as well as aiohttp's: it bounds the whole exchange, reply included.
             async with (
@@ -407,15 +417,18 @@ class InfluxHistoryBackend(HistoryBackend):
                     return _Outcome.OK, ""
                 try:
                     detail = (await resp.text())[:200]
-                except (aiohttp.ClientError, UnicodeDecodeError):
+                except (aiohttp.ClientError, TimeoutError, UnicodeDecodeError):
                     detail = ""
         except TimeoutError:
-            return _Outcome.RETRY, f"timed out after {timeout:.0f} s"
+            if status is None:
+                return _Outcome.RETRY, f"timed out after {timeout:.0f} s"
+            # The answer came; only reading its body timed out. The status decides.
         except aiohttp.ClientSSLError as err:
             self._disable(f"failed the TLS/SSL check ({type(err).__name__}); check the URL and 'Verify SSL'")
             return _Outcome.FATAL, ""
         except aiohttp.ClientError as err:
-            return _Outcome.RETRY, f"{type(err).__name__}: {err}"
+            if status is None:
+                return _Outcome.RETRY, f"{type(err).__name__}: {err}"
         return self._classify(status, detail)
 
     def _classify(self, status: int, detail: str) -> tuple[_Outcome, str]:
@@ -426,7 +439,7 @@ class InfluxHistoryBackend(HistoryBackend):
         if status == 404:
             self._disable(f"does not know this organisation or bucket (HTTP 404: {detail})")
             return _Outcome.FATAL, ""
-        if status == 429 or status >= 500:
+        if status in _RETRY_STATUSES or status >= 500:
             return _Outcome.RETRY, f"HTTP {status} {detail}".strip()
         return _Outcome.BAD_DATA, f"HTTP {status} {detail}".strip()
 
@@ -451,19 +464,21 @@ class InfluxHistoryBackend(HistoryBackend):
             chunks.append((lines, count))
         return chunks
 
-    async def _write_groups(self, groups: Sequence[Sequence[str]]) -> bool:
+    async def _write_groups(self, groups: Sequence[Sequence[str]]) -> int | None:
         """
-        Write groups of lines in chunks; True once every chunk is written or refused.
+        Write groups of lines in chunks; None once every chunk is written or refused.
 
         A chunk the server refuses (4xx) is logged and counted in
         :attr:`rejected` (by group), and the remaining chunks are still sent.
-        Returns False (write everything again later) on a transient failure or
-        once the backend is disabled.
+        On a transient failure, or once the backend is disabled, returns how
+        many groups were done (written or refused) before the chunk that
+        failed: only the groups from there on need writing again.
         """
+        done = 0
         for lines, count in self._chunks(groups):
             try:
                 if not await self._write_chunk("\n".join(lines).encode("utf-8"), len(lines)):
-                    return False
+                    return done
             except HistoryDataError as err:
                 self.rejected += count
                 _LOGGER_SPAM_LESS.warning(
@@ -473,7 +488,8 @@ class InfluxHistoryBackend(HistoryBackend):
                     count,
                     self.rejected,
                 )
-        return True
+            done += count
+        return None
 
     def _time_left(self) -> float | None:
         """Seconds left before the shutdown deadline, or None while not shutting down."""
@@ -542,10 +558,16 @@ class InfluxHistoryBackend(HistoryBackend):
             self._shutdown_budget,
         )
 
+    def unwritten(self, samples: Sequence[PositionSample]) -> Sequence[PositionSample]:
+        """The samples of the last batch from the chunk that failed on: never the written or refused ones."""
+        return samples if self._unwritten is None else self._unwritten
+
     async def async_record(self, samples: Sequence[PositionSample]) -> bool:
+        self._unwritten = None
         if not self._available:
             return False
         groups: list[list[str]] = []
+        grouped: list[PositionSample] = []  # the sample behind each group
         bad = 0
         for sample in samples:
             try:
@@ -555,6 +577,7 @@ class InfluxHistoryBackend(HistoryBackend):
                 continue
             if lines:
                 groups.append(lines)
+                grouped.append(sample)
         if bad:
             self.rejected += bad
             _LOGGER_SPAM_LESS.warning(
@@ -564,7 +587,11 @@ class InfluxHistoryBackend(HistoryBackend):
             )
         if not groups:
             return True
-        return await self._write_groups(groups)
+        done = await self._write_groups(groups)
+        if done is None:
+            return True
+        self._unwritten = grouped[done:]
+        return False
 
     async def async_record_marker(self, marker: Marker) -> bool:
         """One short request, never retried here: the recorder queues a marker that was not written."""
@@ -671,10 +698,12 @@ async def async_validate_influx(
 def _check_failure(status: int, text: str) -> InfluxCheck:
     """Why a non-2xx answer to the settings check means the settings cannot be used."""
     message = _server_message(text) or f"HTTP {status}"
-    if 400 <= status < 500 and status not in _VALIDATION_ERRORS and status != 429:
+    if 400 <= status < 500 and status not in _VALIDATION_ERRORS and status not in _RETRY_STATUSES:
         # The server refused the write itself: every history write would be refused the same way.
         return InfluxCheck(ERROR_REJECTED, f"HTTP {status}: {message}")
     return InfluxCheck(_VALIDATION_ERRORS.get(status, ERROR_CANNOT_CONNECT), message)
 
 
 _VALIDATION_ERRORS = {401: ERROR_INVALID_AUTH, 403: ERROR_INVALID_AUTH, 404: ERROR_NOT_FOUND}
+# 4xx answers that mean "try again later", not "this data is refused".
+_RETRY_STATUSES = frozenset({408, 429})

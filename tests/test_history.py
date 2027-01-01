@@ -504,6 +504,38 @@ async def test_rejected_samples_count_as_dropped_not_written(hass: HomeAssistant
     await rec.async_stop()
 
 
+async def test_partial_write_requeues_only_the_unwritten_samples(hass: HomeAssistant, caplog):
+    class Partial(FakeBackend):
+        rejected = 0
+        broken = False
+
+        async def async_record(self, samples):
+            self._rest = list(samples[2:])
+            self.rejected += 1  # the second sample refused
+            self.batches.append(list(samples[:1]))
+            return False  # ...and the rest failed transiently
+
+        def unwritten(self, samples):
+            if self.broken:
+                raise RuntimeError("unwritten boom")
+            return self._rest
+
+    backend = Partial()
+    rec, _ = await _recorder(hass, backend)
+    batch = [_sample(addr=f"d{i}") for i in range(4)]
+    for sample in batch:
+        rec.record(sample)
+    assert await rec.async_flush() == 1
+    assert rec.stats["dropped"] == 1
+    assert list(rec._buffer) == batch[2:]
+    # A backend whose unwritten() fails: the whole batch is kept, as if nothing was written.
+    backend.broken = True
+    assert await rec.async_flush() == 0
+    assert list(rec._buffer) == batch[2:]
+    assert "unwritten boom" in caplog.text
+    await rec.async_stop()
+
+
 async def test_stop_flushes_and_stops_backend(hass: HomeAssistant):
     rec, backend = await _recorder(hass)
     for i in range(5):
