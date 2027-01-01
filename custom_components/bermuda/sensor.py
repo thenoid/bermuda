@@ -466,6 +466,15 @@ class BermudaSensorAreaSwitchReason(BermudaSensor):
             return self._device.diag_area_switch[:255]
         return None
 
+    @property
+    def extra_state_attributes(self) -> Mapping[str, Any] | None:
+        """Add the floor vote's full per-floor scores as of the last switch (CONF_FLOOR_VOTE only)."""
+        attribs = dict(super().extra_state_attributes or {})
+        floors = getattr(self._device, "diag_area_switch_floors", None)
+        if floors is not None:
+            attribs["floor_vote"] = floors
+        return attribs
+
 
 class BermudaSensorAreaLastSeen(BermudaSensor, RestoreSensor):
     """Sensor for name of last seen area."""

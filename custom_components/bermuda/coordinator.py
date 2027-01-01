@@ -65,6 +65,7 @@ from .const import (
     CONF_ATTENUATION,
     CONF_DEVICES,
     CONF_DEVTRACK_TIMEOUT,
+    CONF_FLOOR_VOTE,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
@@ -74,6 +75,7 @@ from .const import (
     CONF_UPDATE_INTERVAL,
     DEFAULT_ATTENUATION,
     DEFAULT_DEVTRACK_TIMEOUT,
+    DEFAULT_FLOOR_VOTE,
     DEFAULT_MAX_RADIUS,
     DEFAULT_MAX_VELOCITY,
     DEFAULT_REF_POWER,
@@ -199,6 +201,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self._hascanner_timestamps: dict[str, dict[str, float]] = {}  # scanner_address, device_address, stamp
         self._scanner_list: set[str] = set()
         self._scanners: set[BermudaDevice] = set()  # Set of all in self.devices that is_scanner=True
+        self._floor_roster: dict[str, int] | None = None  # scanners per floor, per cycle, for the floor vote
         self.irk_manager = BermudaIrkManager()
 
         self.ar = ar.async_get(self.hass)
@@ -256,6 +259,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         # entries yet, so some users might not have this defined after an update.
         self.options[CONF_ATTENUATION] = DEFAULT_ATTENUATION
         self.options[CONF_DEVTRACK_TIMEOUT] = DEFAULT_DEVTRACK_TIMEOUT
+        self.options[CONF_FLOOR_VOTE] = DEFAULT_FLOOR_VOTE
         self.options[CONF_MAX_RADIUS] = DEFAULT_MAX_RADIUS
         self.options[CONF_MAX_VELOCITY] = DEFAULT_MAX_VELOCITY
         self.options[CONF_REF_POWER] = DEFAULT_REF_POWER
@@ -274,6 +278,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     CONF_ATTENUATION,
                     CONF_DEVICES,
                     CONF_DEVTRACK_TIMEOUT,
+                    CONF_FLOOR_VOTE,
                     CONF_MAX_RADIUS,
                     CONF_MAX_VELOCITY,
                     CONF_REF_POWER,
@@ -689,6 +694,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 # Recalculate smoothed distances, last_seen etc
                 device.calculate_data()
 
+            self._update_floor_roster(nowstamp)
             self._refresh_areas_by_min_distance()
 
             # We might need to freshen deliberately on first start if no new scanners
@@ -1293,12 +1299,22 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         """Set area for ALL devices based on closest beacon."""
         area_selection.refresh_areas_by_min_distance(self.devices.values(), self._refresh_area_by_min_distance)
 
+    def _update_floor_roster(self, nowstamp: float) -> None:
+        """Count the scanners on each floor, once per cycle, for the floor vote (None while it is off)."""
+        self._floor_roster = (
+            area_selection.count_scanners_by_floor(self._scanners, nowstamp)
+            if self.options.get(CONF_FLOOR_VOTE)
+            else None
+        )
+
     # The Area-test results class now lives in area_selection; kept here for existing callers.
     AreaTests = area_selection.AreaTests
 
     def _refresh_area_by_min_distance(self, device: BermudaDevice):
         """Very basic Area setting by finding closest proxy to a given device."""
-        area_selection.refresh_area_by_min_distance(device, self.options)
+        area_selection.refresh_area_by_min_distance(
+            device, self.options, floor_roster=getattr(self, "_floor_roster", None)
+        )
 
     def _refresh_scanners(self, force=False):
         """

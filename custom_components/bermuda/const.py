@@ -187,6 +187,12 @@ CONF_RSSI_OFFSETS = "rssi_offsets"
 # 2025.3 switching from the WiFi MAC to the BLE MAC). See scanner_identity.py.
 CONF_SCANNER_IDENTITIES = "scanner_identities"
 
+CONF_FLOOR_VOTE, DEFAULT_FLOOR_VOTE = "floor_vote", False
+DOCS[CONF_FLOOR_VOTE] = (
+    "Choose the floor first, from how well each floor's group of scanners hears"
+    " the device, then pick the area among that floor's scanners. See area_selection.py."
+)
+
 CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL = "update_interval", 10
 DOCS[CONF_UPDATE_INTERVAL] = (
     "Maximum time between sensor updates in seconds. Smaller intervals",
