@@ -270,11 +270,14 @@ CONF_GEO_ROTATION, DEFAULT_GEO_ROTATION = "geo_rotation", geo.DEFAULT_ROTATION
 DOCS[CONF_GEO_ROTATION] = "Compass bearing of 'up' on the floorplan, in degrees clockwise from true north."
 CONF_GEO_Y_DOWN, DEFAULT_GEO_Y_DOWN = "geo_y_down", geo.DEFAULT_Y_DOWN
 DOCS[CONF_GEO_Y_DOWN] = "True if y grows down the floorplan (image-style), False if it grows up."
-CONF_GEO_SCALE, DEFAULT_GEO_SCALE = "geo_scale", geo.DEFAULT_SCALE
-DOCS[CONF_GEO_SCALE] = "Metres per unit of the scanner positions (1 when they are in metres)."
 # Option keys that locate the home or describe its layout (the map anchor is the home's
 # GPS position). Masked in redacted dumps and diagnostics: redact_data() leaves numbers alone.
 LOCATION_OPTION_KEYS: Final = (CONF_GEO_LATITUDE, CONF_GEO_LONGITUDE, CONF_SCANNER_POSITIONS, CONF_ROOM_POLYGONS)
+# Option keys that earlier builds saved but nothing reads any more. The coordinator's
+# whitelist already ignores them; the options flow drops them, so the next save removes them.
+# geo_scale: positions are always metres (the solver needs them in metres), so a map scale
+# other than 1 could only ever be wrong.
+RETIRED_OPTION_KEYS: Final = ("geo_scale",)
 
 # Defaults
 DEFAULT_NAME = DOMAIN

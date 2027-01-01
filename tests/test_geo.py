@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import random
 
@@ -87,10 +88,11 @@ def test_east_north_conventions(rotation, y_down, x, y, east, north):
     assert n == pytest.approx(north, abs=1e-9)
 
 
-def test_scale_converts_units_to_metres():
-    centimetres = GeoFrame(HOME_LAT, HOME_LON, scale=0.01)
-    metres = GeoFrame(HOME_LAT, HOME_LON)
-    assert local_to_geo(centimetres, 1000.0, 250.0) == local_to_geo(metres, 10.0, 2.5)
+def test_frame_is_in_metres_with_no_scale():
+    """Positions are always metres (the solver needs them in metres), so the frame has no scale."""
+    assert not hasattr(geo, "valid_scale")
+    assert "scale" not in {f.name for f in dataclasses.fields(GeoFrame)}
+    assert GeoFrame(HOME_LAT, HOME_LON, y_down=False).to_east_north(10.0, 2.5) == pytest.approx((10.0, 2.5))
 
 
 def test_origin_maps_to_anchor():
@@ -114,15 +116,14 @@ def test_round_trip_seeded():
             longitude=rng.uniform(-180, 180),
             rotation=rng.uniform(0, 360),
             y_down=rng.random() < 0.5,
-            scale=rng.choice([1.0, 0.01, 0.3048]),
         )
-        x = rng.uniform(-200, 200) / frame.scale
-        y = rng.uniform(-200, 200) / frame.scale
+        x = rng.uniform(-200, 200)
+        y = rng.uniform(-200, 200)
         exact = geo_to_local(frame, *local_to_geo(frame, x, y, decimals=None))
-        assert exact == pytest.approx((x, y), abs=1e-6 / frame.scale)
+        assert exact == pytest.approx((x, y), abs=1e-6)
         rx, ry = geo_to_local(frame, *local_to_geo(frame, x, y))
         # 1e-7 degrees is at most about 1.1 cm in each axis.
-        assert math.hypot(rx - x, ry - y) * frame.scale < 0.02
+        assert math.hypot(rx - x, ry - y) < 0.02
 
 
 def test_longitude_wraps_at_the_antimeridian():
@@ -147,9 +148,6 @@ def test_valid_values():
     assert geo.valid_rotation(-90) == 270.0
     assert geo.valid_rotation(720) == 0.0
     assert geo.valid_rotation(False) is None
-    assert geo.valid_scale(0.01) == 0.01
-    assert geo.valid_scale(0) is None
-    assert geo.valid_scale(101) is None
 
 
 def _resolve(**overrides):
@@ -158,7 +156,6 @@ def _resolve(**overrides):
         "longitude": None,
         "rotation": None,
         "y_down": None,
-        "scale": None,
         "home_latitude": HOME_LAT,
         "home_longitude": HOME_LON,
     } | overrides
@@ -166,12 +163,12 @@ def _resolve(**overrides):
 
 
 def test_unset_anchor_uses_home_and_defaults():
-    assert _resolve() == GeoFrame(HOME_LAT, HOME_LON, rotation=0.0, y_down=True, scale=1.0)
+    assert _resolve() == GeoFrame(HOME_LAT, HOME_LON, rotation=0.0, y_down=True)
 
 
 def test_saved_anchor_wins_over_home():
-    frame = _resolve(latitude=-33.9, longitude=151.2, rotation=-90, y_down=False, scale=0.5)
-    assert frame == GeoFrame(-33.9, 151.2, rotation=270.0, y_down=False, scale=0.5)
+    frame = _resolve(latitude=-33.9, longitude=151.2, rotation=-90, y_down=False)
+    assert frame == GeoFrame(-33.9, 151.2, rotation=270.0, y_down=False)
 
 
 def test_half_or_invalid_anchor_falls_back_to_home():
@@ -179,10 +176,9 @@ def test_half_or_invalid_anchor_falls_back_to_home():
     assert _resolve(latitude=95.0, longitude=10.0).longitude == HOME_LON
 
 
-def test_invalid_rotation_and_scale_take_defaults():
-    frame = _resolve(rotation="north", scale=-1)
+def test_invalid_rotation_takes_default():
+    frame = _resolve(rotation="north")
     assert frame.rotation == geo.DEFAULT_ROTATION
-    assert frame.scale == geo.DEFAULT_SCALE
 
 
 def test_no_usable_anchor_gives_no_frame():

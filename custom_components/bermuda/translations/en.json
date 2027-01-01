@@ -39,7 +39,6 @@
       "geo_invalid_longitude": "Enter a longitude between -180 and 180 degrees, or leave it empty.",
       "geo_anchor_incomplete": "Enter both the anchor latitude and longitude, or leave both empty to use Home Assistant's home location.",
       "geo_invalid_rotation": "Enter the rotation as a number of degrees.",
-      "geo_invalid_scale": "Enter a scale between 0.01 and 100.",
       "room_points_format": "Enter the corners as `x,y` pairs in metres separated by `;`, for example `0,0; 4.2,0; 4.2,3.5; 0,3.5`.",
       "room_too_few_points": "A room needs at least 3 different corners.",
       "room_too_many_points": "A room can have at most 100 corners.",
@@ -180,22 +179,20 @@
       },
       "map_output": {
         "title": "Map output (latitude/longitude)",
-        "description": "Also publish each device's estimated position as a latitude/longitude tracker, so it shows on Home Assistant's map. Each device gets a separate **Map position** tracker, disabled by default; the usual Bermuda tracker is not changed. Needs trilateration (the **Trilateration: scanner positions** step), which is currently **{trilat_state}**; while it is off, no Map position trackers are created.\n\n**Do not add a Map position tracker to a Person** unless you understand the zone effects: a GPS-style tracker inside the home zone changes the person's state (see Bermuda's README).\n\nTell Bermuda where your floorplan sits on the globe:\n\n- **Anchor**: the latitude and longitude of your scanner positions' origin (0, 0), for example the floorplan corner you measured from. In most map apps you can right-click or long-press that spot to copy its coordinates. Leave both empty to use Home Assistant's home location ({home_latitude}, {home_longitude}).\n- **Rotation**: the compass direction that *up* (the top edge) of your floorplan faces, in degrees clockwise from north: 0 north, 90 east, 180 south, 270 west. To find it, lay a satellite map beside your floorplan and turn it until the walls line up, or pick two points along one wall on both and read the wall's compass direction off the map.\n- **y grows down the floorplan**: tick if y increases towards the bottom of your plan (like an image, with the origin at the top-left, as the README suggests); untick if y increases upwards (like graph paper).\n- **Scale**: metres per unit of your scanner positions. Leave at 1 if you entered them in metres.",
+        "description": "Also publish each device's estimated position as a latitude/longitude tracker, so it shows on Home Assistant's map. Each device gets a separate **Map position** tracker, disabled by default; the usual Bermuda tracker is not changed. Needs trilateration (the **Trilateration: scanner positions** step), which is currently **{trilat_state}**; while it is off, no Map position trackers are created.\n\n**Do not add a Map position tracker to a Person** unless you understand the zone effects: a GPS-style tracker inside the home zone changes the person's state (see Bermuda's README).\n\nTell Bermuda where your floorplan sits on the globe:\n\n- **Anchor**: the latitude and longitude of your scanner positions' origin (0, 0), for example the floorplan corner you measured from. In most map apps you can right-click or long-press that spot to copy its coordinates. Leave both empty to use Home Assistant's home location ({home_latitude}, {home_longitude}).\n- **Rotation**: the compass direction that *up* (the top edge) of your floorplan faces, in degrees clockwise from north: 0 north, 90 east, 180 south, 270 west. To find it, lay a satellite map beside your floorplan and turn it until the walls line up, or pick two points along one wall on both and read the wall's compass direction off the map.\n- **y grows down the floorplan**: tick if y increases towards the bottom of your plan (like an image, with the origin at the top-left, as the README suggests); untick if y increases upwards (like graph paper).\n\nScanner positions (and room outlines) are always in metres.",
         "data": {
           "geo_enabled": "Enable map output",
           "geo_latitude": "Anchor latitude",
           "geo_longitude": "Anchor longitude",
           "geo_rotation": "Rotation (degrees)",
-          "geo_y_down": "y grows down the floorplan",
-          "geo_scale": "Scale (metres per unit)"
+          "geo_y_down": "y grows down the floorplan"
         },
         "data_description": {
           "geo_enabled": "Off by default. Changing this reloads Bermuda.",
           "geo_latitude": "Of the origin (0, 0). Leave empty to use Home Assistant's home location.",
           "geo_longitude": "Of the origin (0, 0). Leave empty to use Home Assistant's home location.",
           "geo_rotation": "Compass bearing of the top of your floorplan: 0 if north is up, 90 if east is up.",
-          "geo_y_down": "Ticked: y increases down the plan (image-style). Unticked: y increases up the plan.",
-          "geo_scale": "1 if your scanner positions are in metres."
+          "geo_y_down": "Ticked: y increases down the plan (image-style). Unticked: y increases up the plan."
         }
       }
     }
