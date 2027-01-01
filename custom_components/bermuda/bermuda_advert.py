@@ -23,7 +23,6 @@ from .const import (
     CONF_ATTENUATION,
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
-    CONF_RSSI_OFFSETS,
     CONF_SMOOTHING_SAMPLES,
     DISTANCE_INFINITE,
     DISTANCE_TIMEOUT,
@@ -103,7 +102,6 @@ class BermudaAdvert:
         self.hist_distance_by_interval: list[float] = []  # updated per-interval
         self.hist_interval = []  # WARNING: This is actually "age of ad when we polled"
         self.hist_velocity: list[float] = []  # Effective velocity versus previous stamped reading
-        self.conf_rssi_offset = self.options.get(CONF_RSSI_OFFSETS, {}).get(self.scanner_address, 0)
         self.conf_ref_power = self.options.get(CONF_REF_POWER)
         self.conf_attenuation = self.options.get(CONF_ATTENUATION)
         self.conf_max_velocity = self.options.get(CONF_MAX_VELOCITY)
@@ -128,6 +126,18 @@ class BermudaAdvert:
     # another area, until the advert was pruned or its scanner object replaced,
     # and every reader (the Area sensor, the device tracker, metadevices
     # sharing this advert) reported the old area meanwhile.
+    @dumpable_property
+    def conf_rssi_offset(self) -> float:
+        """
+        The per-scanner RSSI offset (CONF_RSSI_OFFSETS) for this advert's scanner.
+
+        The coordinator resolves the saved offsets onto each scanner device when
+        the scanner list changes, matching by address and then by unique_id, so an
+        offset survives the scanner changing its address. Reading it through means
+        a re-resolved offset applies to existing adverts too.
+        """
+        return self.scanner_device.rssi_offset
+
     @dumpable_property
     def name(self) -> str:
         return self.scanner_device.name

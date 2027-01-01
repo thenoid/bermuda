@@ -97,6 +97,9 @@ class BermudaDevice:
         self.max_radius: float = 0
         self.options = self._coordinator.options
         self.unique_id: str | None = _address  # mac address formatted.
+        # For scanners: the RSSI offset from CONF_RSSI_OFFSETS, resolved onto this
+        # scanner by the coordinator (by address, then unique_id). Adverts read it.
+        self.rssi_offset: float = 0
         self.address_type = BDADDR_TYPE_UNKNOWN
 
         self.ar = ar.async_get(self._coordinator.hass)

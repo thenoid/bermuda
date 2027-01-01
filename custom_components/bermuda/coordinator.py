@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -69,6 +70,7 @@ from .const import (
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
     CONF_RSSI_OFFSETS,
+    CONF_SCANNER_IDENTITIES,
     CONF_SMOOTHING_SAMPLES,
     CONF_UPDATE_INTERVAL,
     DEFAULT_ATTENUATION,
@@ -95,6 +97,7 @@ from .const import (
     SIGNAL_SCANNERS_CHANGED,
     UPDATE_INTERVAL,
 )
+from .scanner_identity import remap_to_current_scanners
 from .util import mac_explode_formats, mac_norm
 
 if TYPE_CHECKING:
@@ -257,6 +260,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self.options[CONF_SMOOTHING_SAMPLES] = DEFAULT_SMOOTHING_SAMPLES
         self.options[CONF_UPDATE_INTERVAL] = DEFAULT_UPDATE_INTERVAL
         self.options[CONF_RSSI_OFFSETS] = {}
+        self.options[CONF_SCANNER_IDENTITIES] = {}
 
         if hasattr(entry, "options"):
             # Firstly, on some calls (specifically during reload after settings changes)
@@ -273,6 +277,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     CONF_REF_POWER,
                     CONF_SMOOTHING_SAMPLES,
                     CONF_RSSI_OFFSETS,
+                    CONF_SCANNER_IDENTITIES,
                 ):
                     self.options[key] = val
 
@@ -1546,9 +1551,38 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         if self._scanner_init_pending:
             self._scanner_init_pending = False
             force = True
-        self._rebuild_scanner_list(force=force)
+        if self._rebuild_scanner_list(force=force):
+            self._refresh_scanner_rssi_offsets()
 
-    def _rebuild_scanner_list(self, force=False):
+    def _refresh_scanner_rssi_offsets(self) -> None:
+        """
+        Resolve the saved per-scanner RSSI offsets onto the current scanners.
+
+        Offsets are saved keyed by scanner address, with the scanner's unique_id
+        alongside in CONF_SCANNER_IDENTITIES. An offset saved under an address the
+        scanner no longer uses (eg ESPHome 2025.3 switching from the WiFi MAC to the
+        BLE MAC) is found again by unique_id, see scanner_identity.py.
+
+        Runs only when the scanner list was rebuilt (options changes reload the
+        whole entry), so the per-advert read is a plain attribute lookup.
+        """
+        offsets = self.options.get(CONF_RSSI_OFFSETS) or {}
+        identities = self.options.get(CONF_SCANNER_IDENTITIES) or {}
+        resolved = remap_to_current_scanners(offsets, self._scanners, unique_ids=identities)
+        for scanner in self._scanners:
+            value = resolved.get(scanner.address, 0)
+            try:
+                offset = float(value)
+            except (TypeError, ValueError):
+                _LOGGER.warning("Ignoring invalid rssi offset %r for scanner %s", value, scanner.name)
+                offset = 0
+            if not math.isfinite(offset):
+                offset = 0
+            if scanner.address not in offsets and offset:
+                _LOGGER.debug("Applying rssi offset %s to %s, matched by unique_id", offset, scanner.name)
+            scanner.rssi_offset = offset
+
+    def _rebuild_scanner_list(self, force=False) -> bool:
         """
         Rebuild Bermuda's internal list of scanners.
 
@@ -1560,6 +1594,8 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         With force=True and an unchanged set, every scanner re-reads its
         device registry entries, so an area or name the user has changed is
         picked up without a reload.
+
+        Returns True if the list was rebuilt, False on the quick exit.
         """
         _new_ha_scanners = set[BaseHaScanner]
         # Using new API in 2025.2
@@ -1567,7 +1603,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
         if not force and (_new_ha_scanners is self._hascanners or _new_ha_scanners == self._hascanners):
             # No changes.
-            return
+            return False
 
         _LOGGER.debug("Rebuilding scanner list (forced: %s).", force)
         self._hascanners = _new_ha_scanners
@@ -1588,6 +1624,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             if bermuda_scanner.area_id is None:
                 _scanners_without_areas.append(f"{bermuda_scanner.name} [{bermuda_scanner.address}]")
         self._async_manage_repair_scanners_without_areas(_scanners_without_areas)
+        return True
 
     def _async_purge_removed_scanners(self):
         """Demotes any devices that are no longer scanners based on new self.hascanners."""

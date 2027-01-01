@@ -34,6 +34,7 @@ def mock_scanner_device():
     scanner.area_id = "server_room"
     scanner.area_name = "server room"
     scanner.is_remote_scanner = True
+    scanner.rssi_offset = 5  # resolved from CONF_RSSI_OFFSETS by the coordinator
     scanner.last_seen = 0.0
     scanner.stamps = {"AA:BB:CC:DD:EE:FF": 123.45}
     scanner.async_as_scanner_get_stamp.return_value = 123.45
