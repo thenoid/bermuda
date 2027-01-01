@@ -221,18 +221,18 @@
   "services": {
     "reload_code": {
       "name": "Reload code",
-      "description": "For development. Unloads Bermuda, imports its Python files from disk again and sets it up, so a code change takes effect without restarting Home Assistant. Config flow and manifest changes still need a restart."
+      "description": "For development. Unloads Bermuda, imports its Python files from disk again and sets it up, so a code change takes effect without restarting Home Assistant. Config flow and manifest changes still need a restart. Needs an administrator (or an automation or script)."
     },
     "dump_devices": {
-      "name": "Dump Devices",
-      "description": "Returns the internal data structure, optionally limited to the given address(es). Includes the rssi and other info from each scanner",
+      "name": "Dump devices",
+      "description": "Returns Bermuda's internal data for each device, optionally limited to the given addresses, including the RSSI and other details from each scanner. Called by a user, needs an administrator; automations and scripts can always call it.",
       "fields": {
         "addresses": {
           "name": "Addresses",
           "description": "An optional space-separated list of MAC addresses to return info on. If blank get all addresses."
         },
         "configured_devices": {
-          "name": "Configured Devices",
+          "name": "Configured devices",
           "description": "Select to include only scanners and configured devices in the output."
         },
         "redact": {
@@ -243,7 +243,7 @@
     },
     "record_marker": {
       "name": "Record marker",
-      "description": "Writes a ground-truth marker into Bermuda's position history: 'I am standing at this spot now'. Used to measure how accurate the estimated positions are. Needs Position history to be on, and an administrator (or an automation or script). If the history does not answer within a few seconds the marker is queued and written with the next flush; the response then says `queued`.",
+      "description": "Writes a ground-truth marker into Bermuda's position history: 'I am standing at this spot now'. Used to measure how accurate the estimated positions are. Needs Position history to be on, and an administrator (or an automation or script). The response's `status` is `saved` once the marker is written. If the history does not answer within a few seconds it is `queued` instead: the marker is kept and written with the next flush, so there is no need to record it again.",
       "fields": {
         "label": {
           "name": "Label",
@@ -281,7 +281,7 @@
     },
     "calibration_capture": {
       "name": "Calibration: capture a spot",
-      "description": "Stand with a tracked device at a spot whose position you know. For the given time Bermuda records the raw signal strength every scanner reports for that device, then stores the spot for bermuda.calibration_solve. Stored spots survive restarts.",
+      "description": "Stand with a tracked device at a spot whose position you know. For the given time Bermuda records the raw signal strength every scanner reports for that device, then stores the spot for bermuda.calibration_solve. Stored spots survive restarts. Needs an administrator (or an automation or script).",
       "fields": {
         "device": {
           "name": "Device",
@@ -315,11 +315,11 @@
     },
     "calibration_status": {
       "name": "Calibration: status",
-      "description": "Lists the stored calibration spots and any capture in progress."
+      "description": "Lists the stored calibration spots and any capture in progress. Needs an administrator (or an automation or script)."
     },
     "calibration_solve": {
       "name": "Calibration: solve",
-      "description": "Fits the attenuation and the per-scanner RSSI offsets to the stored spots, and returns them with per-scanner statistics and the predicted position error before and after. With Apply, saves them to Bermuda's options (which reloads Bermuda).",
+      "description": "Fits the attenuation and the per-scanner RSSI offsets to the stored spots, and returns them with per-scanner statistics and the predicted position error before and after. With Apply, saves them to Bermuda's options (which reloads Bermuda). Needs an administrator (or an automation or script).",
       "fields": {
         "apply": {
           "name": "Apply",
@@ -337,7 +337,7 @@
     },
     "calibration_clear": {
       "name": "Calibration: clear",
-      "description": "Deletes stored calibration spots: the one with the given id, or all of them.",
+      "description": "Deletes stored calibration spots: the one with the given id, or all of them. Needs an administrator (or an automation or script).",
       "fields": {
         "capture_id": {
           "name": "Capture id",

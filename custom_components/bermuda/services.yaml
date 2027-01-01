@@ -1,31 +1,48 @@
 dump_devices:
   name: Dump devices
+  description: >-
+    Returns Bermuda's internal data for each device, optionally limited to the
+    given addresses, including the RSSI and other details from each scanner.
+    Called by a user, needs an administrator; automations and scripts can
+    always call it.
   fields:
     addresses:
       required: false
       example: "EE:E8:37:9F:6B:54 C7:B8:C6:B0:27:11 AA:AA:AA:AA:AA:AA"
       default: ""
+      selector:
+        text:
     configured_devices:
       required: false
       example: "False"
-      default: true
+      default: false
+      selector:
+        boolean:
     redact:
       required: false
       example: "False"
       default: false
+      selector:
+        boolean:
 
 reload_code:
   name: Reload code
   description: >-
     For development. Unloads Bermuda, imports its Python files from disk again
     and sets it up, so a code change takes effect without restarting Home
-    Assistant. Config flow and manifest changes still need a restart.
+    Assistant. Config flow and manifest changes still need a restart. Needs an
+    administrator (or an automation or script).
 
 record_marker:
   name: Record marker
   description: >-
-    Writes a ground-truth marker ("I am standing at this spot now") into
-    Bermuda's position history. Needs Position history to be on.
+    Writes a ground-truth marker into Bermuda's position history: 'I am
+    standing at this spot now'. Used to measure how accurate the estimated
+    positions are. Needs Position history to be on, and an administrator (or
+    an automation or script). The response's `status` is `saved` once the
+    marker is written. If the history does not answer within a few seconds
+    it is `queued` instead: the marker is kept and written with the next
+    flush, so there is no need to record it again.
   fields:
     label:
       required: true
