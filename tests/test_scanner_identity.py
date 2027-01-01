@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -283,6 +284,7 @@ def _coordinator_with_proxy(options):
     coordinator._manager.async_current_scanners.return_value = {hascanner}
     coordinator._hascanners = set()
     coordinator._scanner_init_pending = True
+    coordinator._rssi_offset_fallback_logged = set()
     coordinator.devices = {}
     coordinator._scanners = set()
     coordinator.scanner_list_add = coordinator._scanners.add
@@ -375,6 +377,43 @@ def test_offset_too_large_for_a_float_is_ignored(huge):
     BermudaDataUpdateCoordinator._refresh_scanners(coordinator)
     (proxy,) = coordinator._scanners
     assert proxy.rssi_offset == 0
+
+
+def _fallback_logs(caplog):
+    return [r for r in caplog.records if r.levelno == logging.INFO and "is matched by" in r.getMessage()]
+
+
+def test_fallback_matched_offset_is_logged_once_at_info(caplog):
+    """An offset that becomes active through a fallback match is announced, once per scanner."""
+    caplog.set_level(logging.INFO, logger="custom_components.bermuda")
+    coordinator = _coordinator_with_proxy({CONF_RSSI_OFFSETS: {WIFI: 7}})
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator)
+    (proxy,) = coordinator._scanners
+    assert proxy.rssi_offset == 7
+    (record,) = _fallback_logs(caplog)
+    assert WIFI in record.getMessage()
+    assert BLE in record.getMessage()
+    assert MATCH_IDENTIFIER in record.getMessage()
+
+    # Later rebuilds apply it again, quietly.
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator, force=True)
+    BermudaDataUpdateCoordinator._refresh_scanner_rssi_offsets(coordinator)
+    assert proxy.rssi_offset == 7
+    assert len(_fallback_logs(caplog)) == 1
+
+
+@pytest.mark.parametrize(
+    "offsets",
+    [
+        pytest.param({BLE: 7, WIFI: 3}, id="exact-address"),
+        pytest.param({WIFI: 0}, id="fallback-but-zero"),
+    ],
+)
+def test_exact_or_zero_offsets_are_not_announced(caplog, offsets):
+    caplog.set_level(logging.INFO, logger="custom_components.bermuda")
+    coordinator = _coordinator_with_proxy({CONF_RSSI_OFFSETS: offsets})
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator)
+    assert _fallback_logs(caplog) == []
 
 
 def test_offsets_are_only_resolved_when_the_scanner_list_is_rebuilt():
