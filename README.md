@@ -475,8 +475,9 @@ a self-signed certificate.
   it. To clear the URL, organisation or bucket, empty the field and submit.
 - The data lands in four measurements: `bermuda_position` (the dot),
   `bermuda_range` (the distance to each scanner), `bermuda_marker` (your
-  markers) and `bermuda_scanner` (where the scanners are). Room shapes are
-  only kept in the SQLite file.
+  markers) and `bermuda_scanner` (where the scanners are, written as a whole
+  snapshot each time the layout changes). Room shapes, and the moment every
+  scanner position is removed, are only kept in the SQLite file.
 
 **Markers.** The `bermuda.record_marker` action writes a ground-truth marker
 ("I am standing at this spot now") into the history: `label`, and optionally

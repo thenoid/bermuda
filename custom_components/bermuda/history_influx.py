@@ -21,6 +21,8 @@ Measurements (all timestamps in ms):
     the scanner layout: tags ``scanner``, ``name``, ``floor``; fields ``x``, ``y``.
     Written as whole snapshots: every placed scanner, at the same time, each
     time the layout changes (a scanner missing from the latest one was removed).
+    An empty layout writes no point, so removing every scanner position is not
+    visible here; only the SQLite backend records that.
 ``bermuda_check``
     one point (field ``ok``) each time the options flow checks the settings.
 

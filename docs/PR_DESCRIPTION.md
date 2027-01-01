@@ -102,7 +102,14 @@ Home Assistant side:
   as the area race, a rotation guard for fresh MACs, down-weighting of
   USB/BlueZ scanners), gates to the floor of the device's Area, solves,
   smooths and writes plain values onto the device. Also the Position area
-  update.
+  update, and the one stale rule and "is this fix published" test
+  (`fix_is_stale`, `shown_status`, `has_published_fix`) that the coordinator
+  and all three position entities use.
+- `entity.py`: `BermudaViewEntity`, the rate limit shared by the Position
+  sensor, the Position area sensor and the Map position tracker. Each adds
+  only its own "publish at once" rule (the Euclidean deadband for the fix; a
+  room or floor change for the area sensor). The existing `_cached_ratelimit`
+  is not used because it is biased for signed coordinates.
 - `area_selection.py`: the area race, moved out of `coordinator.py`, plus the
   floor vote.
 - `coordinator.py`: a position step after area selection, only when
@@ -110,9 +117,8 @@ Home Assistant side:
   defaults and the options whitelist; `record_marker`; history start/stop;
   masking of location options and `position_*` fields in redacted dumps;
   RSSI offsets resolved onto scanner devices when the scanner list changes.
-- `sensor.py`: `BermudaSensorPosition` and `BermudaSensorPositionArea`, with
-  their own Euclidean-deadband rate limit (the existing `_cached_ratelimit`
-  is biased for signed coordinates). Also a fix for the per-scanner distance
+- `sensor.py`: `BermudaSensorPosition` and `BermudaSensorPositionArea`, on
+  `entity.BermudaViewEntity`. Also a fix for the per-scanner distance
   sensors' attributes.
 - `device_tracker.py`: `BermudaGeoTracker` (the Map position tracker).
 - `history.py`, `history_influx.py`, `history_wiring.py`: a backend-agnostic
@@ -201,7 +207,7 @@ These apply whether or not trilateration is enabled:
 
 ## Testing
 
-- The suite grows from 78 to 784 tests, all passing with the CI flags
+- The suite grows from 78 to 823 tests, all passing with the CI flags
   (`--timeout=9 -n auto`). New tests are deterministic (seeded where random)
   and each finishes well under the timeout.
 - Characterization tests for the area race were written and passing before
@@ -220,8 +226,14 @@ These apply whether or not trilateration is enabled:
 - The new options have tests that they reach `coordinator.options` (the
   whitelist silently drops unknown keys).
 - History: SQLite batching, retention, the size cap, shutdown, bad data, the
-  InfluxDB check and chunked writes (against a fake server), marker queueing,
-  and the evaluation script on generated files.
+  InfluxDB check and chunked writes (against a fake server: a refused chunk
+  is never resent, chunks written before a transient failure count as
+  written, 408/429/5xx are retried), marker queueing and marker writes still
+  in flight at shutdown, scanner layout snapshots, and the evaluation script
+  on generated files.
+- `tests/test_services_yaml.py` compares `services.yaml` with the registered
+  service schemas and `en.json`; `tests/test_position_consistency.py` pins
+  one stale rule and one rate limit across the position entities.
 - Not yet done: the field walkthrough below on a real install.
 
 ## Known limitations
