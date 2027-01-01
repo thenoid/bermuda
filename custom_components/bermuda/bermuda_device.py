@@ -714,6 +714,35 @@ class BermudaDevice:
 
         return _found_scanner
 
+    def freshest_adverts_by_scanner(
+        self, max_age: float, nowstamp: float, min_history: int = 3
+    ) -> dict[str, BermudaAdvert]:
+        """
+        Return one advert per scanner address: the best recent one, in a single pass.
+
+        A device can have several adverts per scanner (a metadevice gathers its
+        source addresses, and rotating MACs leave old adverts behind). Adverts
+        older than ``max_age`` seconds (by ``stamp``) or without a distance are
+        skipped. Among the rest, an advert with at least ``min_history`` entries
+        in ``hist_distance_by_interval`` beats a fresher one that has not been
+        smoothed yet, so a just-rotated address does not replace a settled
+        reading. Otherwise the freshest wins. Callers can check the winner's
+        history length to tell whether any smoothed advert was available.
+        """
+        oldest = nowstamp - max_age
+        best: dict[str, BermudaAdvert] = {}
+        best_key: dict[str, tuple[bool, float]] = {}
+        for advert in self.adverts.values():
+            stamp = advert.stamp
+            if stamp is None or stamp < oldest or advert.rssi_distance is None:
+                continue
+            key = (len(advert.hist_distance_by_interval) >= min_history, stamp)
+            scanner = advert.scanner_address
+            if scanner not in best_key or key > best_key[scanner]:
+                best[scanner] = advert
+                best_key[scanner] = key
+        return best
+
     def calculate_data(self):
         """
         Call after doing update_scanner() calls so that distances

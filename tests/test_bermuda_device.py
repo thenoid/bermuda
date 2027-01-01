@@ -299,3 +299,85 @@ def test_metadevice_does_not_recalculate_its_sources_adverts(mock_coordinator, b
         metadevice.calculate_data()
 
     assert [call.args[0] for call in calculate.call_args_list] == [shared]
+
+
+def _range_advert(scanner, device_address, stamp, history=5, distance=3.0):
+    """A stand-in BermudaAdvert carrying just what freshest_adverts_by_scanner reads."""
+    return SimpleNamespace(
+        scanner_address=scanner,
+        device_address=device_address,
+        stamp=stamp,
+        rssi_distance=distance,
+        hist_distance_by_interval=[distance] * history,
+    )
+
+
+def _with_adverts(device, *adverts):
+    for advert in adverts:
+        device.adverts[(advert.device_address, advert.scanner_address)] = advert
+    return device
+
+
+def test_freshest_adverts_by_scanner_picks_one_per_scanner(bermuda_device):
+    """A metadevice with two source addresses seen by one scanner returns the fresher advert."""
+    now = 1000.0
+    old = _range_advert("scanner_a", "source_1", now - 2)
+    new = _range_advert("scanner_a", "source_2", now - 1)
+    other = _range_advert("scanner_b", "source_1", now - 3)
+    _with_adverts(bermuda_device, old, new, other)
+    assert bermuda_device.freshest_adverts_by_scanner(6.0, now) == {"scanner_a": new, "scanner_b": other}
+    # get_scanner keeps its own behaviour.
+    assert bermuda_device.get_scanner("scanner_a") is new
+
+
+def test_freshest_adverts_by_scanner_prefers_a_smoothed_advert(bermuda_device):
+    """Just after a MAC rotation the fresh address has little history: keep the settled one."""
+    now = 1000.0
+    settled = _range_advert("scanner_a", "old_mac", now - 2, history=3)
+    rotated = _range_advert("scanner_a", "new_mac", now - 0.5, history=2)
+    _with_adverts(bermuda_device, settled, rotated)
+    assert bermuda_device.freshest_adverts_by_scanner(6.0, now) == {"scanner_a": settled}
+    # Once the new address has built up enough history, the fresher one wins.
+    rotated.hist_distance_by_interval.append(3.0)
+    assert bermuda_device.freshest_adverts_by_scanner(6.0, now) == {"scanner_a": rotated}
+    # With no smoothed option at all, the freshest unsmoothed advert is still returned.
+    settled.hist_distance_by_interval[:] = [3.0]
+    rotated.hist_distance_by_interval[:] = [3.0, 3.0]
+    assert bermuda_device.freshest_adverts_by_scanner(6.0, now) == {"scanner_a": rotated}
+    # min_history is configurable.
+    assert bermuda_device.freshest_adverts_by_scanner(6.0, now, min_history=1) == {"scanner_a": rotated}
+
+
+def test_freshest_adverts_by_scanner_applies_the_age_limit(bermuda_device):
+    now = 1000.0
+    stale = _range_advert("scanner_a", "source_1", now - 7)
+    never = _range_advert("scanner_b", "source_1", None)
+    unset = _range_advert("scanner_c", "source_1", 0)
+    no_range = _range_advert("scanner_d", "source_1", now - 1, distance=None)
+    _with_adverts(bermuda_device, stale, never, unset, no_range)
+    assert bermuda_device.freshest_adverts_by_scanner(6.0, now) == {}
+    # A stale but smoothed advert never beats a fresh unsmoothed one.
+    fresh = _range_advert("scanner_a", "source_2", now - 1, history=1)
+    _with_adverts(bermuda_device, fresh)
+    assert bermuda_device.freshest_adverts_by_scanner(6.0, now) == {"scanner_a": fresh}
+    assert bermuda_device.freshest_adverts_by_scanner(10.0, now) == {"scanner_a": stale}
+
+
+def test_freshest_adverts_by_scanner_keeps_usb_stamps(bermuda_device):
+    """Local (USB/BlueZ) scanners report stamps about 3 s behind; now-4 s must survive a 6 s cap."""
+    now = 1000.0
+    usb = _range_advert("usb_scanner", "source_1", now - 4)
+    _with_adverts(bermuda_device, usb)
+    assert bermuda_device.freshest_adverts_by_scanner(6.0, now) == {"usb_scanner": usb}
+    assert bermuda_device.freshest_adverts_by_scanner(3.0, now) == {}
+
+
+def test_freshest_adverts_by_scanner_with_real_adverts(bermuda_device, bermuda_scanner):
+    """The helper works on real BermudaAdvert objects, not just stand-ins."""
+    bermuda_device.process_advertisement(bermuda_scanner, MagicMock())
+    advert = next(iter(bermuda_device.adverts.values()))
+    assert isinstance(advert, BermudaAdvert)
+    advert.stamp = 500.0
+    advert.rssi_distance = 2.0
+    advert.hist_distance_by_interval[:] = [2.0, 2.0, 2.0]
+    assert bermuda_device.freshest_adverts_by_scanner(6.0, 503.0) == {bermuda_scanner.address: advert}
