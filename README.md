@@ -161,6 +161,10 @@ at its top-left corner: `left = x / 14 * 100 %` and `top = y / 10 * 100 %`.
 (If the origin is elsewhere, subtract the metre value at the image's left or
 top edge first.)
 
+The two examples below are starting points rather than tested recipes: both
+cards change their syntax between versions, so check their docs if a snippet
+doesn't work for you.
+
 **picture-elements + [card-mod](https://github.com/thomasloven/lovelace-card-mod):**
 
 ```yaml
@@ -220,10 +224,10 @@ recorder:
       - sensor.*_position
 ```
 
-Keeping a history of positions is a separate, opt-in **Position history**
-option that writes to its own file, not to the recorder. To measure how
-accurate the estimates are in your home, see
-[the marked-spot walkthrough](docs/trilateration-walkthrough.md).
+Keeping a history of positions will be a separate, opt-in option that writes
+to its own file, not to the recorder. It is not in the options yet; it is
+planned for a later update. To measure how accurate the estimates are in your
+home, see [the marked-spot walkthrough](docs/trilateration-walkthrough.md).
 
 ## FAQ
 
