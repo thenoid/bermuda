@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -53,13 +52,13 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util.dt import get_age, now
 
+from . import area_selection
 from .bermuda_device import BermudaDevice
 from .bermuda_irk import BermudaIrkManager
 from .const import (
     _LOGGER,
     _LOGGER_SPAM_LESS,
     ADDR_TYPE_PRIVATE_BLE_DEVICE,
-    AREA_MAX_AD_AGE,
     BDADDR_TYPE_NOT_MAC48,
     BDADDR_TYPE_RANDOM_RESOLVABLE,
     CONF_ATTENUATION,
@@ -105,7 +104,6 @@ if TYPE_CHECKING:
     from homeassistant.components.bluetooth.manager import HomeAssistantBluetoothManager
 
     from . import BermudaConfigEntry
-    from .bermuda_advert import BermudaAdvert
 
 Cancellable = Callable[[], None]
 
@@ -1284,250 +1282,14 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
     def _refresh_areas_by_min_distance(self):
         """Set area for ALL devices based on closest beacon."""
-        for device in self.devices.values():
-            if (
-                # device.is_scanner is not True  # exclude scanners.
-                device.create_sensor  # include any devices we are tracking
-                # or device.metadevice_type in METADEVICE_SOURCETYPES  # and any source devices for PBLE, ibeacon etc
-            ):
-                self._refresh_area_by_min_distance(device)
+        area_selection.refresh_areas_by_min_distance(self.devices.values(), self._refresh_area_by_min_distance)
 
-    @dataclass
-    class AreaTests:
-        """
-        Holds the results of Area-based tests.
-
-        Likely to become a stand-alone class for performing the whole area-selection
-        process.
-        """
-
-        device: str = ""
-        scannername: tuple[str, str] = ("", "")
-        areas: tuple[str, str] = ("", "")
-        pcnt_diff: float = 0  # distance percentage difference.
-        same_area: bool = False  # The old scanner is in the same area as us.
-        # last_detection: tuple[float, float] = (0, 0)  # bt manager's last_detection field. Compare with ours.
-        last_ad_age: tuple[float, float] = (0, 0)  # seconds since we last got *any* ad from scanner
-        this_ad_age: tuple[float, float] = (0, 0)  # how old the *current* advert is on this scanner
-        distance: tuple[float, float] = (0, 0)
-        hist_min_max: tuple[float, float] = (0, 0)  # min/max distance from history
-        # velocity: tuple[float, float] = (0, 0)
-        # last_closer: tuple[float, float] = (0, 0)  # since old was closer and how long new has been closer
-        reason: str | None = None  # reason/result
-
-        def sensortext(self) -> str:
-            """Return a text summary suitable for use in a sensor entity."""
-            out = ""
-            for var, val in vars(self).items():
-                out += f"{var}|"
-                if isinstance(val, tuple):
-                    for v in val:
-                        if isinstance(v, float):
-                            out += f"{v:.2f}|"
-                        else:
-                            out += f"{v}"
-                    # out += "\n"
-                elif var == "pcnt_diff":
-                    out += f"{val:.3f}"
-                else:
-                    out += f"{val}"
-                out += "\n"
-            return out[:255]
-
-        def __str__(self) -> str:
-            """
-            Create string representation for easy debug logging/dumping
-            and potentially a sensor for logging Area decisions.
-            """
-            out = ""
-            for var, val in vars(self).items():
-                out += f"** {var:20} "
-                if isinstance(val, tuple):
-                    for v in val:
-                        if isinstance(v, float):
-                            out += f"{v:.2f} "
-                        else:
-                            out += f"{v} "
-                    out += "\n"
-                elif var == "pcnt_diff":
-                    out += f"{val:.3f}\n"
-                else:
-                    out += f"{val}\n"
-            return out
+    # The Area-test results class now lives in area_selection; kept here for existing callers.
+    AreaTests = area_selection.AreaTests
 
     def _refresh_area_by_min_distance(self, device: BermudaDevice):
         """Very basic Area setting by finding closest proxy to a given device."""
-        # The current area_scanner (which might be None) is the one to beat.
-        incumbent: BermudaAdvert | None = device.area_advert
-
-        _max_radius = self.options.get(CONF_MAX_RADIUS, DEFAULT_MAX_RADIUS)
-        nowstamp = monotonic_time_coarse()
-
-        tests = self.AreaTests()
-        tests.device = device.name
-
-        _superchatty = False  # Set to true for very verbose logging about area wins
-        # if device.name in ("Ash Pixel IRK", "Garage", "Melinda iPhone"):
-        #     _superchatty = True
-
-        for challenger in device.adverts.values():
-            # Check each scanner and any time one is found to be closer / better than
-            # the existing closest_scanner, replace it. At the end we should have the
-            # right one. In theory.
-            #
-            # Note that rssi_distance is smoothed/filtered, and might be None if the last
-            # reading was old enough that our algo decides it's "away".
-            #
-            # Every loop, every test is just a two-way race.
-
-            # Is the challenger an invalid contender?
-            if (
-                # no competing against ourselves...
-                incumbent is challenger  # no competing against ourselves.
-            ):
-                continue
-
-            # No winning with stale adverts. If we didn't win back when it was fresh,
-            # we've no business winning now. This guards against a single advert
-            # being reported by two proxies at slightly different times, and the area
-            # switching to the later one after the reading times out on the first.
-            # The timeout value is fairly arbitrary, if it's too small then we risk
-            # ignoring valid reports from slow proxies (or if our processing loop is
-            # delayed / lengthened). Too long and we add needless jumping around for a
-            # device that isn't actually being actively detected.
-            if challenger.stamp < nowstamp - AREA_MAX_AD_AGE:
-                # our ad is too old.
-                continue
-
-            # If we are too far away or don't have an area, we cannot win...
-            # A scanner may define its own tighter max_radius (per-scanner override
-            # of the global CONF_MAX_RADIUS; 0 = use global) so that an over-reading
-            # proxy cannot claim a device that is really beyond its useful range.
-            challenger_max_radius = challenger.scanner_device.max_radius or _max_radius
-            if (
-                challenger.rssi_distance is None
-                or challenger.rssi_distance > challenger_max_radius
-                or challenger.area_id is None
-            ):
-                continue
-
-            # At this point the challenger is a vaild contender...
-
-            # Is the incumbent a valid contender?
-
-            # If closest scanner lacks critical data, we win.
-            if (
-                incumbent is None or incumbent.rssi_distance is None or incumbent.area_id is None
-                # Extra checks that are redundant but make linting easier later...
-                # or closest_advert.hist_distance_by_interval is None
-            ):
-                # Default Instawin!
-                incumbent = challenger
-                if _superchatty:
-                    _LOGGER.debug(
-                        "%s IS closesr to %s: Encumbant is invalid",
-                        device.name,
-                        challenger.name,
-                    )
-                continue
-
-            # NOTE:
-            # From here on in, don't award a win directly. Instead award a loss if the new scanner is
-            # not a contender, but otherwise build a set of test scores and make a determination at the
-            # end.
-
-            # If we ARE NOT ACTUALLY CLOSER(!) we can not win.
-            if incumbent.rssi_distance < challenger.rssi_distance:
-                # we are not even closer!
-                continue
-
-            tests.reason = None  # ensure we don't trigger logging if no decision was made.
-            tests.same_area = incumbent.area_id == challenger.area_id
-            tests.areas = (incumbent.area_name or "", challenger.area_name or "")
-            tests.scannername = (incumbent.name, challenger.name)
-            tests.distance = (incumbent.rssi_distance, challenger.rssi_distance)
-            # tests.velocity = (
-            #     next((val for val in closest_scanner.hist_velocity), 0),
-            #     next((val for val in scanner.hist_velocity), 0),
-            # )
-
-            # How recently have we heard from the scanners themselves (not just for this device's adverts)?
-            tests.last_ad_age = (
-                nowstamp - incumbent.scanner_device.last_seen,
-                nowstamp - challenger.scanner_device.last_seen,
-            )
-
-            # How old are the ads?
-            tests.this_ad_age = (
-                nowstamp - incumbent.stamp,
-                nowstamp - challenger.stamp,
-            )
-
-            # Calculate the percentage difference between the challenger and incumbent's distances
-            _pda = challenger.rssi_distance
-            _pdb = incumbent.rssi_distance
-            tests.pcnt_diff = abs(_pda - _pdb) / ((_pda + _pdb) / 2)
-
-            # Same area. Confirm freshness and distance.
-            if (
-                tests.same_area
-                and (tests.this_ad_age[0] > tests.this_ad_age[1] + 1)
-                and tests.distance[0] >= tests.distance[1]
-            ):
-                tests.reason = "WIN awarded for same area, newer, closer advert"
-                incumbent = challenger
-                continue
-
-            # Hysteresis.
-            # If our worst reading in max_seconds is still closer than the incumbent's **best** reading
-            # in that time, and we are over a PD threshold, we win.
-            #
-            min_history = 3  # we must have at least this much history
-            history_window = 5  # the time period to compare between us and incumbent
-            pdiff_outright = 0.30  # Percentage difference to win outright / instantly
-            pdiff_historical = 0.15  # Percentage difference required to win on historical test
-            if len(challenger.hist_distance_by_interval) > min_history:  # we have enough history, let's go..
-                tests.hist_min_max = (
-                    min(
-                        incumbent.hist_distance_by_interval[:history_window]
-                    ),  # The closest that the incumbent has been
-                    max(
-                        challenger.hist_distance_by_interval[:history_window]
-                    ),  # The **furthest** we have been in that time
-                )
-                if (
-                    tests.hist_min_max[1] < tests.hist_min_max[0]
-                    and tests.pcnt_diff > pdiff_historical  # and we're significantly closer.
-                ):
-                    tests.reason = "WIN on historical min/max"
-                    incumbent = challenger
-                    continue
-
-            if tests.pcnt_diff < pdiff_outright:
-                # Didn't make the cut. We're not "different enough" given how
-                # recently the previous nearest was updated.
-                tests.reason = "LOSS - failed on percentage_difference"
-                continue
-
-            # If we made it through all of that, we're winning, so far!
-            tests.reason = "WIN by not losing!"
-
-            incumbent = challenger
-
-        if _superchatty and tests.reason is not None:
-            _LOGGER.info(
-                "***************\n**************** %s *******************\n%s",
-                tests.reason,
-                tests,
-            )
-
-        _superchatty = False
-
-        if device.area_advert != incumbent and tests.reason is not None:
-            device.diag_area_switch = tests.sensortext()
-
-        # Apply the newly-found closest scanner (or apply None if we didn't find one)
-        device.apply_scanner_selection(incumbent)
+        area_selection.refresh_area_by_min_distance(device, self.options)
 
     def _refresh_scanners(self, force=False):
         """

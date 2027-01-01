@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 import pytest
 from bluetooth_data_tools import monotonic_time_coarse
 
+from custom_components.bermuda import area_selection
 from custom_components.bermuda.bermuda_device import BermudaDevice
 from custom_components.bermuda.const import AREA_MAX_AD_AGE, CONF_MAX_RADIUS
 from custom_components.bermuda.coordinator import BermudaDataUpdateCoordinator
@@ -611,3 +612,81 @@ def test_floor_cleared_when_no_scanner_qualifies(real_device):
     assert real_device.area_advert is None
     assert (real_device.area_id, real_device.floor_id, real_device.floor_level) == (None, None, None)
     assert real_device.area_distance is None
+
+
+# ---------------------------------------------------------------------------
+# The extracted module and its floor-vote seam.
+# ---------------------------------------------------------------------------
+
+
+def test_coordinator_area_tests_is_the_module_class():
+    assert BermudaDataUpdateCoordinator.AreaTests is area_selection.AreaTests
+
+
+@pytest.mark.parametrize("options", [{}, {CONF_MAX_RADIUS: 5.0}, {"some_future_option": True}])
+def test_no_candidate_policy_by_default(options):
+    assert area_selection.candidate_policy_for(options) is None
+
+
+def test_module_entry_point_matches_coordinator_wrapper():
+    near = _advert("near", "kitchen", 2.0)
+    far = _advert("far", "lounge", 5.0)
+    device, selected = _device([far, near])
+    area_selection.refresh_area_by_min_distance(device, {CONF_MAX_RADIUS: 20.0})
+    assert selected == [near]
+    assert _reason(device) == "WIN by not losing!"
+
+
+def test_explicit_nowstamp_controls_staleness():
+    advert = _advert("a", "kitchen", 2.0)
+    device, selected = _device([advert])
+    area_selection.refresh_area_by_min_distance(device, {}, nowstamp=advert.stamp + AREA_MAX_AD_AGE + 1)
+    assert selected == [None]
+
+
+def test_is_area_candidate():
+    now = monotonic_time_coarse()
+    assert area_selection.is_area_candidate(_advert("ok", "kitchen", 2.0), 20.0, now)
+    assert not area_selection.is_area_candidate(_advert("old", "kitchen", 2.0, age=AREA_MAX_AD_AGE + 1), 20.0, now)
+    assert not area_selection.is_area_candidate(_advert("far", "kitchen", 21.0), 20.0, now)
+    assert not area_selection.is_area_candidate(_advert("noarea", None, 2.0), 20.0, now)
+    assert area_selection.is_area_candidate(_advert("wide", "yard", 25.0, scanner=_scanner(max_radius=30.0)), 20.0, now)
+
+
+def test_run_area_race_has_no_side_effects():
+    incumbent = _advert("inc", "kitchen", 6.0)
+    challenger = _advert("chal", "lounge", 2.0)
+    device, selected = _device([incumbent, challenger], incumbent=incumbent, diag="previous")
+    winner, tests = area_selection.run_area_race(
+        device, incumbent, device.adverts.values(), 20.0, monotonic_time_coarse()
+    )
+    assert winner is challenger
+    assert tests.reason == "WIN by not losing!"
+    assert selected == []
+    assert device.area_advert is incumbent
+    assert device.diag_area_switch == "previous"
+
+
+def test_candidate_policy_seam_can_restrict_candidates_and_drop_incumbent(monkeypatch):
+    """
+    A policy (eg the wave 2 floor vote) can narrow the race and unseat the incumbent.
+
+    Here the "basement" advert is nearest and is the incumbent, but a policy that
+    only allows first-floor adverts makes the first-floor scanner win.
+    """
+    basement = _advert("basement", "theater", 1.0)
+    first_near = _advert("first near", "living", 3.0)
+    first_far = _advert("first far", "kitchen", 8.0)
+    calls = []
+
+    def first_floor_only(device, incumbent, candidates, max_radius, nowstamp):
+        calls.append((incumbent, max_radius))
+        on_floor = [a for a in candidates if a.area_id in {"living", "kitchen"}]
+        return (None if incumbent not in on_floor else incumbent), on_floor
+
+    monkeypatch.setattr(area_selection, "candidate_policy_for", lambda options: first_floor_only)
+    device, selected = _device([basement, first_far, first_near], incumbent=basement)
+    area_selection.refresh_area_by_min_distance(device, {CONF_MAX_RADIUS: 15.0})
+    assert calls == [(basement, 15.0)]
+    assert selected == [first_near]
+    assert _reason(device) == "WIN by not losing!"
