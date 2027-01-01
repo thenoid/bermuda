@@ -36,8 +36,13 @@ Failures:
   short backoff; if it keeps failing the batch is handed back to the recorder
   (which keeps it and tries again at the next flush, dropping the oldest
   samples with a rate-limited warning if its buffer fills up);
-* HTTP 401/403 (bad token), 404 (unknown org or bucket) and TLS errors
-  disable the backend with one clear log message, until Bermuda is reloaded;
+* HTTP 401/403 (bad token), 404 (unknown org or bucket), a redirect (3xx)
+  and TLS errors disable the backend with one clear log message, until
+  Bermuda is reloaded. Redirects are never followed: aiohttp would turn a
+  302 into a GET to, say, a proxy's sign-in page, whose 2xx would count as
+  written while nothing is stored, and would send a 307/308's body to a
+  host nobody configured. The settings check reports where the server
+  redirects to, so the final URL can be entered instead;
 * any other 4xx means the data itself was refused: only the request that got
   it is lost. A batch is sent in chunks of whole samples, so the other chunks
   of the batch are still written and only the samples of the refused chunk
@@ -58,7 +63,8 @@ waiting) included; whatever is not written by then is dropped by the recorder
 with a log line.
 
 The token is never logged, and log messages show the URL without any
-credentials or query string.
+credentials or query string. A URL with a user name or password is refused
+(the token is the only credential; aiohttp refuses to send both).
 """
 
 from __future__ import annotations
@@ -113,6 +119,9 @@ ERROR_ORG_REQUIRED = "influx_org_required"
 ERROR_BUCKET_REQUIRED = "influx_bucket_required"
 ERROR_TOKEN_REQUIRED = "influx_token_required"  # noqa: S105 - a translation key, not a token
 ERROR_REJECTED = "influx_rejected"
+ERROR_REDIRECT = "influx_redirect"
+ERROR_URL_CREDENTIALS = "influx_url_credentials"
+ERROR_TOKEN_NEW_SERVER = "influx_token_new_server"  # noqa: S105 - a translation key, not a token
 
 # The point the config-flow check writes (see async_validate_influx).
 MEASUREMENT_CHECK = "bermuda_check"
@@ -289,15 +298,60 @@ def write_url(url: str) -> str:
     return str(URL(url.strip()).with_query(None).with_fragment(None)).rstrip("/") + WRITE_PATH
 
 
-def is_valid_url(url: Any) -> bool:
-    """True for an absolute http(s) URL with a host."""
+def url_error(url: Any) -> str | None:
+    """
+    Why ``url`` cannot be the InfluxDB address (an ``ERROR_*`` key), or None if it can.
+
+    It must be an absolute http(s) URL with a host, and without a user name or
+    password: the token is the only credential, and aiohttp refuses a request
+    that has both (it raises ValueError).
+    """
     if not isinstance(url, str) or not url.strip():
-        return False
+        return ERROR_INVALID_URL
     try:
         parsed = URL(url.strip())
     except (TypeError, ValueError):
-        return False
-    return parsed.scheme in ("http", "https") and bool(parsed.host)
+        return ERROR_INVALID_URL
+    if parsed.scheme not in ("http", "https") or not parsed.host:
+        return ERROR_INVALID_URL
+    if parsed.user is not None or parsed.password is not None:
+        return ERROR_URL_CREDENTIALS
+    return None
+
+
+def is_valid_url(url: Any) -> bool:
+    """True for an absolute http(s) URL with a host and no user name or password."""
+    return url_error(url) is None
+
+
+def server_origin(url: Any) -> tuple[str, str, int | None] | None:
+    """``(scheme, host, port)`` of a URL, the port filled in for http(s); None if it has none (eg empty)."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        parsed = URL(url.strip())
+    except (TypeError, ValueError):
+        return None
+    if not parsed.is_absolute() or not parsed.host:
+        return None
+    return (parsed.scheme.lower(), parsed.host.lower(), parsed.port)
+
+
+def redirect_target(request_url: str, location: str | None) -> str:
+    """
+    Where a redirect points, for a log line or the options form: no credentials or query.
+
+    A relative ``Location`` is resolved against the request's URL, and the
+    write path is taken off, so a redirect to InfluxDB's own write endpoint
+    shows the base URL to enter instead.
+    """
+    if not location:
+        return "no address given"
+    try:
+        target = URL(request_url).join(URL(location))
+    except (TypeError, ValueError):
+        return "an invalid address"
+    return safe_url(str(target)).removesuffix(WRITE_PATH)
 
 
 class _Outcome(Enum):
@@ -421,15 +475,21 @@ class InfluxHistoryBackend(HistoryBackend):
                     data=body,
                     headers=self._headers,
                     timeout=aiohttp.ClientTimeout(total=timeout),
+                    # Never followed: see the module docstring.
+                    allow_redirects=False,
                 ) as resp,
             ):
                 status = resp.status
                 if 200 <= status < 300:
                     return _Outcome.OK, ""
-                try:
-                    detail = (await resp.text())[:200]
-                except (aiohttp.ClientError, TimeoutError, UnicodeDecodeError):
-                    detail = ""
+                if 300 <= status < 400:
+                    # For a redirect, the detail is where it points (see _classify).
+                    detail = redirect_target(self._write_url, resp.headers.get("Location"))
+                else:
+                    try:
+                        detail = (await resp.text())[:200]
+                    except (aiohttp.ClientError, TimeoutError, UnicodeDecodeError):
+                        detail = ""
         except TimeoutError:
             if status is None:
                 return _Outcome.RETRY, f"timed out after {timeout:.0f} s"
@@ -440,10 +500,24 @@ class InfluxHistoryBackend(HistoryBackend):
         except aiohttp.ClientError as err:
             if status is None:
                 return _Outcome.RETRY, f"{type(err).__name__}: {err}"
+        except ValueError as err:
+            # aiohttp refused to make the request at all (eg a URL with a user name or
+            # password next to the token). Only the type: the message could quote a header.
+            self._disable(
+                f"cannot be written to: the request was refused before it was sent ({type(err).__name__})."
+                " Check the URL (no user name or password in it: the token is sent separately)"
+            )
+            return _Outcome.FATAL, ""
         return self._classify(status, detail)
 
     def _classify(self, status: int, detail: str) -> tuple[_Outcome, str]:
-        """The outcome of a non-2xx response; disables the backend for auth and not-found errors."""
+        """The outcome of a non-2xx response; disables the backend for redirects, auth and not-found errors."""
+        if 300 <= status < 400:
+            self._disable(
+                f"answered with a redirect (HTTP {status} to {detail}). Bermuda does not follow"
+                " redirects: enter the final address as the URL"
+            )
+            return _Outcome.FATAL, ""
         if status in (401, 403):
             self._disable(f"refused the token (HTTP {status}); it needs write access to bucket {self._bucket!r}")
             return _Outcome.FATAL, ""
@@ -673,10 +747,12 @@ async def async_validate_influx(
 
     The organisation is required: InfluxDB 2.x needs it on every write
     (InfluxDB 3 accepts any value and ignores it). A 400 (or other refusal)
-    comes back with the server's own message for the form.
+    comes back with the server's own message for the form. A redirect is not
+    followed (the history would not follow it either): it comes back as
+    ERROR_REDIRECT with where it points, so the final URL can be entered.
     """
-    if not is_valid_url(url):
-        return InfluxCheck(ERROR_INVALID_URL)
+    if error := url_error(url):
+        return InfluxCheck(error)
     if not str(org or "").strip():
         return InfluxCheck(ERROR_ORG_REQUIRED)
     session = async_get_clientsession(hass, verify_ssl=verify_ssl)
@@ -688,26 +764,44 @@ async def async_validate_influx(
             data=check_line().encode("utf-8"),
             headers={"Authorization": f"Token {token}", "Content-Type": "text/plain; charset=utf-8"},
             timeout=aiohttp.ClientTimeout(total=request_timeout),
+            allow_redirects=False,
         ) as resp:
             status = resp.status
-            if not 200 <= status < 300:
+            if 300 <= status < 400:
+                # For a redirect, "text" is where it points (see _check_failure).
+                text = redirect_target(write_url(url), resp.headers.get("Location"))
+            elif not 200 <= status < 300:
                 try:
                     text = await resp.text()
                 except (aiohttp.ClientError, TimeoutError, UnicodeDecodeError):
                     text = ""
-    except aiohttp.ClientSSLError:
-        return InfluxCheck(ERROR_SSL)
-    except (aiohttp.ClientError, TimeoutError) as err:
+    except (aiohttp.ClientError, TimeoutError, ValueError) as err:
         _LOGGER.debug("InfluxDB check of %s failed: %s", safe_url(url), type(err).__name__)
-        return InfluxCheck(ERROR_CANNOT_CONNECT)
+        return InfluxCheck(_request_error(err))
     if 200 <= status < 300:
         return None
     _LOGGER.debug("InfluxDB check of %s: HTTP %s", safe_url(url), status)
     return _check_failure(status, text)
 
 
+def _request_error(err: BaseException) -> str:
+    """The form error for a settings check whose request failed without an answer."""
+    if isinstance(err, aiohttp.ClientSSLError):
+        return ERROR_SSL
+    if isinstance(err, ValueError):
+        # aiohttp refused to make the request at all (see InfluxHistoryBackend._post_once).
+        return ERROR_INVALID_URL
+    return ERROR_CANNOT_CONNECT
+
+
 def _check_failure(status: int, text: str) -> InfluxCheck:
-    """Why a non-2xx answer to the settings check means the settings cannot be used."""
+    """
+    Why a non-2xx answer to the settings check means the settings cannot be used.
+
+    ``text`` is the answer's body, or for a redirect (3xx) where it points.
+    """
+    if 300 <= status < 400:
+        return InfluxCheck(ERROR_REDIRECT, f"HTTP {status} to {text}")
     message = _server_message(text) or f"HTTP {status}"
     if 400 <= status < 500 and status not in _VALIDATION_ERRORS and status not in _RETRY_STATUSES:
         # The server refused the write itself: every history write would be refused the same way.

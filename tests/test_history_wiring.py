@@ -51,7 +51,10 @@ from custom_components.bermuda.history import HistoryDataError, PositionHistoryR
 from custom_components.bermuda.history_influx import (
     ERROR_BUCKET_REQUIRED,
     ERROR_ORG_REQUIRED,
+    ERROR_REDIRECT,
+    ERROR_TOKEN_NEW_SERVER,
     ERROR_TOKEN_REQUIRED,
+    ERROR_URL_CREDENTIALS,
     InfluxHistoryBackend,
 )
 
@@ -874,7 +877,9 @@ async def test_options_step_influx_saves_and_keeps_saved_token(hass: HomeAssista
         return AiohttpClientMockResponse(method, url, status=204)
 
     aioclient_mock.post(INFLUX_WRITE, side_effect=answer)
-    flow = await _flow(hass, {CONF_HISTORY_INFLUX_TOKEN: TOKEN})
+    # Saved for the same server (another path and a trailing slash do not make it another one).
+    saved = {CONF_HISTORY_INFLUX_TOKEN: TOKEN, CONF_HISTORY_INFLUX_URL: "http://INFLUX.test:8086/old/"}
+    flow = await _flow(hass, saved)
     user_input = _form_input(**{k: v for k, v in INFLUX_OPTIONS.items() if k != CONF_HISTORY_INFLUX_TOKEN})
     user_input[CONF_HISTORY_INFLUX_URL] = f"  {INFLUX_URL}  "
     result = await flow.async_step_position_history(user_input)
@@ -886,9 +891,63 @@ async def test_options_step_influx_saves_and_keeps_saved_token(hass: HomeAssista
     assert headers["Authorization"] == f"Token {TOKEN}"
     assert url.query["org"] == "home"
 
-    flow = await _flow(hass, {CONF_HISTORY_INFLUX_TOKEN: TOKEN})
+    flow = await _flow(hass, saved)
     result = await flow.async_step_position_history(user_input | {CONF_HISTORY_INFLUX_TOKEN: " new-token "})
     assert result["data"][CONF_HISTORY_INFLUX_TOKEN] == "new-token"
+
+
+@pytest.mark.parametrize(
+    "new_url",
+    ["http://elsewhere.test:8086", "https://influx.test:8086", "http://influx.test:9999", "http://influx.test"],
+)
+async def test_options_step_never_sends_the_saved_token_to_another_server(hass: HomeAssistant, aioclient_mock, new_url):
+    """A new scheme, host or port needs the token again: the saved one is not sent there."""
+    aioclient_mock.post(f"{new_url}/api/v2/write", status=204)
+    flow = await _flow(hass, _saved_influx_options())
+    user_input = _form_input(**_saved_influx_options())
+    del user_input[CONF_HISTORY_INFLUX_TOKEN]
+    result = await flow.async_step_position_history(user_input | {CONF_HISTORY_INFLUX_URL: new_url})
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: ERROR_TOKEN_NEW_SERVER}
+    assert aioclient_mock.call_count == 0
+    # Typing the token in goes through.
+    result = await flow.async_step_position_history(
+        user_input | {CONF_HISTORY_INFLUX_URL: new_url, CONF_HISTORY_INFLUX_TOKEN: "other-token"}
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_HISTORY_INFLUX_TOKEN] == "other-token"
+    assert aioclient_mock.mock_calls[0][3]["Authorization"] == "Token other-token"
+
+    # With SQLite chosen, the old server's token is dropped rather than kept for the new URL.
+    flow = await _flow(hass, _saved_influx_options() | {CONF_HISTORY_BACKEND: "sqlite"})
+    result = await flow.async_step_position_history(
+        user_input | {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_INFLUX_URL: new_url}
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert CONF_HISTORY_INFLUX_TOKEN not in result["data"]
+
+
+async def test_options_step_url_with_credentials_is_a_form_error(hass: HomeAssistant, aioclient_mock):
+    flow = await _flow(hass, {})
+    user_input = _form_input(**_saved_influx_options())
+    result = await flow.async_step_position_history(
+        user_input | {CONF_HISTORY_INFLUX_URL: "http://admin:pw@influx.test:8086"}
+    )
+    assert result["errors"] == {CONF_HISTORY_INFLUX_URL: ERROR_URL_CREDENTIALS}
+    assert aioclient_mock.call_count == 0
+
+
+async def test_options_step_redirect_shows_where_it_points(hass: HomeAssistant, aioclient_mock):
+    async def answer(method, url, data):
+        return AiohttpClientMockResponse(method, url, status=302, headers={"Location": "https://sso.test/login?x=1"})
+
+    aioclient_mock.post(INFLUX_WRITE, side_effect=answer)
+    flow = await _flow(hass, {})
+    result = await flow.async_step_position_history(_form_input(**_saved_influx_options()))
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {"base": ERROR_REDIRECT}
+    assert result["description_placeholders"]["influx_message"] == "HTTP 302 to https://sso.test/login"
+    assert flow.options.get(CONF_HISTORY_BACKEND) is None  # nothing saved
 
 
 async def test_dump_devices_masks_token_on_stand_in():

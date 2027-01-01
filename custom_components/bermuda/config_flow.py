@@ -108,11 +108,12 @@ from .geo import (
 from .history import default_sqlite_path
 from .history_influx import (
     ERROR_BUCKET_REQUIRED,
-    ERROR_INVALID_URL,
     ERROR_ORG_REQUIRED,
+    ERROR_TOKEN_NEW_SERVER,
     ERROR_TOKEN_REQUIRED,
     async_validate_influx,
-    is_valid_url,
+    server_origin,
+    url_error,
 )
 from .positioning import finite_float, resolve_positions
 from .rooms import PolygonError, format_points, make_room, overlapping, parse_points
@@ -461,7 +462,10 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
         The device list is empty by default: nothing is recorded until devices
         are chosen. The InfluxDB token is never shown: leave its field empty to
         keep the saved one, or tick "remove the saved token"; choosing Off
-        removes it too. Clearing the URL, organisation or bucket field clears
+        removes it too. The saved token is kept only while the URL points to
+        the same server (scheme, host and port) it was saved with, or is
+        emptied: it is never sent to a new server, which needs its token
+        entered again. Clearing the URL, organisation or bucket field clears
         the saved value (the form leaves an emptied field out of its input).
         Choosing InfluxDB checks the settings by writing one ``bermuda_check``
         point before saving (see history_influx.async_validate_influx).
@@ -496,8 +500,14 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             values[CONF_HISTORY_DEVICES] = [str(address) for address in values[CONF_HISTORY_DEVICES] or []]
             values[CONF_HISTORY_INFLUX_VERIFY_SSL] = bool(values[CONF_HISTORY_INFLUX_VERIFY_SSL])
             token = str(user_input.get(CONF_HISTORY_INFLUX_TOKEN) or "").strip()
+            new_server = False
             if not token and not user_input.get(CONF_HISTORY_INFLUX_CLEAR_TOKEN):
-                token = saved_token
+                new_origin = server_origin(values[CONF_HISTORY_INFLUX_URL])
+                if new_origin is None or new_origin == server_origin(self.options.get(CONF_HISTORY_INFLUX_URL)):
+                    token = saved_token
+                else:
+                    # Never hand one server's token to another one.
+                    new_server = bool(saved_token)
             if values[CONF_HISTORY_BACKEND] == HISTORY_BACKEND_OFF:
                 token = ""  # history off: do not keep a credential around
             for key, low, high in (
@@ -512,14 +522,14 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             if values[CONF_HISTORY_BACKEND] not in HISTORY_BACKENDS:
                 errors[CONF_HISTORY_BACKEND] = "history_invalid_backend"
             elif values[CONF_HISTORY_BACKEND] == HISTORY_BACKEND_INFLUXDB and not errors:
-                if not is_valid_url(values[CONF_HISTORY_INFLUX_URL]):
-                    errors[CONF_HISTORY_INFLUX_URL] = ERROR_INVALID_URL
+                if url_problem := url_error(values[CONF_HISTORY_INFLUX_URL]):
+                    errors[CONF_HISTORY_INFLUX_URL] = url_problem
                 elif not values[CONF_HISTORY_INFLUX_ORG]:
                     errors[CONF_HISTORY_INFLUX_ORG] = ERROR_ORG_REQUIRED
                 elif not values[CONF_HISTORY_INFLUX_BUCKET]:
                     errors[CONF_HISTORY_INFLUX_BUCKET] = ERROR_BUCKET_REQUIRED
                 elif not token:
-                    errors[CONF_HISTORY_INFLUX_TOKEN] = ERROR_TOKEN_REQUIRED
+                    errors[CONF_HISTORY_INFLUX_TOKEN] = ERROR_TOKEN_NEW_SERVER if new_server else ERROR_TOKEN_REQUIRED
                 elif check := await async_validate_influx(
                     self.hass,
                     values[CONF_HISTORY_INFLUX_URL],
