@@ -95,7 +95,7 @@ class ScannerMatch:
     """
     One stored entry resolved to one current scanner.
 
-    Attributes:
+    Fields:
         key: the entry's key exactly as it appears in the stored mapping.
         scanner: the current scanner object the entry belongs to.
         address: the scanner's current address, normalised. Use this as the
@@ -189,14 +189,14 @@ def resolve_scanner_entries(
     """
     Match the entries of an address-keyed mapping to current scanners.
 
-    Args:
+    Inputs:
         stored: ``{stored address: value}``. ``None`` is treated as empty.
         scanners: the current scanner objects (see the module docstring).
         unique_ids: optional ``{stored address: unique_id}``. When given it
             is the only source of stored unique_ids; when omitted, a mapping
             value's ``"unique_id"`` item is used.
 
-    Returns:
+    Result:
         ``{stored key: ScannerMatch}`` for every entry that resolved. Entries
         that did not resolve are absent, and must be kept by the caller.
 
@@ -335,7 +335,7 @@ def merge_scanner_values(
     """
     Merge edits for current scanners into an address-keyed mapping, losing nothing else.
 
-    Args:
+    Inputs:
         stored: the saved ``{address: value}`` mapping (not modified).
         updates: ``{current scanner address: new value}``. A value of
             ``None`` deletes that scanner's entry. Addresses that are not
@@ -344,7 +344,7 @@ def merge_scanner_values(
         unique_ids: the saved ``{address: unique_id}`` mapping, if the
             setting keeps its identities separately (not modified).
 
-    Returns:
+    Result:
         ``(merged, merged_unique_ids)``, both new dicts:
 
         - entries for scanners not in ``updates`` (including offline and

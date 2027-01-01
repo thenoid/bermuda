@@ -303,7 +303,7 @@ def normalise_points(points: Iterable[Sequence[Any]]) -> tuple[Point, ...]:
     """
     out: list[Point] = []
     for point in points:
-        if isinstance(point, (str, bytes)) or len(point) != 2:
+        if isinstance(point, str | bytes) or len(point) != 2:
             raise PolygonError(ERROR_FORMAT, str(point))
         try:
             x, y = float(point[0]), float(point[1])

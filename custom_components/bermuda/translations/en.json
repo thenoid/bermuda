@@ -372,13 +372,13 @@
       "message": "Give both x and y, or neither."
     },
     "marker_unknown_floor": {
-      "message": "Unknown floor '{floor}'. Use a floor id or name from Settings > Areas, labels & zones."
+      "message": "Unknown floor: {floor}. Use a floor id or name from Settings > Areas, labels & zones."
     },
     "marker_unknown_area": {
-      "message": "Unknown area '{area}'. Use an area id or name from Settings > Areas, labels & zones."
+      "message": "Unknown area: {area}. Use an area id or name from Settings > Areas, labels & zones."
     },
     "marker_unknown_device": {
-      "message": "Bermuda does not know a device '{device}'. Use its address or name."
+      "message": "Bermuda does not know this device: {device}. Use its address or name."
     },
     "marker_not_saved": {
       "message": "The marker could not be saved to the position history. Check the Home Assistant log."
