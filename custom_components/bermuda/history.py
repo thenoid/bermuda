@@ -6,8 +6,8 @@ ranges it was computed from) to :meth:`PositionHistoryRecorder.record`, which
 runs on the event loop and only appends to an in-memory buffer. A periodic
 flush hands batches to a :class:`HistoryBackend`, whose I/O never runs on the
 event loop. Ground-truth :class:`Marker` records (for the walkthrough
-evaluation, see ``scripts/trilat_eval.py``) and scanner-layout snapshots go
-through the same recorder.
+evaluation, see ``scripts/trilat_eval.py``), scanner-layout snapshots and
+room shapes go through the same recorder.
 
 The Home Assistant recorder never stores x/y; this module is the opt-in place
 for that data. The first backend is :class:`SqliteHistoryBackend` (stdlib
@@ -167,6 +167,23 @@ class LayoutEntry:
     floor_id: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class RoomEntry:
+    """
+    A room's outline at a moment (CONF_ROOM_POLYGONS), so positions can be scored against rooms offline.
+
+    Rows are written as whole snapshots: every room saved at that moment, all
+    with the same ``ts``, so a room missing from a later snapshot was deleted.
+    A snapshot with no rooms is one row with an empty ``area_id`` and no points.
+    """
+
+    ts: float
+    area_id: str
+    floor_id: str | None
+    points: tuple[tuple[float, float], ...]
+    has_scanner: bool | None = None  # whether any scanner is in this area
+
+
 class HistorySchemaError(Exception):
     """The history database has a schema this version cannot use."""
 
@@ -215,6 +232,10 @@ class HistoryBackend(ABC):
 
     async def async_record_layout(self, entries: Sequence[LayoutEntry]) -> bool:
         """Persist a scanner-layout snapshot. Optional: the default discards it."""
+        return True
+
+    async def async_record_rooms(self, entries: Sequence[RoomEntry]) -> bool:
+        """Persist room outlines. Optional: the default discards them."""
         return True
 
     def begin_shutdown(self) -> None:  # noqa: B027 - an optional hook, deliberately not abstract
@@ -338,6 +359,21 @@ _SCHEMA_V1 = (
     "CREATE INDEX idx_layout_scanner_ts ON scanner_layout (scanner_address, ts)",
 )
 
+# Tables added after version 1 that older Bermuda versions can simply ignore. Created if
+# missing on every open, so adding one needs no schema version bump (and files stay
+# readable by older versions).
+_ADDITIVE_TABLES = (
+    """CREATE TABLE IF NOT EXISTS room_layout (
+        id INTEGER PRIMARY KEY,
+        ts REAL NOT NULL,
+        area_id TEXT NOT NULL,
+        floor_id TEXT,
+        points TEXT NOT NULL,
+        has_scanner INTEGER
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_room_layout_area_ts ON room_layout (area_id, ts)",
+)
+
 # Upgrades from version N to N+1, keyed by N. Each is a sequence of SQL statements.
 _MIGRATIONS: dict[int, tuple[str, ...]] = {}
 
@@ -431,7 +467,11 @@ class SqliteHistoryStore:
             if tables & {"samples", "markers", "scanner_layout"}:
                 msg = "tables exist but schema_version is missing"
                 raise HistorySchemaError(msg)
-            return [(stmt, ()) for stmt in _SCHEMA_V1] + [(set_version, (SCHEMA_VERSION,))]
+            return (
+                [(stmt, ()) for stmt in _SCHEMA_V1]
+                + [(set_version, (SCHEMA_VERSION,))]
+                + [(stmt, ()) for stmt in _ADDITIVE_TABLES]
+            )
         row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
         version = row[0] if row and row[0] is not None else 0
         if version > SCHEMA_VERSION:
@@ -445,7 +485,7 @@ class SqliteHistoryStore:
             plan.extend((stmt, ()) for stmt in _MIGRATIONS[version])
             version += 1
             plan.extend([("DELETE FROM schema_version", ()), (set_version, (version,))])
-        return plan
+        return plan + [(stmt, ()) for stmt in _ADDITIVE_TABLES]
 
     @classmethod
     def _ensure_schema(cls, conn: sqlite3.Connection) -> None:
@@ -560,6 +600,24 @@ class SqliteHistoryStore:
         self._write(
             lambda conn: conn.executemany(
                 "INSERT INTO scanner_layout (ts, scanner_address, name, x, y, floor_id) VALUES (?,?,?,?,?,?)",
+                rows,
+            )
+        )
+
+    def insert_rooms(self, entries: Sequence[RoomEntry]) -> None:
+        rows = [
+            (
+                e.ts,
+                e.area_id,
+                e.floor_id,
+                json.dumps([[float(x), float(y)] for x, y in e.points], separators=(",", ":")),
+                None if e.has_scanner is None else int(bool(e.has_scanner)),
+            )
+            for e in entries
+        ]
+        self._write(
+            lambda conn: conn.executemany(
+                "INSERT INTO room_layout (ts, area_id, floor_id, points, has_scanner) VALUES (?,?,?,?,?)",
                 rows,
             )
         )
@@ -741,6 +799,12 @@ class SqliteHistoryBackend(HistoryBackend):
         ok, _ = await self._run("write the scanner layout to", self._store.insert_layout, list(entries))
         return ok
 
+    async def async_record_rooms(self, entries: Sequence[RoomEntry]) -> bool:
+        if not entries:
+            return self._available
+        ok, _ = await self._run("write the room shapes to", self._store.insert_rooms, list(entries))
+        return ok
+
     async def async_stop(self) -> None:
         self._available = False
         try:
@@ -800,6 +864,8 @@ class PositionHistoryRecorder:
         self._last: dict[str, PositionSample] = {}
         self._layout: dict[str, tuple] = {}
         self._layout_pending: list[LayoutEntry] = []
+        self._rooms: dict[str, tuple] | None = None  # the last snapshot queued
+        self._rooms_pending: list[RoomEntry] = []
         self._flush_lock = asyncio.Lock()
         self._flush_task: asyncio.Task | None = None
         # A batch write whose flush was cancelled while it ran: (write task, batch).
@@ -953,6 +1019,38 @@ class PositionHistoryRecorder:
             queued = True
         return queued
 
+    @callback
+    def record_rooms(self, rooms: Mapping[str, Any], ts: float | None = None) -> bool:
+        """
+        Offer all the room shapes: ``{area_id: (floor_id, points[, has_scanner])}``.
+
+        When anything differs from the last snapshot (a room added, changed or
+        deleted, or the first call since start), the whole set is queued as one
+        snapshot (see :class:`RoomEntry`), so readers can tell deleted rooms
+        from unchanged ones. Entries with unreadable or non-finite points are
+        left out. Returns True if a snapshot was queued.
+        """
+        if not self.running:
+            return False
+        snapshot: dict[str, tuple] = {}
+        for area_id, value in rooms.items():
+            floor_id, points = value[0], value[1]
+            has_scanner = value[2] if len(value) > 2 else None
+            try:
+                pts = tuple((float(x), float(y)) for x, y in points)
+            except (TypeError, ValueError):
+                continue
+            if not pts or not all(math.isfinite(v) for p in pts for v in p):
+                continue
+            snapshot[str(area_id)] = (floor_id, pts, has_scanner)
+        if snapshot == self._rooms:
+            return False
+        self._rooms = snapshot
+        stamp = time.time() if ts is None else ts
+        entries = [RoomEntry(stamp, area_id, *value) for area_id, value in sorted(snapshot.items())]
+        self._rooms_pending.extend(entries or [RoomEntry(stamp, "", None, ())])
+        return True
+
     async def async_record_marker(self, marker: Marker) -> bool:
         """Write a ground-truth marker now (not buffered). Returns True once it is stored."""
         if not self.running:
@@ -1034,6 +1132,21 @@ class PositionHistoryRecorder:
             if self._layout.get(entry.scanner_address) == (entry.x, entry.y, entry.floor_id, entry.name):
                 del self._layout[entry.scanner_address]
 
+    async def _write_rooms(self) -> None:
+        pending, self._rooms_pending = self._rooms_pending, []
+        try:
+            result = await self._call(self.backend.async_record_rooms(pending))
+        except asyncio.CancelledError:
+            self._rooms_pending = pending + self._rooms_pending
+            raise
+        if result or not self.backend.available:
+            return
+        if result is False:
+            self._rooms_pending = pending + self._rooms_pending
+            return
+        # The write raised: forget the last snapshot so the next record_rooms() queues it again.
+        self._rooms = None
+
     async def async_flush(self) -> int:
         """Write everything buffered, in batches. Returns the number of samples written."""
         async with self._flush_lock:
@@ -1042,6 +1155,8 @@ class PositionHistoryRecorder:
                 await self._wait_write(*self._inflight)
             if self._layout_pending and self.backend.available:
                 await self._write_layout()
+            if self._rooms_pending and self.backend.available:
+                await self._write_rooms()
             while self._buffer and self.backend.available:
                 batch = [self._buffer.popleft() for _ in range(min(self._batch_size, len(self._buffer)))]
                 # A tracked (not background) task: HA waits for these at shutdown instead of cancelling them.
