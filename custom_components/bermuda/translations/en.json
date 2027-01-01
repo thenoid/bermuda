@@ -109,6 +109,9 @@
       },
       "area": {
         "name": "Area"
+      },
+      "position": {
+        "name": "Position"
       }
     }
   },

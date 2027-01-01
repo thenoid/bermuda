@@ -6,7 +6,7 @@
 
 - Track bluetooth devices by Area (Room) in [Home Assistant](https://home-assistant.io/), using [ESPHome](https://esphome.io/) [Bluetooth Proxies](https://esphome.io/components/bluetooth_proxy.html) and Shelly Gen2 or later devices.
 
-- (eventually) Triangulate device positions! Like, on a map. Maybe.
+- (experimental) Estimate device positions! Like, on a map. Roughly. See [Trilateration (experimental)](#trilateration-experimental).
 
 
 [![GitHub Release][releases-shield]][releases]
@@ -84,6 +84,150 @@ In Settings, People, you can define any Bermuda device to track home/away status
 for any person/user.
 
 ![Assign a Bermuda sensor for Person tracking](img/screenshots/person-tracker.png)
+
+## Trilateration (experimental)
+
+Bermuda can estimate a rough x/y position for each tracked device from its
+distances to scanners whose positions you have entered. It is off by default,
+and when it is off nothing else in Bermuda changes.
+
+**Be realistic about what you get.** BLE distances are noisy, so expect the
+estimate to be off by **roughly 2-3 metres** (sometimes more), even after
+calibration and even for a device that isn't moving. It is a *rough dot on a
+floorplan*. It is **not** better room tracking: your Area and Floor sensors
+still come from the usual nearest-scanner logic, and position never changes
+them.
+
+### What you need
+
+- At least **3 placed scanners on each floor** you want positions on, and
+  more is better. Floors with fewer get no fix (status `insufficient_anchors`).
+- Scanners **spread out** around the floor, not all along one wall or in a
+  line (a line gives status `collinear` and a much worse accuracy).
+- Your Areas assigned to Floors in HA, if you have more than one floor.
+- **Calibrate first**: set the global reference power and attenuation, then the
+  per-scanner RSSI offsets (the Calibration steps in Bermuda's options). Bad
+  distances make a bad position, however many scanners you have.
+
+### Entering scanner positions
+
+In Bermuda's options choose **Trilateration: scanner positions**, tick
+**Enable trilateration**, and give each scanner an `x` and a `y` in metres:
+
+```yaml
+Kitchen Proxy:
+  x: 9.5
+  y: 6
+Lounge Proxy:
+  x: 2
+  y: 4.5
+Garage Proxy: null   # not placed
+```
+
+- Use **one coordinate frame for the whole home**. Pick an origin corner that
+  all floors share (say the north-west corner of the house, at every level),
+  with x and y pointing the same way on every floor. There is no z: each floor
+  is solved on its own, using only the scanners on the floor of the device's
+  current Area.
+- If the top-left corner of your floorplan image is the origin, with x to the
+  right and y down the image, the card examples below become simple scaling.
+- Submit shows a preview (and warns about floors with fewer than 3 scanners);
+  tick Save and Close to save.
+
+Because a device's floor comes from its Area, a wrong floor (typically near
+the stairs, or straight above a scanner on the floor below) gives a
+wrong-floor fix or no fix. The **Floor vote (experimental)** option in Global
+settings helps here: it chooses the floor from how well each floor's *group*
+of scanners hears the device, rather than from the single nearest scanner.
+
+### The Position sensor
+
+Each tracked device gets a **Position** sensor, **disabled by default**.
+Enable it on the devices you want on a map.
+
+- The **state** is the estimated accuracy in metres (to 0.5 m). It is
+  `unknown` when there is no usable fix.
+- The **attributes** are `x` and `y` (metres, to 0.1 m), `floor_id`,
+  `floor_name`, `anchors` (how many scanners were used), `method`
+  (`centroid` or `lsq`) and `status`: `ok`, `collinear`, `insufficient_anchors`,
+  `not_converged` or `stale` (no fresh fix for 30 seconds). `x` and `y` are
+  only set for `ok` and `collinear`.
+
+### Putting it on a floorplan
+
+To turn metres into a spot on an image, scale by the real size the image
+covers. For an image showing an area 14 m wide and 10 m tall, with the origin
+at its top-left corner: `left = x / 14 * 100 %` and `top = y / 10 * 100 %`.
+(If the origin is elsewhere, subtract the metre value at the image's left or
+top edge first.)
+
+The two examples below are starting points rather than tested recipes: both
+cards change their syntax between versions, so check their docs if a snippet
+doesn't work for you.
+
+**picture-elements + [card-mod](https://github.com/thomasloven/lovelace-card-mod):**
+
+```yaml
+type: picture-elements
+image: /local/floorplan/first_floor.png
+elements:
+  - type: state-icon
+    entity: sensor.my_phone_position
+    icon: mdi:cellphone
+    style:
+      transform: translate(-50%, -50%)
+    card_mod:
+      style: |
+        {% set e = 'sensor.my_phone_position' %}
+        {% set x = state_attr(e, 'x') %}
+        {% set y = state_attr(e, 'y') %}
+        :host {
+        {% if x is number and y is number and state_attr(e, 'floor_id') == 'first_floor' %}
+          left: {{ (x / 14 * 100) | round(1) }}% !important;
+          top: {{ (y / 10 * 100) | round(1) }}% !important;
+        {% else %}
+          display: none;
+        {% endif %}
+        }
+```
+
+**[ha-floorplan](https://github.com/ExperienceLovelace/ha-floorplan):** draw
+the SVG in centimetres (1 unit = 1 cm, origin at the same corner) with a
+`<circle id="my-phone-dot" r="25"/>`, then move it with a rule (ha-floorplan
+templates are JavaScript; check its docs for your version):
+
+```yaml
+rules:
+  - entity: sensor.my_phone_position
+    element: my-phone-dot
+    state_action:
+      action: call-service
+      service: floorplan.attribute_set
+      service_data:
+        attributes:
+          cx: "${ entity.attributes.x == null ? -1000 : entity.attributes.x * 100 }"
+          cy: "${ entity.attributes.y == null ? -1000 : entity.attributes.y * 100 }"
+```
+
+### Privacy and history
+
+The HA recorder **never stores the coordinates**: `x`, `y` and `anchors` are
+excluded from recording, so your database does not fill up with a trail of
+where everyone walked. The accuracy state and the other attributes are
+recorded as for any sensor; to keep the Position sensors out of the database
+entirely:
+
+```yaml
+recorder:
+  exclude:
+    entity_globs:
+      - sensor.*_position
+```
+
+Keeping a history of positions will be a separate, opt-in option that writes
+to its own file, not to the recorder. It is not in the options yet; it is
+planned for a later update. To measure how accurate the estimates are in your
+home, see [the marked-spot walkthrough](docs/trilateration-walkthrough.md).
 
 ## FAQ
 
