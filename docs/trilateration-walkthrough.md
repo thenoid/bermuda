@@ -15,24 +15,25 @@ more difference to accuracy than any solver setting. This walkthrough then tells
 you how good the calibrated positions are. You can reuse the same spots for
 both.
 
-> **Before you start:** this needs a Bermuda version with the **Position
-> history** option and the **bermuda.record_marker** action. If you don't see
-> "Position history" in Bermuda's options, update Bermuda first.
+The options and entities used here are described in the README's
+[Position (trilateration)](../README.md#position-trilateration) section.
 
 ---
 
 ## What you need
 
-- Bermuda with trilateration set up: every scanner has an x/y position (in
-  metres) in the trilateration options.
+- Bermuda with trilateration set up: **Enable trilateration** ticked and every
+  scanner given an x/y position in metres (Bermuda's options, **Trilateration:
+  scanner positions**).
 - Calibration done ([calibration.md](calibration.md)).
 - The phone, watch or tag you want to test. Bermuda must be tracking it.
 - A tape measure or laser measure, and your floor plan.
 - Something to call a Home Assistant service from while you walk around. The
   HA app's Developer Tools work. A dashboard button, or a script per spot,
   is easier (see step 3).
-- A computer with Python 3.11 or newer for the last step. Home Assistant's
-  own container already has it.
+- A computer with Python 3.11 or newer for the last step (Home Assistant's
+  own container already has it), and a copy of this repository (the script
+  loads Bermuda's own `trilateration.py` and `rooms.py` from it).
 
 ## Step 1: choose and measure your spots
 
@@ -87,44 +88,17 @@ each scanner, to:
 | keeps moving (one row per 2 s) | about 30 MB per day  | about 90 MB per day  |
 
 A couple of test devices for a week is well under 1 GB. Recording **every**
-device is a different story: 200 devices can add several GB per day, so
-don't do that.
+device is a different story: a few hundred devices can add several GB per
+day, so don't do that.
 
-Two safety limits keep the file in check:
+The two limits from item 5 above (rows older than **7 days**, and the oldest
+rows once the file reaches **1024 MB**) keep the file in check; your markers
+are never deleted. Turn history off again when you are done if you don't need it.
 
-- rows older than **7 days** are deleted automatically;
-- if the file reaches **1 GB**, the oldest rows are deleted to make room (you
-  will see a warning in the HA log). Your markers are never deleted.
-
-Turn history off again when you are done if you don't need it.
-
-### Using InfluxDB instead (optional)
-
-If you already run InfluxDB 2.x or 3.x (for example with Grafana), Bermuda
-can write there instead. In item 3 of the list above choose **InfluxDB** and fill in:
-
-- **InfluxDB URL**, for example `http://192.168.1.10:8086`;
-- **organisation** (required: InfluxDB 2.x needs it for every write;
-  InfluxDB 3 ignores it, so any value will do) and **bucket** (it must
-  already exist);
-- an **API token** with write access to that bucket. After you save it, the
-  token is never shown again; leave the field empty later to keep it, or
-  tick **Remove the saved token** to delete it. Choosing **Off** also
-  deletes the saved token;
-- untick **Verify SSL certificate** only for an `https` server with a
-  self-signed certificate.
-
-Bermuda checks these settings when you tap Submit by writing one
-`bermuda_check` point, and tells you if the server can't be reached, the
-token is refused, the bucket doesn't exist or the write is refused (with
-InfluxDB's own message). Nothing is saved until the check passes. To clear
-the URL, organisation or bucket, empty the field and submit.
-
-The data lands in four measurements: `bermuda_position` (the dot),
-`bermuda_range` (the distance to each scanner), `bermuda_marker` (your
-markers) and `bermuda_scanner` (where the scanners are). The evaluation
-script in steps 4 to 6 reads only the SQLite file, so for the walkthrough
-itself SQLite is the easier choice.
+Bermuda can write to **InfluxDB** instead (see the README's
+[Position history](../README.md#position-history) section), but the
+evaluation script in steps 4 to 6 reads only the SQLite file, so use SQLite
+for the walkthrough.
 
 ## Step 3: walk the spots
 
@@ -297,9 +271,9 @@ Then copy `walkthrough.sqlite` to wherever you will run the script.
 ## Step 5: run the evaluation
 
 Get `scripts/trilat_eval.py` from the Bermuda repository (a `git clone` is
-easiest, because `--replay` also needs
-`custom_components/bermuda/trilateration.py` from the same checkout). It
-needs nothing but Python.
+easiest, because `--replay` loads `custom_components/bermuda/trilateration.py`
+and room scoring loads `custom_components/bermuda/rooms.py` from the same
+checkout). It needs nothing but Python and its standard library.
 
 List what is in the file:
 
@@ -337,7 +311,7 @@ the sensor showed, not an exact copy. To try shapes you have not saved, pass
 them in a file with `--rooms rooms.json`:
 
 ```json
-{"rooms": {"master_closet": {"floor_id": "first_floor", "points": "4,0; 5.5,0; 5.5,2; 4,2"}}}
+{"rooms": {"closet": {"floor_id": "first_floor", "points": "4,0; 5.5,0; 5.5,2; 4,2"}}}
 ```
 
 Useful options:
@@ -396,8 +370,8 @@ Replay options:
   {"scanners": {"aa:bb:cc:dd:ee:01": {"x": 0.0, "y": 0.0, "floor_id": "first_floor"}}}
   ```
 
-- `--trilat /path/to/trilateration.py` if the script is not inside a
-  Bermuda checkout.
+- `--trilat /path/to/trilateration.py` and `--rooms-py /path/to/rooms.py`
+  if the script is not inside a Bermuda checkout.
 
 If you share results with the Bermuda developers, please include the overall
 rows from both the normal run and `--replay`, how many scanners each floor

@@ -49,9 +49,9 @@ if Bermuda's Area ever reported it, since the Area can only be a scanner's.
 Examples::
 
     python3 scripts/trilat_eval.py position_history.sqlite --list
-    python3 scripts/trilat_eval.py position_history.sqlite --device "Rocky's phone"
+    python3 scripts/trilat_eval.py position_history.sqlite --device "My Phone"
     python3 scripts/trilat_eval.py position_history.sqlite --device aa:bb:cc:dd:ee:ff --replay --csv out.csv
-    python3 scripts/trilat_eval.py position_history.sqlite --device "Rocky's phone" --rooms rooms.json
+    python3 scripts/trilat_eval.py position_history.sqlite --device "My Phone" --rooms rooms.json
 """
 
 from __future__ import annotations
