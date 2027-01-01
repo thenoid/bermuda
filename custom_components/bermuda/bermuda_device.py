@@ -166,6 +166,10 @@ class BermudaDevice:
         self.position_stamp: float | None = None  # monotonic stamp of the last solve
         # The ranges behind the last solve: ((scanner address, distance m, age s, weight), ...)
         self.position_ranges: tuple[tuple[str, float, float, float], ...] = ()
+        # The drawn room (CONF_ROOM_POLYGONS) the published fix is in, see rooms.py. Separate
+        # from area_id: the Area sensor never reads these.
+        self.position_area_id: str | None = None
+        self.position_area_confidence: float | None = None  # 0-1
         self.adverts: dict[
             tuple[str, str], BermudaAdvert
         ] = {}  # str will be a scanner address OR a deviceaddress__scanneraddress

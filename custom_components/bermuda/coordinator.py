@@ -80,6 +80,7 @@ from .const import (
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
+    CONF_ROOM_POLYGONS,
     CONF_RSSI_OFFSETS,
     CONF_SCANNER_IDENTITIES,
     CONF_SCANNER_POSITIONS,
@@ -303,6 +304,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self.options[CONF_SCANNER_IDENTITIES] = {}
         self.options[CONF_TRILAT_ENABLED] = DEFAULT_TRILAT_ENABLED
         self.options[CONF_SCANNER_POSITIONS] = {}
+        self.options[CONF_ROOM_POLYGONS] = {}
         self.options[CONF_HISTORY_BACKEND] = DEFAULT_HISTORY_BACKEND
         self.options[CONF_HISTORY_DEVICES] = []
         self.options[CONF_HISTORY_RETENTION_DAYS] = DEFAULT_HISTORY_RETENTION_DAYS
@@ -332,6 +334,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     CONF_SCANNER_IDENTITIES,
                     CONF_TRILAT_ENABLED,
                     CONF_SCANNER_POSITIONS,
+                    CONF_ROOM_POLYGONS,
                     CONF_HISTORY_BACKEND,
                     CONF_HISTORY_DEVICES,
                     CONF_HISTORY_RETENTION_DAYS,
@@ -352,6 +355,11 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self._trilat_anchors: dict[str, positioning.Anchor] = {}
         self._trilat_state: dict[str, positioning.TrilatState] = {}
         self.trilat_last_step_duration: float | None = None  # seconds
+        # Room shapes (CONF_ROOM_POLYGONS) by floor, for the Position area sensor, and
+        # each tracked device's room hysteresis. Shapes of deleted areas are left out, and
+        # a shape without its own floor takes its area's. Options changes reload the entry.
+        self._rooms = positioning.build_rooms(self.options, positioning.area_floors(self.ar))
+        self._room_state: dict[str, positioning.RoomState] = {}
         # Position history (opt-in, off by default): started by async_start_history() at setup.
         self.history_recorder: PositionHistoryRecorder | None = None
         self._history_devices: frozenset[str] = history_wiring.history_devices(self.options)
@@ -795,6 +803,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             # Estimated positions read the area result (for the floor gate), never the reverse.
             if self.options.get(CONF_TRILAT_ENABLED):
                 self._refresh_positions(nowstamp)
+                if self._rooms:
+                    # The Position area sensor's room: a separate result, never the Area.
+                    self._refresh_position_areas(nowstamp)
                 if self.history_recorder is not None:
                     self._record_history_samples(nowstamp)
 
@@ -1560,6 +1571,50 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 len(anchors),
             )
 
+    def _refresh_position_areas(self, nowstamp: float) -> None:
+        """
+        Place each tracked device's published fix in a drawn room (the Position area sensor).
+
+        Runs after _refresh_positions when room shapes are saved. Reads the
+        position only and never changes the device's Area or Floor. Devices that
+        are pruned or no longer tracked lose their room state. Its time is added
+        to trilat_last_step_duration, and the (rate-limited) TRILAT_STEP_WARN
+        warning covers the two steps together.
+        """
+        started = time.perf_counter()
+        placed = 0
+        state_by_device = self._room_state
+        tracked = 0
+        for address, device in self.devices.items():
+            if not device.create_sensor:
+                continue
+            tracked += 1
+            state = state_by_device.get(address)
+            if state is None:
+                state = state_by_device[address] = positioning.RoomState()
+            before = state.stamp
+            positioning.update_position_area(device, self._rooms, state, nowstamp)
+            placed += state.stamp is not None and state.stamp != before
+        if len(state_by_device) > tracked:
+            for address in list(state_by_device):
+                device = self.devices.get(address)
+                if device is None or not device.create_sensor:
+                    del state_by_device[address]
+                    if device is not None:
+                        positioning.clear_position_area(device)
+        elapsed = time.perf_counter() - started
+        positions_elapsed = self.trilat_last_step_duration or 0.0
+        self.trilat_last_step_duration = positions_elapsed + elapsed
+        # _refresh_positions has already warned if it overran on its own.
+        if positions_elapsed <= TRILAT_STEP_WARN < self.trilat_last_step_duration:
+            _LOGGER_SPAM_LESS.warning(
+                "trilat_rooms_step_slow",
+                "Position estimation and room placement took %.1f ms this cycle (rooms %.1f ms, %d fixes placed)",
+                self.trilat_last_step_duration * 1000,
+                elapsed * 1000,
+                placed,
+            )
+
     def trilat_diagnostics(self, *, redact: bool = True) -> dict:
         """
         Summarise trilateration for diagnostics.
@@ -1577,6 +1632,11 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             else round(self.trilat_last_step_duration * 1000, 3),
             "status_histogram": positioning.status_histogram(self.devices.values()),
         }
+        if rooms := getattr(self, "_rooms", None):
+            data["room_shapes_per_floor"] = {
+                floor_id or positioning.NO_FLOOR: len(floor_rooms)
+                for floor_id, floor_rooms in sorted(rooms.items(), key=lambda item: item[0] or "")
+            }
         if not redact:
             data["anchors"] = {
                 address: {
@@ -1643,10 +1703,16 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             recorder.record(history_wiring.sample_from_device(device, wall, nowstamp))
 
     def _record_history_layout(self) -> None:
-        """Offer the placed scanners to the recorder, which keeps only the ones that changed."""
+        """Offer the placed scanners and room shapes to the recorder, which keeps only the ones that changed."""
         recorder = getattr(self, "history_recorder", None)
-        if recorder is not None and self._trilat_anchors:
+        if recorder is None:
+            return
+        if self._trilat_anchors:
             recorder.record_layout(history_wiring.layout_from_anchors(self._trilat_anchors))
+        # Always offered, even when empty, so a later session that deleted every shape
+        # is recorded as such (the recorder writes only snapshots that changed).
+        rooms = getattr(self, "_rooms", None) or {}
+        recorder.record_rooms(positioning.room_layout(rooms, (getattr(s, "area_id", None) for s in self.get_scanners)))
 
     def _resolve_marker_floor(self, value: str | None) -> str | None:
         if not value:
