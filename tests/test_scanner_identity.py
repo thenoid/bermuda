@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import random
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -288,6 +289,77 @@ def test_merge_keeps_an_entry_that_resolves_to_another_scanner_by_the_same_rule(
     resolved = remap_to_current_scanners(merged, [first, second], unique_ids={})
     assert resolved[first.address] == 5
     assert resolved.get(second.address) == edit
+
+
+@pytest.mark.parametrize("edit", [7, None])
+def test_merge_keeps_a_tied_entry_once_the_edited_scanner_loses_its_own(edit):
+    """
+    ``shared`` ties between ``first`` (BLE MAC) and ``second`` (WiFi MAC), and
+    resolves to ``second`` only because ``first`` has its own exact entry.
+    Removing that entry used to let the resolver hand ``shared`` to ``first``,
+    and the next pass deleted it, losing ``second``'s value.
+    """
+    shared = "aa:bb:cc:dd:ee:10"
+    first = _scanner("0a:00:00:00:00:01", ble=shared)
+    second = _scanner("0b:00:00:00:00:02", wifi=shared)
+    scanners = [first, second]
+    stored = {shared: 5, first.address: 9}
+    assert remap_to_current_scanners(stored, scanners, unique_ids={}) == {first.address: 9, second.address: 5}
+
+    merged, ids = merge_scanner_values(stored, {first.address: edit}, scanners, unique_ids={})
+    if edit is None:
+        # Left under ``shared`` it would now resolve to ``first``, so it moves to ``second``'s address.
+        assert merged == {second.address: 5}
+        assert ids == {second.address: second.unique_id}
+        assert remap_to_current_scanners(merged, scanners, unique_ids=ids) == {second.address: 5}
+    else:
+        assert merged == {shared: 5, first.address: 7}  # the tied entry keeps its key
+        assert remap_to_current_scanners(merged, scanners, unique_ids=ids) == {first.address: 7, second.address: 5}
+
+
+@pytest.mark.parametrize("shape", ["unique_ids", "positions"])
+def test_merge_never_changes_another_scanners_value(shape):
+    """
+    Seeded random scanner sets and mappings: after editing or deleting one
+    scanner, every other current scanner resolves to the value it had, unless
+    that value was an entry the edited scanner matches by a strictly better
+    rule (its own stale entry). The edited scanner gets the new value, or
+    nothing after a delete.
+    """
+    pool = [f"aa:00:00:00:00:{i:02x}" for i in range(8)]
+    rank = {MATCH_ADDRESS: 0, MATCH_UNIQUE_ID: 1, MATCH_IDENTIFIER: 2}
+    for seed in range(1500):
+        rng = random.Random(seed)
+
+        def pick(p=0.5, rng=rng):
+            return rng.choice(pool) if rng.random() < p else None
+
+        scanners = [
+            SimpleNamespace(address=a, unique_id=pick(0.4), address_ble_mac=pick(), address_wifi_mac=pick())
+            for a in rng.sample(pool, rng.randint(2, 4))
+        ]
+        keys = rng.sample(pool, rng.randint(1, 6))
+        uids = {k: rng.choice(pool) for k in keys if rng.random() < 0.4}
+        if shape == "unique_ids":
+            stored, unique_ids = {k: rng.randint(0, 99) for k in keys}, uids
+        else:
+            stored = {k: {"v": rng.randint(0, 99), **({"unique_id": uids[k]} if k in uids else {})} for k in keys}
+            unique_ids = None
+        edited = rng.choice(scanners)
+        edit = rng.choice([None, {"v": 1000}])
+
+        before = resolve_scanner_entries(stored, scanners, unique_ids=unique_ids)
+        merged, ids = merge_scanner_values(stored, {edited.address: edit}, scanners, unique_ids=unique_ids)
+        after = remap_to_current_scanners(merged, scanners, unique_ids=ids if unique_ids is not None else None)
+        assert after.get(edited.address) == edit, seed
+        for key, match in before.items():
+            if match.address == edited.address:
+                continue
+            # How the edited scanner alone would match this entry, if at all.
+            mine = resolve_scanner_entries({key: stored[key]}, [edited], unique_ids=unique_ids).get(key)
+            if mine is not None and rank[mine.method] < rank[match.method]:
+                continue  # the edited scanner's stale entry
+            assert after.get(match.address) == stored[key], seed
 
 
 # --- coordinator and advert ---------------------------------------------------------------------
