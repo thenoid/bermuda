@@ -602,13 +602,18 @@ async def test_backup_checkpoints_the_file_and_pauses_writes(hass: HomeAssistant
     await coordinator.async_stop_history()
 
 
-async def test_backup_pause_ends_by_itself_and_hooks_never_raise(hass: HomeAssistant, sqlite_path, caplog, monkeypatch):
+async def test_backup_pause_ends_by_itself_and_hooks_never_raise(hass: HomeAssistant, sqlite_path, caplog):
     _entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite"})
     backend = coordinator.history_recorder.backend
-    monkeypatch.setattr(history, "BACKUP_MAX_PAUSE", 0.01)
     await bermuda_backup.async_pre_backup(hass)
     assert backend.paused
-    await asyncio.sleep(0.05)  # the backup's end was never signalled
+    # The backup's end is never signalled: the scheduled safety resume ends the pause.
+    # Fired directly rather than waited for, so the test does not depend on the host's speed.
+    handle = backend._resume_handle
+    assert handle is not None
+    assert handle.when() - hass.loop.time() == pytest.approx(history.BACKUP_MAX_PAUSE, abs=60)
+    handle.cancel()
+    backend._resume_after_timeout()
     assert not backend.paused
     assert "paused for a backup that did not end" in caplog.text
     await bermuda_backup.async_post_backup(hass)  # late: harmless
