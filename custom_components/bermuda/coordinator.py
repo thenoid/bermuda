@@ -129,7 +129,6 @@ from .const import (
     SAVEOUT_COOLDOWN,
     SIGNAL_DEVICE_NEW,
     SIGNAL_SCANNERS_CHANGED,
-    TRILAT_STALE_AFTER,
     TRILAT_STEP_WARN,
     UPDATE_INTERVAL,
 )
@@ -1584,10 +1583,8 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 state.advert_stamp = newest
                 positioning.solve_device(device, anchors, nowstamp, self.options, state)
                 solved += 1
-            elif (
-                device.position_stamp is not None
-                and device.position_status != positioning.STATUS_STALE
-                and nowstamp - device.position_stamp > TRILAT_STALE_AFTER
+            elif device.position_status != positioning.STATUS_STALE and positioning.fix_is_stale(
+                device.position_stamp, nowstamp
             ):
                 device.position_status = positioning.STATUS_STALE
         if len(state_by_device) > tracked:

@@ -25,8 +25,12 @@ from custom_components.bermuda.bermuda_device import BermudaDevice
 from custom_components.bermuda.const import (
     CONF_ATTENUATION,
     CONF_FLOOR_VOTE,
+    CONF_GEO_ENABLED,
+    CONF_GEO_LATITUDE,
+    CONF_GEO_LONGITUDE,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
+    CONF_ROOM_POLYGONS,
     CONF_SCANNER_POSITIONS,
     CONF_TRILAT_ENABLED,
     DOMAIN,
@@ -369,6 +373,36 @@ def test_trilat_diagnostics_has_counts_and_no_coordinates_when_redacted():
 
     data = BermudaDataUpdateCoordinator.trilat_diagnostics(coordinator, redact=False)
     assert data["anchors"]["aa:00:00:00:00:03"] == {"name": "Scanner 03", "x": 10.0, "y": 8.0, "floor_id": "ground"}
+
+
+def test_trilat_diagnostics_with_map_output_and_room_shapes_is_exact():
+    """Map output (anchor saved) and room shapes together: booleans and counts only, nothing else."""
+    scanners = _corner_scanners()
+    coordinator = _stand_in_coordinator({"a": SimpleNamespace(position_status="ok")}, scanners, POSITIONS)
+    coordinator.options |= {CONF_GEO_ENABLED: True, CONF_GEO_LATITUDE: -33.8567844, CONF_GEO_LONGITUDE: 151.2152967}
+    coordinator._rooms = positioning.build_rooms(
+        {
+            CONF_ROOM_POLYGONS: {
+                "kitchen": {"floor_id": "ground", "points": [[0, 0], [4.321, 0], [4.321, 3.5]]},
+                "pantry": {"floor_id": "ground", "points": [[5, 0], [7, 0], [7, 2]]},
+                "porch": {"floor_id": None, "points": [[0, -3], [4, -3], [4, -1]]},
+            }
+        }
+    )
+    data = BermudaDataUpdateCoordinator.trilat_diagnostics(coordinator, redact=True)
+    assert data == {
+        "enabled": True,
+        "saved_positions": 4,
+        "geo_enabled": True,
+        "geo_anchor_saved": True,
+        "placed_scanners": 4,
+        "placed_scanners_per_floor": {"ground": 4},
+        "last_step_ms": None,
+        "status_histogram": {"ok": 1},
+        "room_shapes_per_floor": {positioning.NO_FLOOR: 1, "ground": 2},
+    }
+    text = json.dumps(data)
+    assert not [secret for secret in ("-33.85", "151.21", "4.321") if secret in text]
 
 
 # --- end to end with the real coordinator ------------------------------------------

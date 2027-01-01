@@ -20,6 +20,10 @@ turns Bermuda's state into solver input and writes the result back:
     strings onto the device (never objects: ``BermudaDevice.to_dict`` serialises
     ``vars()``).
 
+``fix_is_stale(stamp, nowstamp)`` / ``shown_status(...)`` / ``has_published_fix(...)``
+    The one stale rule and "is this fix published" test, shared by the
+    coordinator, the Position and Position area sensors and the map tracker.
+
 ``build_rooms(options, areas)`` / ``update_position_area(...)``
     The saved room outlines (``CONF_ROOM_POLYGONS``) grouped by floor, and the
     room a device's published fix is in (rooms.py), written onto the device as
@@ -321,6 +325,34 @@ def clear_fix(device: Any) -> None:
     device.position_ranges = ()
 
 
+def fix_is_stale(stamp: float | None, nowstamp: float) -> bool:
+    """
+    True if a fix solved at ``stamp`` has had no fresh solve for more than TRILAT_STALE_AFTER seconds.
+
+    The one stale rule: the coordinator applies it when it sets status
+    ``stale``, and every position entity applies it again when it renders, so
+    a fix reads as stale even in a cycle where the position step did not run.
+    """
+    return stamp is not None and nowstamp - stamp > TRILAT_STALE_AFTER
+
+
+def shown_status(device: Any, nowstamp: float) -> str | None:
+    """The device's position status as the entities show it: ``stale`` once :func:`fix_is_stale`."""
+    if fix_is_stale(getattr(device, "position_stamp", None), nowstamp):
+        return STATUS_STALE
+    return getattr(device, "position_status", None)
+
+
+def has_published_fix(device: Any, nowstamp: float) -> bool:
+    """True if the device's fix is published now: solved, not stale, a PUBLISHED_STATUSES status, and x/y set."""
+    return (
+        getattr(device, "position_stamp", None) is not None
+        and shown_status(device, nowstamp) in PUBLISHED_STATUSES
+        and getattr(device, "position_x", None) is not None
+        and getattr(device, "position_y", None) is not None
+    )
+
+
 def placed_per_floor(anchors: Mapping[str, Anchor]) -> dict[str, int]:
     """Return ``{floor_id or NO_FLOOR: number of placed scanners}``, sorted by floor."""
     counts = Counter(anchor.floor_id or NO_FLOOR for anchor in anchors.values())
@@ -398,21 +430,14 @@ def update_position_area(
     """
     Place the device's published fix in a drawn room on its floor, with hysteresis (rooms.RoomTracker).
 
-    Only a published fix (status ok or collinear, with x/y) that is not older
-    than TRILAT_STALE_AFTER is placed; anything else clears the room and the
+    Only a published fix (:func:`has_published_fix`: status ok or collinear,
+    with x/y, not stale) is placed; anything else clears the room and the
     hysteresis. A fix is classified once: later cycles without a new solve
     leave the result alone. Uses the display-smoothed x/y, which the Position
     sensor also shows, and only rooms on the floor whose scanners gave the fix.
     """
     stamp = getattr(device, "position_stamp", None)
-    usable = (
-        stamp is not None
-        and nowstamp - stamp <= TRILAT_STALE_AFTER
-        and getattr(device, "position_status", None) in PUBLISHED_STATUSES
-        and device.position_x is not None
-        and device.position_y is not None
-    )
-    if not usable:
+    if not has_published_fix(device, nowstamp):
         if state.stamp is not None or getattr(device, "position_area_id", None) is not None:
             state.tracker.reset()
             state.stamp = None

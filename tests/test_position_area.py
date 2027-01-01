@@ -21,6 +21,7 @@ from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry, MockEntityPlatform
 
 from custom_components.bermuda import positioning, sensor
+from custom_components.bermuda import entity as entity_module
 from custom_components.bermuda.bermuda_device import BermudaDevice
 from custom_components.bermuda.const import (
     CONF_ROOM_POLYGONS,
@@ -58,7 +59,7 @@ class Clock:
 @pytest.fixture
 def clock(monkeypatch) -> Clock:
     clock = Clock()
-    monkeypatch.setattr(sensor, "monotonic_time_coarse", clock)
+    monkeypatch.setattr(entity_module, "monotonic_time_coarse", clock)
     return clock
 
 

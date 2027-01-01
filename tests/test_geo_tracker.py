@@ -22,6 +22,7 @@ from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry, MockEntityPlatform
 
 from custom_components.bermuda import device_tracker, geo, history_wiring, sensor
+from custom_components.bermuda import entity as entity_module
 from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
 from custom_components.bermuda.const import (
     CONF_GEO_ENABLED,
@@ -65,8 +66,8 @@ class Clock:
 @pytest.fixture
 def clock(monkeypatch) -> Clock:
     clock = Clock()
-    # The rate limit shared with the Position sensor lives in sensor.py.
-    monkeypatch.setattr(sensor, "monotonic_time_coarse", clock)
+    # The rate limit shared with the Position sensors lives in entity.py.
+    monkeypatch.setattr(entity_module, "monotonic_time_coarse", clock)
     return clock
 
 
@@ -307,12 +308,12 @@ async def test_stationary_device_follows_a_moved_ha_home(hass: HomeAssistant, ho
     device = _device(position_x=0.0, position_y=0.0)
     entity = _entity(hass, device)
     assert _published(entity)[:2] == (HOME_LAT, HOME_LON)
-    view = entity._position_current()
+    view = entity._current_view()
     await hass.config.async_update(latitude=10.0, longitude=20.0)
     clock.now = T0 + 1
     device.position_stamp = clock.now
     assert _published(entity)[:2] == (10.0, 20.0)
-    assert entity._position_current() is view  # the deadband kept the same published view
+    assert entity._current_view() is view  # the deadband kept the same published view
 
 
 async def test_saved_anchor_ignores_a_moved_ha_home(hass: HomeAssistant, home, clock):

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from typing import TYPE_CHECKING, Any
 
-from bluetooth_data_tools import monotonic_time_coarse
 from homeassistant.components.sensor import RestoreSensor, SensorEntity
 from homeassistant.components.sensor.const import SensorDeviceClass, SensorStateClass
 from homeassistant.const import (
@@ -29,10 +28,9 @@ from .const import (
     SIGNAL_DEVICE_NEW,
     SIGNAL_SCANNERS_CHANGED,
     TRILAT_DEADBAND_M,
-    TRILAT_STALE_AFTER,
 )
-from .entity import BermudaEntity, BermudaGlobalEntity, async_remove_suffixed_entities
-from .positioning import PUBLISHED_STATUSES, STATUS_STALE, area_floors, has_rooms
+from .entity import BermudaEntity, BermudaGlobalEntity, BermudaViewEntity, async_remove_suffixed_entities
+from .positioning import area_floors, has_published_fix, has_rooms, shown_status
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -48,20 +46,6 @@ POSITION_AREA_UNIQUE_ID_SUFFIX = "_position_area"
 """unique_id suffix of the Position area sensor (room from room shapes), see BermudaSensorPositionArea."""
 
 
-@callback
-def _remove_position_entities(
-    hass: HomeAssistant, entry: BermudaConfigEntry, suffix: str = POSITION_UNIQUE_ID_SUFFIX
-) -> None:
-    """
-    Remove this entry's Position (or, by ``suffix``, Position area) sensors from the entity registry.
-
-    Called at setup when the feature is off, so that turning it off (which
-    reloads the entry) does not leave every device with an orphaned,
-    "unavailable" entity.
-    """
-    async_remove_suffixed_entities(hass, entry, "sensor", suffix, "Feature is off")
-
-
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: BermudaConfigEntry,
@@ -73,13 +57,17 @@ async def async_setup_entry(
     created_devices: list[str] = []  # list of already-created devices
     created_scanners: dict[str, list[str]] = {}  # list of scanner:address for created entities
 
+    # Turning an opt-in sensor off (which reloads the entry) removes it, rather than
+    # leaving every device with an orphaned, "unavailable" entity.
     trilat_enabled = bool(coordinator.options.get(CONF_TRILAT_ENABLED, DEFAULT_TRILAT_ENABLED))
     if not trilat_enabled:
-        _remove_position_entities(hass, entry)
+        async_remove_suffixed_entities(hass, entry, "sensor", POSITION_UNIQUE_ID_SUFFIX, "Trilateration is off")
     # The Position area sensor needs trilateration and at least one room shape.
     rooms_enabled = trilat_enabled and has_rooms(coordinator.options, area_floors(ar.async_get(hass)))
     if not rooms_enabled:
-        _remove_position_entities(hass, entry, POSITION_AREA_UNIQUE_ID_SUFFIX)
+        async_remove_suffixed_entities(
+            hass, entry, "sensor", POSITION_AREA_UNIQUE_ID_SUFFIX, "Trilateration or room shapes are off"
+        )
 
     @callback
     def device_new(address: str) -> None:
@@ -543,8 +531,6 @@ class BermudaSensorAreaLastSeen(BermudaSensor, RestoreSensor):
 ATTR_X = "x"
 ATTR_Y = "y"
 ATTR_ANCHORS = "anchors"
-POSITION_PUBLISHED_STATUSES = PUBLISHED_STATUSES
-"""Statuses whose fix is published (collinear with its inflated accuracy)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,36 +575,22 @@ class PositionView:
         )
 
 
-class BermudaPositionEntity(BermudaEntity):
+class BermudaPositionEntity(BermudaViewEntity[PositionView]):
     """
     Base for entities that publish a device's trilateration fix (Position sensor, map tracker).
 
-    Publishing is rate-limited by :meth:`_position_ratelimit`, which keeps its
-    own state and never touches ``_cached_ratelimit``'s. Subclasses read the
-    published view with :meth:`_position_current`.
+    Publishes at once when the fix moved by more than max(TRILAT_DEADBAND_M,
+    accuracy / 2), or when the status, floor or presence of a fix changed;
+    anything else shown waits for the update interval (BermudaViewEntity).
+    A fix older than TRILAT_STALE_AFTER reads as stale (positioning.shown_status).
     """
 
-    def __init__(
-        self,
-        coordinator: BermudaDataUpdateCoordinator,
-        config_entry: BermudaConfigEntry,
-        address: str,
-    ) -> None:
-        super().__init__(coordinator, config_entry, address)
-        self._position_published: PositionView | None = None
-        self._position_published_stamp: float = 0.0
-
-    def _position_view(self, nowstamp: float) -> PositionView:
-        """Build the current view from the device, treating a fix older than TRILAT_STALE_AFTER as stale."""
+    def _build_view(self, nowstamp: float) -> PositionView:
         device = self._device
-        status = device.position_status
-        stamp = device.position_stamp
-        if stamp is not None and nowstamp - stamp > TRILAT_STALE_AFTER:
-            status = STATUS_STALE
         x = device.position_x
         y = device.position_y
         accuracy = device.position_accuracy
-        if status not in POSITION_PUBLISHED_STATUSES or x is None or y is None or accuracy is None:
+        if not has_published_fix(device, nowstamp) or accuracy is None:
             x = y = accuracy = None
         return PositionView(
             x=x,
@@ -627,50 +599,16 @@ class BermudaPositionEntity(BermudaEntity):
             floor_id=device.position_floor_id,
             anchors=device.position_anchors,
             method=device.position_method,
-            status=status,
+            status=shown_status(device, nowstamp),
         )
 
-    def _position_should_publish(self, last: PositionView, new: PositionView, nowstamp: float) -> bool:
-        """Decide whether ``new`` replaces the published ``last``."""
+    def _publish_at_once(self, last: PositionView, new: PositionView) -> bool:
         if new.status != last.status or new.floor_id != last.floor_id or new.has_fix != last.has_fix:
             return True
         if new.has_fix and last.has_fix:
             moved = math.hypot(new.x - last.x, new.y - last.y)  # type: ignore[operator]
-            if moved > max(TRILAT_DEADBAND_M, new.accuracy / 2):  # type: ignore[operator]
-                return True
-        return nowstamp - self._position_published_stamp >= self.bermuda_update_interval and new.shown() != last.shown()
-
-    def _position_ratelimit(self) -> PositionView:
-        """
-        Return the view to publish now, updating the published view if it should change.
-
-        Publishes when the fix moved by more than max(TRILAT_DEADBAND_M,
-        accuracy / 2), when the status, floor or presence of a fix changed, or
-        when the update interval has elapsed and anything shown changed.
-        Otherwise the previously published view is returned. This reads
-        ``bermuda_update_interval`` but never uses or changes the state of
-        ``_cached_ratelimit``.
-        """
-        nowstamp = monotonic_time_coarse()
-        new = self._position_view(nowstamp)
-        last = self._position_published
-        if last is None or self._position_should_publish(last, new, nowstamp):
-            self._position_published = new
-            self._position_published_stamp = nowstamp
-            return new
-        return last
-
-    def _position_current(self) -> PositionView:
-        """The published view (computed on first use)."""
-        if self._position_published is None:
-            return self._position_ratelimit()
-        return self._position_published
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Rate-limit once per coordinator update, so state and attributes always agree."""
-        self._position_ratelimit()
-        super()._handle_coordinator_update()
+            return moved > max(TRILAT_DEADBAND_M, new.accuracy / 2)  # type: ignore[operator]
+        return False
 
 
 class BermudaSensorPosition(BermudaPositionEntity, SensorEntity):
@@ -709,7 +647,7 @@ class BermudaSensorPosition(BermudaPositionEntity, SensorEntity):
     @property
     def native_value(self) -> float | None:
         """The accuracy of the estimate in metres, or None without a current fix."""
-        return self._position_current().state
+        return self._current_view().state
 
     def _floor_name(self, floor_id: str | None) -> str | None:
         if floor_id is None:
@@ -720,7 +658,7 @@ class BermudaSensorPosition(BermudaPositionEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> Mapping[str, Any] | None:
         """The position (x, y in metres, 0.1 m) and how it was found."""
-        view = self._position_current()
+        view = self._current_view()
         return {
             ATTR_X: None if view.x is None else round(view.x, 1),
             ATTR_Y: None if view.y is None else round(view.y, 1),
@@ -743,8 +681,12 @@ class PositionAreaView:
     floor_id: str | None
     confidence: float | None
 
+    def shown(self) -> tuple:
+        """The values as published (the confidence is already rounded)."""
+        return astuple(self)
 
-class BermudaSensorPositionArea(BermudaEntity, SensorEntity):
+
+class BermudaSensorPositionArea(BermudaViewEntity[PositionAreaView], SensorEntity):
     """
     The drawn room (room shapes) that a device's estimated position is in.
 
@@ -770,24 +712,16 @@ class BermudaSensorPositionArea(BermudaEntity, SensorEntity):
     ) -> None:
         super().__init__(coordinator, config_entry, address)
         self.ar = ar.async_get(coordinator.hass)
-        self._area_published: PositionAreaView | None = None
-        self._area_published_stamp: float = 0.0
 
     @property
     def unique_id(self):
         """Return unique id for the entity."""
         return f"{self._device.unique_id}{POSITION_AREA_UNIQUE_ID_SUFFIX}"
 
-    def _area_view(self, nowstamp: float) -> PositionAreaView:
+    def _build_view(self, nowstamp: float) -> PositionAreaView:
         device = self._device
-        stamp = getattr(device, "position_stamp", None)
         area_id = getattr(device, "position_area_id", None)
-        if (
-            area_id is None
-            or stamp is None
-            or nowstamp - stamp > TRILAT_STALE_AFTER
-            or device.position_status not in PUBLISHED_STATUSES
-        ):
+        if area_id is None or not has_published_fix(device, nowstamp):
             return PositionAreaView(None, None, None)
         confidence = getattr(device, "position_area_confidence", None)
         return PositionAreaView(
@@ -796,36 +730,14 @@ class BermudaSensorPositionArea(BermudaEntity, SensorEntity):
             confidence=None if confidence is None else round(confidence, 2),
         )
 
-    def _area_ratelimit(self) -> PositionAreaView:
-        """Publish a room or floor change at once; a confidence change at most once per update interval."""
-        nowstamp = monotonic_time_coarse()
-        new = self._area_view(nowstamp)
-        last = self._area_published
-        if (
-            last is None
-            or (new.area_id, new.floor_id) != (last.area_id, last.floor_id)
-            or (new != last and nowstamp - self._area_published_stamp >= self.bermuda_update_interval)
-        ):
-            self._area_published = new
-            self._area_published_stamp = nowstamp
-            return new
-        return last
-
-    def _area_current(self) -> PositionAreaView:
-        if self._area_published is None:
-            return self._area_ratelimit()
-        return self._area_published
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Rate-limit once per coordinator update, so state and attributes always agree."""
-        self._area_ratelimit()
-        super()._handle_coordinator_update()
+    def _publish_at_once(self, last: PositionAreaView, new: PositionAreaView) -> bool:
+        """A room or floor change shows at once; a confidence change at most once per update interval."""
+        return (new.area_id, new.floor_id) != (last.area_id, last.floor_id)
 
     @property
     def native_value(self) -> str | None:
         """The name of the room the position is in, or None."""
-        area_id = self._area_current().area_id
+        area_id = self._current_view().area_id
         if area_id is None:
             return None
         area = self.ar.async_get_area(area_id)
@@ -834,7 +746,7 @@ class BermudaSensorPositionArea(BermudaEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> Mapping[str, Any] | None:
         """The area id, the floor whose scanners gave the fix and the confidence (0-1)."""
-        view = self._area_current()
+        view = self._current_view()
         return {"area_id": view.area_id, "floor_id": view.floor_id, ATTR_CONFIDENCE: view.confidence}
 
 

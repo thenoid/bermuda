@@ -25,6 +25,9 @@ from custom_components.bermuda import history_wiring
 from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
 from custom_components.bermuda.const import (
     ADDR_TYPE_PRIVATE_BLE_DEVICE,
+    CONF_GEO_ENABLED,
+    CONF_GEO_LATITUDE,
+    CONF_GEO_LONGITUDE,
     CONF_HISTORY_BACKEND,
     CONF_HISTORY_DEVICES,
     CONF_HISTORY_INFLUX_BUCKET,
@@ -35,6 +38,7 @@ from custom_components.bermuda.const import (
     CONF_HISTORY_INFLUX_VERIFY_SSL,
     CONF_HISTORY_MAX_SIZE_MB,
     CONF_HISTORY_RETENTION_DAYS,
+    CONF_ROOM_POLYGONS,
     CONF_SCANNER_POSITIONS,
     CONF_TRILAT_ENABLED,
     DOMAIN,
@@ -583,6 +587,58 @@ async def test_token_never_in_diagnostics_dump_or_logs(hass: HomeAssistant, aioc
     # Masking works on copies: the live options keep the token.
     assert coordinator.options[CONF_HISTORY_INFLUX_TOKEN] == TOKEN
     assert device.options[CONF_HISTORY_INFLUX_TOKEN] == TOKEN
+
+
+async def test_diagnostics_never_carry_the_recorded_layout_or_rooms(hass: HomeAssistant, sqlite_path):
+    """The history records the scanner layout and room shapes, but diagnostics only show its counters."""
+    ar.async_get(hass).async_create("Kitchen")
+    scanner_x, corner, lat, lon = 12.345, 4.321, -33.8567844, 151.2152967
+    positions = POSITIONS | {"aa:00:00:00:00:01": {"x": scanner_x, "y": 0.0, "unique_id": "aa:00:00:00:00:01"}}
+    entry, coordinator = await _setup(
+        hass,
+        {
+            CONF_HISTORY_BACKEND: "sqlite",
+            CONF_TRILAT_ENABLED: True,
+            CONF_SCANNER_POSITIONS: positions,
+            CONF_ROOM_POLYGONS: {"kitchen": {"floor_id": "ground", "points": [[0, 0], [corner, 0], [corner, 3.5]]}},
+            CONF_GEO_ENABLED: True,
+            CONF_GEO_LATITUDE: lat,
+            CONF_GEO_LONGITUDE: lon,
+        },
+    )
+    for address in CORNERS:
+        _add_scanner(coordinator, address)
+    coordinator._refresh_trilat_anchors()
+    await coordinator.history_recorder.async_flush()
+    # The file does hold them (for trilat_eval.py)...
+    assert (scanner_x,) in _rows(sqlite_path, "SELECT x FROM scanner_layout")
+    assert _rows(sqlite_path, "SELECT area_id FROM room_layout") == [("kitchen",)]
+
+    # ...but the diagnostics and the redacted dump do not.
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    text = json.dumps(diagnostics, default=str)
+    assert not [secret for secret in (str(scanner_x), str(corner), str(lat), str(lon)) if secret in text]
+    assert set(diagnostics["position_history"]) == {
+        "backend",
+        "devices",
+        "running",
+        "buffered",
+        "written",
+        "dropped",
+        "markers_written",
+        "markers_pending",
+        "markers_dropped",
+    }
+    assert diagnostics["trilateration"]["room_shapes_per_floor"] == {"ground": 1}
+    redacted = await hass.services.async_call(
+        DOMAIN, "dump_devices", {"redact": True}, blocking=True, return_response=True
+    )
+    assert not [
+        secret
+        for secret in (str(scanner_x), str(corner), str(lat), str(lon))
+        if secret in json.dumps(redacted, default=str)
+    ]
+    await coordinator.async_stop_history()
 
 
 def test_mask_secrets():

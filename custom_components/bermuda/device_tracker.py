@@ -213,7 +213,7 @@ class BermudaGeoTracker(BermudaPositionEntity, TrackerEntity):
         when that moves, a device that stands still (so the published view is
         unchanged) must still be shown relative to the new home.
         """
-        view = self._position_current()
+        view = self._current_view()
         frame = geo_frame(self.hass, self.coordinator.options)
         cached = self._geo_cache
         if cached is not None and cached[0] is view and cached[1] == frame:
@@ -239,7 +239,7 @@ class BermudaGeoTracker(BermudaPositionEntity, TrackerEntity):
     @property
     def location_accuracy(self) -> float:
         """Accuracy of the fix in metres (0 without one, as TrackerEntity expects a number)."""
-        view = self._position_current()
+        view = self._current_view()
         if not view.has_fix or self._latlon() is None:
             return 0
         return round(view.accuracy, 1)  # type: ignore[arg-type]
@@ -247,5 +247,5 @@ class BermudaGeoTracker(BermudaPositionEntity, TrackerEntity):
     @property
     def extra_state_attributes(self) -> Mapping[str, Any]:
         """How the fix was found, as on the Position sensor."""
-        view = self._position_current()
+        view = self._current_view()
         return {"floor_id": view.floor_id, "status": view.status}
