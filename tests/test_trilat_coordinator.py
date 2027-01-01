@@ -601,7 +601,7 @@ async def test_floor_vote_and_trilateration_together(hass: HomeAssistant):
     assert device.position_status == "ok"
     assert device.position_floor_id == floors["first"].floor_id
     first_floor = {s.address for name, s in scanners.items() if HOUSE[name][0] == "first"}
-    assert {address for address, _d, _age in device.position_ranges} == first_floor
+    assert {item[0] for item in device.position_ranges} == first_floor
     assert device.position_anchors == len(first_floor)
     # Inside the First Floor anchors' hull, near the Living Room proxies.
     assert 2.0 <= device.position_x <= 12.0
@@ -617,4 +617,4 @@ async def test_without_the_floor_vote_the_position_follows_the_theater(hass: Hom
     assert device.area_advert.scanner_device is scanners["theater 1"]
     assert device.position_floor_id == floors["basement"].floor_id
     basement = {s.address for name, s in scanners.items() if HOUSE[name][0] == "basement"}
-    assert {address for address, _d, _age in device.position_ranges} == basement
+    assert {item[0] for item in device.position_ranges} == basement
