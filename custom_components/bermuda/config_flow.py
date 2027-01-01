@@ -549,6 +549,8 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
         The anchor latitude/longitude are optional: leave both empty to use
         HA's home location. Rotation is normalised to [0, 360).
         """
+        # The selectors below already bound latitude, longitude and scale in the UI, so
+        # the geo_invalid_* errors are a backstop for input that skips the form schema.
         errors: dict[str, str] = {}
         values = {
             CONF_GEO_ENABLED: bool(self.options.get(CONF_GEO_ENABLED, DEFAULT_GEO_ENABLED)),
@@ -598,10 +600,9 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             vol.Optional(CONF_GEO_LONGITUDE, description=suggested(CONF_GEO_LONGITUDE)): NumberSelector(
                 NumberSelectorConfig(min=-180, max=180, step="any", mode=NumberSelectorMode.BOX)
             ),
+            # No min/max on rotation: any finite angle is accepted and normalised to [0, 360).
             vol.Required(CONF_GEO_ROTATION, default=values[CONF_GEO_ROTATION]): NumberSelector(
-                NumberSelectorConfig(
-                    min=-360, max=360, step="any", mode=NumberSelectorMode.BOX, unit_of_measurement="°"
-                )
+                NumberSelectorConfig(step="any", mode=NumberSelectorMode.BOX, unit_of_measurement="°")
             ),
             vol.Required(CONF_GEO_Y_DOWN, default=values[CONF_GEO_Y_DOWN]): BooleanSelector(),
             vol.Required(CONF_GEO_SCALE, default=values[CONF_GEO_SCALE]): NumberSelector(
@@ -615,9 +616,8 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             description_placeholders={
                 "home_latitude": f"{self.hass.config.latitude}",
                 "home_longitude": f"{self.hass.config.longitude}",
-                "trilat_state": "on"
-                if self.options.get(CONF_TRILAT_ENABLED, DEFAULT_TRILAT_ENABLED)
-                else "off, so no map trackers will be created until you turn it on",
+                # A neutral value: the sentence around it is worded in en.json.
+                "trilat_state": "on" if self.options.get(CONF_TRILAT_ENABLED, DEFAULT_TRILAT_ENABLED) else "off",
             },
         )
 

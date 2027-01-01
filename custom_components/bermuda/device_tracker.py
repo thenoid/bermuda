@@ -192,7 +192,7 @@ class BermudaGeoTracker(BermudaPositionEntity, TrackerEntity):
         address: str,
     ) -> None:
         super().__init__(coordinator, config_entry, address)
-        self._geo_cache: tuple[PositionView, tuple[float, float] | None] | None = None
+        self._geo_cache: tuple[PositionView, geo.GeoFrame | None, tuple[float, float] | None] | None = None
 
     @property
     def unique_id(self):
@@ -205,14 +205,23 @@ class BermudaGeoTracker(BermudaPositionEntity, TrackerEntity):
         return False
 
     def _latlon(self) -> tuple[float, float] | None:
-        """(latitude, longitude) of the published fix, or None. Converted once per published view."""
+        """
+        (latitude, longitude) of the published fix, or None.
+
+        Converted once per published view and frame. The frame is part of the
+        cache key because, with no anchor saved, it follows HA's home location:
+        when that moves, a device that stands still (so the published view is
+        unchanged) must still be shown relative to the new home.
+        """
         view = self._position_current()
-        if self._geo_cache is not None and self._geo_cache[0] is view:
-            return self._geo_cache[1]
+        frame = geo_frame(self.hass, self.coordinator.options)
+        cached = self._geo_cache
+        if cached is not None and cached[0] is view and cached[1] == frame:
+            return cached[2]
         latlon = None
-        if view.has_fix and (frame := geo_frame(self.hass, self.coordinator.options)) is not None:
+        if view.has_fix and frame is not None:
             latlon = geo.local_to_geo(frame, view.x, view.y)  # type: ignore[arg-type]
-        self._geo_cache = (view, latlon)
+        self._geo_cache = (view, frame, latlon)
         return latlon
 
     @property

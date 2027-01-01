@@ -7,20 +7,21 @@ limit reads patched so the tests are deterministic.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
 from homeassistant.components.device_tracker import BaseScannerEntity, TrackerEntity
 from homeassistant.components.device_tracker.const import SourceType
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry, MockEntityPlatform
 
-from custom_components.bermuda import device_tracker, geo, sensor
+from custom_components.bermuda import device_tracker, geo, history_wiring, sensor
 from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
 from custom_components.bermuda.const import (
     CONF_GEO_ENABLED,
@@ -29,6 +30,7 @@ from custom_components.bermuda.const import (
     CONF_GEO_ROTATION,
     CONF_GEO_SCALE,
     CONF_GEO_Y_DOWN,
+    CONF_SCANNER_POSITIONS,
     CONF_TRILAT_ENABLED,
     CONF_UPDATE_INTERVAL,
     DOMAIN,
@@ -37,6 +39,7 @@ from custom_components.bermuda.const import (
     TRILAT_STALE_AFTER,
 )
 from custom_components.bermuda.coordinator import BermudaDataUpdateCoordinator
+from custom_components.bermuda.diagnostics import async_get_config_entry_diagnostics
 
 from .const import MOCK_CONFIG
 
@@ -227,6 +230,47 @@ async def test_anchor_defaults_to_ha_home(hass: HomeAssistant, home):
     assert device_tracker.geo_frame(hass, {}).latitude == 10.0
 
 
+async def test_diagnostics_and_redacted_dump_never_show_the_anchor(hass: HomeAssistant):
+    """The anchor is the home's GPS position: redacted output must not carry it (nor the scanner layout)."""
+    lat, lon = -33.8567844, 151.2152967
+    scanner_x = 12.345
+    options = ON | {
+        CONF_GEO_LATITUDE: lat,
+        CONF_GEO_LONGITUDE: lon,
+        CONF_SCANNER_POSITIONS: {"aa:bb:cc:dd:ee:ff": {"x": scanner_x, "y": 6.789}},
+    }
+    coordinator = await _setup_coordinator(hass, options)
+    coordinator._get_or_create_device("11:22:33:44:55:66").create_sensor = True
+    secrets = (str(lat), str(lon), str(scanner_x))
+
+    diagnostics = await async_get_config_entry_diagnostics(hass, hass.config_entries.async_get_entry("test"))
+    text = json.dumps(diagnostics, default=str)
+    assert diagnostics["devices"]  # the device dump (with its options) is there
+    assert not [secret for secret in secrets if secret in text]
+    assert diagnostics["trilateration"]["geo_enabled"] is True
+    assert diagnostics["trilateration"]["geo_anchor_saved"] is True
+
+    def dump(redact):
+        return coordinator.service_dump_devices(ServiceCall(hass, DOMAIN, "dump_devices", {"redact": redact}))
+
+    redacted = await dump(True)
+    redacted_options = next(iter(redacted.values()))["options"]
+    assert redacted_options[CONF_GEO_LATITUDE] == history_wiring.MASKED
+    assert redacted_options[CONF_SCANNER_POSITIONS] == history_wiring.MASKED
+    assert redacted_options[CONF_GEO_ENABLED] is True  # the rest of the options stay
+    assert not [secret for secret in secrets if secret in json.dumps(redacted, default=str)]
+    # The shared options themselves are untouched, and an unredacted (admin) dump still has them.
+    assert coordinator.options[CONF_GEO_LATITUDE] == lat
+    assert next(iter((await dump(False)).values()))["options"][CONF_GEO_LATITUDE] == lat
+
+
+async def test_no_saved_anchor_is_reported_as_unsaved(hass: HomeAssistant):
+    coordinator = await _setup_coordinator(hass, {})
+    data = coordinator.trilat_diagnostics(redact=True)
+    assert data["geo_enabled"] is False
+    assert data["geo_anchor_saved"] is False
+
+
 # --- latitude/longitude, accuracy, stale, deadband ----------------------------
 
 
@@ -253,6 +297,27 @@ async def test_frame_options_apply(hass: HomeAssistant, home, clock):
 async def test_no_usable_fix_has_no_coordinates(hass: HomeAssistant, home, clock, status):
     lat, lon, accuracy = _published(_entity(hass, _device(position_status=status)))
     assert (lat, lon, accuracy) == (None, None, 0)
+
+
+async def test_stationary_device_follows_a_moved_ha_home(hass: HomeAssistant, home, clock):
+    """With no anchor saved, moving HA's home moves the dot even while the published fix is unchanged."""
+    device = _device(position_x=0.0, position_y=0.0)
+    entity = _entity(hass, device)
+    assert _published(entity)[:2] == (HOME_LAT, HOME_LON)
+    view = entity._position_current()
+    await hass.config.async_update(latitude=10.0, longitude=20.0)
+    clock.now = T0 + 1
+    device.position_stamp = clock.now
+    assert _published(entity)[:2] == (10.0, 20.0)
+    assert entity._position_current() is view  # the deadband kept the same published view
+
+
+async def test_saved_anchor_ignores_a_moved_ha_home(hass: HomeAssistant, home, clock):
+    device = _device(position_x=0.0, position_y=0.0)
+    entity = _entity(hass, device, {CONF_GEO_LATITUDE: 50.0, CONF_GEO_LONGITUDE: 8.0})
+    assert _published(entity)[:2] == (50.0, 8.0)
+    await hass.config.async_update(latitude=10.0, longitude=20.0)
+    assert _published(entity)[:2] == (50.0, 8.0)
 
 
 async def test_collinear_fix_is_shown(hass: HomeAssistant, home, clock):
@@ -432,6 +497,8 @@ async def test_map_output_form_shows_defaults_and_home(hass: HomeAssistant, home
     assert result["step_id"] == "map_output"
     assert result["description_placeholders"]["home_latitude"] == str(HOME_LAT)
     assert result["description_placeholders"]["trilat_state"] == "on"
+    off = await (await _flow(hass, {})).async_step_map_output()
+    assert off["description_placeholders"]["trilat_state"] == "off"
     schema = {str(key): key for key in result["data_schema"].schema}
     assert schema[CONF_GEO_ENABLED].default() is False
     assert schema[CONF_GEO_Y_DOWN].default() is True
@@ -451,6 +518,16 @@ async def test_map_output_saves_and_normalises(hass: HomeAssistant):
     assert data[CONF_GEO_ROTATION] == 270.0
     assert data[CONF_GEO_SCALE] == 0.01
     assert data[CONF_TRILAT_ENABLED] is True  # other options kept
+
+
+async def test_map_output_rotation_is_not_bounded_by_the_form(hass: HomeAssistant):
+    """Any finite rotation gets through the real form schema and is normalised."""
+    flow = await _flow(hass, {})
+    form = await flow.async_step_map_output()
+    user_input = form["data_schema"](_form(**{CONF_GEO_ROTATION: 725}))
+    result = await flow.async_step_map_output(user_input)
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_GEO_ROTATION] == 5.0
 
 
 async def test_map_output_empty_anchor_clears_saved_anchor(hass: HomeAssistant):
