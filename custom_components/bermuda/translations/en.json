@@ -153,7 +153,7 @@
         },
         "floor": {
           "name": "Floor",
-          "description": "The floor the spot is on. Required when your areas have floors."
+          "description": "The floor the spot is on. Required when all your placed scanners are in areas with a floor; leave it empty for a spot among scanners whose areas have no floor."
         },
         "duration_s": {
           "name": "Duration",
@@ -216,7 +216,7 @@
       "message": "A calibration capture for {name} is already running."
     },
     "calibration_floor_required": {
-      "message": "Your areas have floors, so give the floor the spot is on."
+      "message": "All your placed scanners are in areas with a floor, so give the floor the spot is on."
     },
     "calibration_floor_not_found": {
       "message": "There is no floor {floor}."

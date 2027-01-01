@@ -74,7 +74,10 @@ data:
 - `device` is chosen from a list in the UI. In YAML you can also give the
   device's Bermuda address (the MAC address, or the IRK / iBeacon id it
   shows in Bermuda).
-- `floor` is required when your home has floors.
+- `floor` is required when every placed scanner is in an area with a floor.
+  Leave it out for a spot among scanners whose areas have no floor (say an
+  outdoor or garage area): those scanners pair only with floorless spots,
+  the same way positioning uses them.
 - **Stand still** for the whole `duration_s`. The action finishes when the
   time is up and shows a summary: how many readings each scanner gave, and
   whether each scanner has a position and is on the same floor.

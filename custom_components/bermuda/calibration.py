@@ -141,11 +141,17 @@ class CalibrationError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Placement:
-    """A scanner's position in metres and its floor (None in a home without floors)."""
+    """
+    A scanner's position in metres and its floor (None in a home without floors).
+
+    ``max_radius`` is the scanner's own range limit in metres; 0 means it uses
+    the global one, as in the live pipeline.
+    """
 
     x: float
     y: float
     floor_id: str | None
+    max_radius: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,7 +595,8 @@ def evaluate_point(
     Solve one capture point's position with the given parameters and measure the error.
 
     Like the live pipeline it uses only placed scanners on the point's floor
-    and drops distances beyond ``max_radius``; each scanner's range comes from
+    and drops distances beyond the scanner's own ``max_radius`` (or the global
+    ``max_radius`` when it has none); each scanner's range comes from
     its median raw RSSI at the spot.
     """
     obs: list[Obs] = []
@@ -601,7 +608,8 @@ def evaluate_point(
         if len(samples) < max(1, min_samples):
             continue
         distance = model_distance(statistics.median(samples), point.ref_power, offsets.get(scanner, 0.0), attenuation)
-        if not math.isfinite(distance) or distance > max_radius:
+        limit = placement.max_radius or max_radius
+        if not math.isfinite(distance) or distance > limit:
             continue
         obs.append(Obs(placement.x, placement.y, distance, 0.0))
     result = solve(

@@ -312,6 +312,19 @@ def test_evaluate_uses_same_floor_scanners_and_max_radius_only():
     assert error.status == "insufficient_anchors"
     assert cal.summarize([error]) == cal.ErrorSummary(1, 0, None, None, None)
 
+    # A scanner's own max_radius wins over the global one, both ways, like positioning.collect_ranges.
+    own = dict(placements)
+    own["aa:02"] = cal.Placement(10, 0, "ground", max_radius=5)
+    error = cal.evaluate_point(point, 0, own, attenuation=n, offsets={}, max_radius=20)
+    assert error.anchors == 2
+    assert error.status == "insufficient_anchors"
+    own = dict(placements)
+    own["aa:02"] = cal.Placement(10, 0, "ground", max_radius=10)
+    own["aa:03"] = cal.Placement(0, 10, "ground", max_radius=10)
+    error = cal.evaluate_point(point, 0, own, attenuation=n, offsets={}, max_radius=5)
+    assert error.anchors == 3
+    assert error.error_m is not None
+
 
 def test_calibrate_cross_validation_reports_spots_it_cannot_refit():
     rng = random.Random(37)

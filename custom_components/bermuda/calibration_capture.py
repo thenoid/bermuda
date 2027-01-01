@@ -75,7 +75,7 @@ from .scanner_identity import merge_scanner_values, normalise_address, resolve_s
 from .util import mac_norm
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
     from datetime import datetime
 
     from homeassistant.config_entries import ConfigEntry
@@ -283,12 +283,21 @@ class CalibrationManager:
                 return device
         return None
 
-    def _resolve_floor(self, value: str | None) -> str | None:
-        floors = fr.async_get(self._hass)
+    def _resolve_floor(self, value: str | None, placements: Mapping[str, calibration.Placement]) -> str | None:
+        """
+        Turn the floor given (id or name) into a floor id; None is "no floor".
+
+        Whether a floor is needed depends on where the placed scanners are, not
+        on the floor registry: scanners in areas without a floor pair with
+        spots without a floor (as positioning does for a device whose area has
+        no floor), so omitting the floor is fine while any placed scanner is
+        floorless, even in a home that has floors elsewhere.
+        """
         if value is None or not str(value).strip():
-            if any(floors.async_list_floors()):
+            if placements and all(p.floor_id is not None for p in placements.values()):
                 raise _validation_error(ERR_FLOOR_REQUIRED)
             return None
+        floors = fr.async_get(self._hass)
         text = str(value).strip()
         if (floor := floors.async_get_floor(text)) is not None:
             return floor.floor_id
@@ -301,7 +310,9 @@ class CalibrationManager:
             self._coordinator.options.get(CONF_SCANNER_POSITIONS), self._coordinator.get_scanners
         )
         return {
-            address: calibration.Placement(x, y, getattr(scanner, "floor_id", None))
+            address: calibration.Placement(
+                x, y, getattr(scanner, "floor_id", None), float(getattr(scanner, "max_radius", 0) or 0)
+            )
             for address, (scanner, x, y) in resolved.items()
         }
 
@@ -313,10 +324,10 @@ class CalibrationManager:
             raise _validation_error(ERR_DEVICE_NOT_FOUND, device=call.data[ATTR_DEVICE])
         if device.address in self._sessions:
             raise _validation_error(ERR_DEVICE_BUSY, name=device.name)
-        floor_id = self._resolve_floor(call.data.get(ATTR_FLOOR))
         placements = self._placements()
         if not placements:
             raise _validation_error(ERR_NO_POSITIONS)
+        floor_id = self._resolve_floor(call.data.get(ATTR_FLOOR), placements)
         if not any(p.floor_id == floor_id for p in placements.values()):
             raise _validation_error(ERR_NO_POSITIONS_ON_FLOOR, floor=floor_id or "-")
 
@@ -418,13 +429,17 @@ class CalibrationManager:
             }
             captures = await self.async_load()
             captures.append(capture)
+            persisted = True
             try:
                 await self._async_save()
             except (OSError, HomeAssistantError):
                 # Kept in memory for this run; the caller must not be left waiting.
                 _LOGGER.exception("Could not save the calibration captures")
+                persisted = False
             stored = True
-            summary = self._session_summary(session, stored=True, status="done", capture_id=capture["id"])
+            summary = self._session_summary(
+                session, stored=True, status="done", capture_id=capture["id"], persisted=persisted
+            )
         else:
             summary = self._session_summary(session, stored=False, status="done")
         _LOGGER.info(
@@ -442,8 +457,20 @@ class CalibrationManager:
         return str(device.name) if device is not None else address
 
     def _session_summary(
-        self, session: CaptureSession, *, stored: bool, status: str, capture_id: str | None = None
+        self,
+        session: CaptureSession,
+        *,
+        stored: bool,
+        status: str,
+        capture_id: str | None = None,
+        persisted: bool | None = None,
     ) -> dict[str, Any]:
+        """
+        Describe a capture for a service response.
+
+        ``stored`` means the spot is in the list the solve uses; ``persisted``
+        (False only when saving failed) means it also survives a restart.
+        """
         placements = self._placements()
         scanners = {}
         for address, samples in sorted(session.rssi.items()):
@@ -454,7 +481,7 @@ class CalibrationManager:
                 "placed": placement is not None,
                 "same_floor": placement is not None and placement.floor_id == session.floor_id,
             }
-        return {
+        summary: dict[str, Any] = {
             "status": status,
             "stored": stored,
             "id": capture_id,
@@ -468,6 +495,13 @@ class CalibrationManager:
             "samples": session.samples,
             "scanners": scanners,
         }
+        if persisted is not None:
+            summary["persisted"] = persisted
+        if persisted is False:
+            summary["warning"] = (
+                "The spot could not be saved to disk (see the log). It can be used until Home Assistant restarts."
+            )
+        return summary
 
     # --- status and clear ------------------------------------------------------------
 

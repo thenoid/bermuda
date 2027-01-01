@@ -258,6 +258,8 @@ async def test_capture_waits_and_returns_a_summary(hass: HomeAssistant, quiet_up
 
     assert summary["status"] == "done"
     assert summary["stored"] is True
+    assert summary["persisted"] is True
+    assert "warning" not in summary
     assert summary["id"]
     assert summary["samples"] == 3 * (len(SCANNERS) + 1)
     assert summary["scanners"][UNPLACED]["placed"] is False
@@ -267,6 +269,25 @@ async def test_capture_waits_and_returns_a_summary(hass: HomeAssistant, quiet_up
         "placed": True,
         "same_floor": True,
     }
+
+
+async def test_capture_that_cannot_be_saved_says_so(hass: HomeAssistant, quiet_update_loop):
+    _entry, coordinator = await _setup(hass)
+    stream = FakeStream(coordinator, (6.0, 6.0))
+    start = calibration_capture.monotonic_time_coarse()
+    with patch.object(coordinator.calibration, "_async_save", side_effect=OSError("disk full")):
+        task = asyncio.get_running_loop().create_task(
+            _call(hass, "calibration_capture", {"device": TRACKED, "x": 6, "y": 6, "floor": "ground", "duration_s": 5})
+        )
+        await _settle()
+        await _tick(hass, stream, start + 1)
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6))
+        summary = await asyncio.wait_for(task, 5)
+    # Usable for a solve in this run, but the user is told it will not survive a restart.
+    assert summary["stored"] is True
+    assert summary["persisted"] is False
+    assert "restart" in summary["warning"]
+    assert [c["id"] for c in (await _call(hass, "calibration_status"))["captures"]] == [summary["id"]]
 
 
 async def test_capture_with_nothing_heard_stores_nothing(hass: HomeAssistant, hass_storage, quiet_update_loop):
@@ -344,11 +365,59 @@ async def test_floorless_home_needs_no_floor(hass: HomeAssistant, quiet_update_l
     assert started["floor_id"] is None
 
 
+async def test_floors_exist_but_the_scanners_areas_have_none(hass: HomeAssistant, hass_storage, quiet_update_loop):
+    """A home with floors whose placed scanners sit in floorless areas (say outdoors) can still calibrate them."""
+    floorless = ["aa:00:00:00:00:01", "aa:00:00:00:00:02", "aa:00:00:00:00:03"]
+    rng = random.Random(8)
+    _seed_storage(hass_storage, [_stored_capture(i, spot, rng, floor_id=None) for i, spot in enumerate(SPOTS)])
+    _entry, coordinator = await _setup(hass, floors=True)
+    for address in SCANNERS:
+        coordinator.devices[address].floor_id = None
+    FakeStream(coordinator, (1.0, 1.0))
+    base = {"device": TRACKED, "x": 1, "y": 1, "duration_s": 5, "wait": False}
+    # Omitted, empty or null all mean "no floor"; a real floor has no placed scanner on it.
+    for index, floor in enumerate((None, "", "  ")):
+        data = base if index == 0 else base | {"floor": floor}
+        started = await _call(hass, "calibration_capture", data)
+        assert started["floor_id"] is None
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6 * (index + 1)))
+        await _settle()
+    with pytest.raises(ServiceValidationError) as err:
+        await _call(hass, "calibration_capture", base | {"floor": "ground"})
+    assert err.value.translation_key == "calibration_no_positions_on_floor"
+
+    # A mixed home: some placed scanners on a floor, some not. Both kinds of spot work.
+    for address in SCANNERS:
+        coordinator.devices[address].floor_id = None if address in floorless else "ground"
+    assert (await _call(hass, "calibration_capture", base))["floor_id"] is None
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=30))
+    await _settle()
+    assert (await _call(hass, "calibration_capture", base | {"floor": "Ground"}))["floor_id"] == "ground"
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=40))
+    await _settle()
+
+    # The floorless spots calibrate the floorless scanners; the others keep their offsets.
+    result = await _call(hass, "calibration_solve", {"fit_attenuation": False})
+    assert set(result["scanners"]) == set(floorless)
+    for address in floorless:
+        assert result["scanners"][address]["spots"] == len(SPOTS)
+    assert {s["address"] for s in result["scanners_without_data"]} == set(SCANNERS) - set(floorless)
+    assert result["excluded_pairs"]["other_floor"] == len(SPOTS) * (len(SCANNERS) - len(floorless))
+
+
 async def test_services_are_admin_only(hass: HomeAssistant, hass_read_only_user, quiet_update_loop):
-    await _setup(hass)
-    for service in ("calibration_status", "calibration_solve", "calibration_clear"):
+    _entry, coordinator = await _setup(hass)
+    FakeStream(coordinator, (1.0, 1.0))
+    capture = {"device": TRACKED, "x": 1, "y": 1, "floor": "ground", "wait": False}
+    for service, data in (
+        ("calibration_capture", capture),
+        ("calibration_status", None),
+        ("calibration_solve", None),
+        ("calibration_clear", None),
+    ):
         with pytest.raises(Unauthorized):
-            await _call(hass, service, context=Context(user_id=hass_read_only_user.id))
+            await _call(hass, service, data, context=Context(user_id=hass_read_only_user.id))
+    assert (await _call(hass, "calibration_status"))["active"] == []
 
 
 # --- solve, apply and clear -----------------------------------------------------------
