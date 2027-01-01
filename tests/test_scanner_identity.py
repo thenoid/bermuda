@@ -368,6 +368,15 @@ def test_offset_exact_address_still_applies_and_unknown_is_zero():
     assert proxy.rssi_offset == 0
 
 
+@pytest.mark.parametrize("huge", [pytest.param(10**400, id="huge"), pytest.param(-(10**400), id="huge-negative")])
+def test_offset_too_large_for_a_float_is_ignored(huge):
+    """float() of a huge int raises OverflowError, which must not escape the scanner refresh."""
+    coordinator = _coordinator_with_proxy({CONF_RSSI_OFFSETS: {BLE: huge}})
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator)
+    (proxy,) = coordinator._scanners
+    assert proxy.rssi_offset == 0
+
+
 def test_offsets_are_only_resolved_when_the_scanner_list_is_rebuilt():
     coordinator = _coordinator_with_proxy({CONF_RSSI_OFFSETS: {BLE: 2}})
     coordinator._refresh_scanner_rssi_offsets = MagicMock()

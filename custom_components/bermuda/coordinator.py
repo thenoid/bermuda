@@ -1335,7 +1335,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             value = resolved.get(scanner.address, 0)
             try:
                 offset = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 _LOGGER.warning("Ignoring invalid rssi offset %r for scanner %s", value, scanner.name)
                 offset = 0
             if not math.isfinite(offset):
