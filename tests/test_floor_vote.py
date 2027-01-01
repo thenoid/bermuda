@@ -250,7 +250,7 @@ def test_incumbent_in_theater_moves_up_after_the_streak_with_a_floor_vote_diag()
     for cycle in range(1, FLOOR_VOTE_CYCLES):
         assert _refresh(device) is house.theater_1
         assert _vote(device).endswith(f"; challenger First Floor {cycle}/{FLOOR_VOTE_CYCLES}")
-        assert _vote(device).startswith("First Floor 4.67 (6/6), Basement* 5.42")
+        assert _vote(device).startswith("Basement* 5.42 (4/4), First Floor 4.67 (6/6)")
         assert device.diag_area_switch == "previous"  # no switch, no new diag
 
     assert _refresh(device) is house.living_1
@@ -440,7 +440,7 @@ def test_small_floor_is_not_favoured_over_a_nearer_scanner_on_a_big_floor():
     assert _scores(adverts) == {"first": (3.08, 3, 12), "garages": (2.4, 2, 2)}
     device = _device(adverts)
     assert _refresh(device).rssi_distance == 1.5
-    assert _vote(device) == "Garages 2.40 (2/2) [top 2: 2.40 vs 2.50], First Floor* 3.08 (3/12)"
+    assert _vote(device) == "First Floor* 3.08 (3/12), Garages 2.40 (2/2) [top 2: 2.40 vs 2.50]"
     # With a First Floor incumbent the Garages never build a streak.
     for _ in range(FLOOR_VOTE_CYCLES + 2):
         assert _refresh(device).scanner_device.floor_id == "first"
@@ -452,6 +452,95 @@ def test_one_scanner_floor_is_compared_on_the_nearest_distance_only():
     adverts = _floor("first", [1.5, 5.0, 7.0]) + _floor("shed", [2.5])
     assert _scores(adverts) == {"first": (3.58, 3, 3), "shed": (2.5, 1, 1)}
     assert _refresh(_device(adverts)).scanner_device.floor_id == "first"
+
+
+def _circle():
+    """
+    Three floors that beat each other in a circle (found by an adversarial review).
+
+    The Shed (1.7 m) beats the First Floor (2.0 m) on 1 rank, the Garages (1.5 m)
+    beat the Shed on 1 rank, and the First Floor (2.0, 2.2 m: 2.08) beats the
+    Garages (1.5, 5.0 m: 2.90) on 2 ranks.
+    """
+    first = [_advert(_scanner(f"first {i}", "first"), f"first{i}", d) for i, d in enumerate((2.0, 2.2, 2.5))]
+    shed = [_advert(_scanner("shed", "shed"), "shed", 1.7)]
+    garages = [
+        _advert(_scanner("garage 1", "garages"), "garage", 1.5),
+        _advert(_scanner("garage 2", "garages"), "garage", 5.0),
+    ]
+    return {"first": first, "shed": shed, "garages": garages}, {"first": 12, "shed": 1, "garages": 2}
+
+
+def test_floors_that_beat_each_other_in_a_circle():
+    floors, roster = _circle()
+    scores, _ = score_floors([a for adverts in floors.values() for a in adverts], 20.0, NOW, roster)
+    beats = area_selection.beats
+    assert beats(scores["shed"], scores["first"])
+    assert beats(scores["garages"], scores["shed"])
+    assert beats(scores["first"], scores["garages"])
+    # Every floor is beaten, so none is a floor to move to, from anywhere.
+    for key in floors:
+        assert not area_selection.is_unbeaten(scores[key], scores)
+        assert area_selection.best_challenger(scores[key], scores) is None
+
+
+@pytest.mark.parametrize(
+    ("incumbent", "expected"),
+    [("first", "first"), ("shed", "shed"), ("garages", "garages"), (None, "garages")],
+)
+def test_floors_that_beat_each_other_in_a_circle_do_not_flap(incumbent, expected):
+    """
+    Moving to whichever floor beats the current one went round the circle for ever
+    (a switch every FLOOR_VOTE_CYCLES refreshes on constant readings). Now the
+    current floor is kept; without one, the nearest proxy's floor (the Garages).
+    """
+    floors, roster = _circle()
+    adverts = [a for group in floors.values() for a in group]
+    device = _device(adverts, incumbent=floors[incumbent][0] if incumbent else None)
+    seen = [_refresh(device, roster=roster).scanner_device.floor_id for _ in range(10 * FLOOR_VOTE_CYCLES)]
+    assert seen == [expected] * len(seen)
+    assert device.floor_vote_challenger is None
+
+
+def test_a_beaten_challenger_is_passed_over_for_an_unbeaten_one():
+    """
+    The Shed beats the First Floor by the most, but the Garages beat the Shed; the
+    Garages also beat the First Floor and nothing beats them, so they are the move.
+    """
+    adverts = _floor("first", [4.0, 4.5, 5.0]) + _floor("shed", [1.8]) + _floor("garages", [1.5, 3.0])
+    scores, _ = score_floors(adverts, 20.0, NOW)
+    assert area_selection.score_ratio(scores["shed"], scores["first"]) < area_selection.score_ratio(
+        scores["garages"], scores["first"]
+    )
+    assert area_selection.beats(scores["garages"], scores["shed"])
+    assert area_selection.best_challenger(scores["first"], scores).key == "garages"
+
+
+def test_static_readings_change_the_floor_at_most_once():
+    """
+    Seeded random homes (the reference layout) with constant readings: whatever the
+    incumbent, the floor changes at most once and then stays. Cycles among floors of
+    different sizes used to make a few of these flap for ever.
+    """
+    layout = {"first": 12, "basement": 7, "garages": 2, "outside": 6, "shed": 1}
+    for seed in range(1500):
+        rng = random.Random(seed)
+        adverts = []
+        for floor_id, count in layout.items():
+            for i in range(rng.randint(0, min(count, 4))):
+                age = AREA_MAX_AD_AGE + 5 if rng.random() < 0.1 else 0.0
+                adverts.append(
+                    _advert(_scanner(f"{floor_id} {i}", floor_id), f"{floor_id}{i}", rng.uniform(1.0, 9.0), age=age)
+                )
+        if not adverts:
+            continue
+        roster = layout if rng.random() < 0.8 else None
+        device = _device(adverts, incumbent=rng.choice([*adverts, None]))
+        seen = []
+        for _ in range(4 * FLOOR_VOTE_CYCLES + 1):
+            advert = _refresh(device, roster=roster)
+            seen.append(None if advert is None else advert.scanner_device.floor_id)
+        assert sum(a != b for a, b in zip(seen, seen[1:])) <= 1, (seed, seen)
 
 
 class BigAndSmall:
@@ -878,11 +967,26 @@ def test_diag_floors_line_keeps_the_chosen_floor_when_it_is_not_in_the_best_two(
     }
     vote = area_selection.FloorVote(scores, "c", challenger="a", streak=1)
     text = vote.summary(limit=2)
-    assert text == f"A 1.00 (1/1), B 2.00 (1/1), C* 3.00 (1/1); challenger A 1/{FLOOR_VOTE_CYCLES}"
+    assert text == f"C* 3.00 (1/1), A 1.00 (1/1); challenger A 1/{FLOOR_VOTE_CYCLES}"
+    assert str(vote) == f"C* 3.00 (1/1), A 1.00 (1/1), B 2.00 (1/1); challenger A 1/{FLOOR_VOTE_CYCLES}"
     vote = area_selection.FloorVote(scores, "d", "Dungeon", challenger="a", streak=1)
     text = vote.summary(limit=2)
-    assert text == f"Dungeon* -, A 1.00 (1/1), B 2.00 (1/1); challenger A 1/{FLOOR_VOTE_CYCLES}"
+    assert text == f"Dungeon* -, A 1.00 (1/1); challenger A 1/{FLOOR_VOTE_CYCLES}"
     assert str(vote) == f"Dungeon* -, A 1.00 (1/1), B 2.00 (1/1), C 3.00 (1/1); challenger A 1/{FLOOR_VOTE_CYCLES}"
+
+
+def test_summary_lists_floors_in_the_order_they_compare_with_the_chosen_one():
+    """
+    Not by each floor's own score: a 2-proxy floor's score is on fewer ranks than a
+    12-proxy floor's. Here the Garages (2.40 of their own, but 2.40 vs 2.50 on 2 ranks)
+    are the closest rival, and the Basement (2.30 on its 1 heard proxy, padded) is not.
+    """
+    adverts = _floor("first", [1.5, 4.0, 6.0]) + _floor("garages", [2.0, 3.0]) + _floor("basement", [5.0])
+    scores, _ = score_floors(adverts, 20.0, NOW, {"first": 12, "garages": 2, "basement": 7})
+    vote = area_selection.FloorVote(scores, "first")
+    text = vote.summary(limit=2)
+    assert text == "First Floor* 3.08 (3/12), Garages 2.40 (2/2) [top 2: 2.40 vs 2.50]"
+    assert str(vote).startswith(text + ", Basement ")
 
 
 async def test_floor_vote_option_reaches_coordinator(hass: HomeAssistant):

@@ -100,23 +100,32 @@ it on). Weighting the nearest scanner most keeps sparse groups (Outside: 6
 proxies around the house, a device in the yard is usually near only one or two)
 competitive with dense indoor floors.
 
-Because the number of ranks depends on the pair, the scores are not one ladder
-(floor A can beat B and B beat C on different ranks), so the vote compares each
-floor with one *reference* floor and never ranks the others among themselves
-(``choose_floor``). The reference is the current floor, or, without one, the
-floor of the nearest heard scanner, which is what the plain race would follow.
-Another floor *beats* the reference when it scores more than
-``FLOOR_VOTE_MARGIN`` (10%) below it on their common ranks; the *best* floor is
-the one that beats it by the largest factor, or the reference itself when none
-does. Starting from the nearest scanner's floor and asking the group evidence
-to overturn it by a clear margin means the vote only departs from the plain
-race when several scanners agree, as in the theater case (First Floor 4.67 vs
-Basement 5.42, on 3 ranks: 14% better).
+Floor A *beats* floor B when A scores more than ``FLOOR_VOTE_MARGIN`` (10%)
+below B on their common ranks (``beats``). Because the number of ranks depends
+on the pair, the scores are not one ladder and "beats" is not transitive: a
+1-scanner Shed can beat a 12-scanner First Floor on 1 rank, the 2-scanner
+Garages beat the Shed on 1 rank, and the First Floor beat the Garages on 2
+ranks. Moving to whichever floor beats the current one would then go round
+that circle for ever on constant readings. So the vote compares each floor
+with one *reference* floor (``choose_floor``) and only moves to a floor that
+beats the reference *and is itself beaten by no floor* (``is_unbeaten``); of
+several, the *best* is the one that beats the reference by the largest factor
+(``best_challenger``). When no floor qualifies, the reference stays, and in a
+circle like the one above nothing qualifies, so the current floor is kept.
+This cannot cycle: after a move to floor X, leaving X needs a floor that beats
+X, and there was none. With constant readings the floor changes at most once.
+
+The reference is the current floor, or, without one, the floor of the nearest
+heard scanner, which is what the plain race would follow. Starting from there
+and asking the group evidence to overturn it by a clear margin means the vote
+only departs from the plain race when several scanners agree, as in the
+theater case (First Floor 4.67 vs Basement 5.42, on 3 ranks: 14% better).
 
 *Hysteresis* (``FLOOR_VOTE_MARGIN``, ``FLOOR_VOTE_CYCLES``). The *current* floor
-is the incumbent advert's floor. It is *beaten* in a refresh when another floor
-beats it as above, or when nothing on it is heard at all (then the best floor is
-found from the nearest floor as reference). After ``FLOOR_VOTE_CYCLES`` (3)
+is the incumbent advert's floor. It is *beaten* in a refresh when there is a
+best floor to move to as above, or when nothing on it is heard at all (then the
+best floor is found from the nearest floor as reference, and is the nearest
+floor itself if no unbeaten floor beats it). After ``FLOOR_VOTE_CYCLES`` (3)
 consecutive beaten refreshes (about 3 s at the usual 1.05 s update interval) the
 floor changes to that refresh's best floor. The streak counts beatings by *any*
 floor, so two floors taking turns at being best (the Garages and Outside at the
@@ -139,15 +148,16 @@ usual advantages (percentage and historical hysteresis).
 (``dump_devices`` shows it as text, and a recorded switch uses it), not on every
 refresh of every device. The summary reads eg
 ``First Floor* 4.67 (3/12), Basement 5.33 (3/7); challenger Basement 1/3``:
-floors by score, ``*`` marks the chosen one, then heard/known scanners, then any
-challenger's streak (a held current floor with nothing heard shows as
-``Name* -``). A floor compared with the chosen one on fewer ranks than either
-has also shows both compared scores, eg ``Garages 2.40 (2/2) [top 2: 2.40 vs
+the chosen floor (marked ``*``; a held current floor with nothing heard shows
+as ``Name* -``) and then the others in the order they compare with it (lowest
+``score_ratio`` first), each with heard/known scanners, then any challenger's
+streak. A floor compared with the chosen one on fewer ranks than either has
+also shows both compared scores, eg ``Garages 2.40 (2/2) [top 2: 2.40 vs
 2.50]``. When a switch is recorded, the full summary is also kept in
 ``device.diag_area_switch_floors``, which the Area Switch Diagnostic sensor
 shows as its ``floor_vote`` attribute (it only changes on a switch, so it adds no
 recorder churn). The sensor's text itself ends with a ``floors|`` line holding
-only the best ``FLOOR_VOTE_DIAG_FLOORS`` (2) floors (plus the chosen one); it is
+only ``FLOOR_VOTE_DIAG_FLOORS`` (2) floors: the chosen one and its closest rival; it is
 the first thing cut by the 255 character limit, so with long names it may not
 fit, but the ``reason`` line gets priority. When the floor vote
 unseats an incumbent on another floor, the race itself never compared the two
@@ -213,7 +223,7 @@ FLOOR_VOTE_CYCLES = 3
 FLOOR_VOTE_ROSTER_MAX_AGE = 60.0
 """A scanner silent for longer than this (seconds) is left out of its floor's roster."""
 FLOOR_VOTE_DIAG_FLOORS = 2
-"""How many floors (best first) the ``floors|`` line of the diag text shows."""
+"""How many floors the ``floors|`` line of the diag text shows: the chosen one, then its closest rivals."""
 FLOOR_VOTE_REASON = "WIN on floor vote"
 """AreaTests reason recorded when the floor vote unseats an incumbent on another floor."""
 NO_FLOOR = "<no floor>"
@@ -711,11 +721,25 @@ def vote_reference(current: str | None, scores: Mapping[str, FloorScore]) -> Flo
     return nearest_floor(scores)
 
 
+def beats(challenger: FloorScore, reference: FloorScore) -> bool:
+    """Whether ``challenger`` scores more than ``FLOOR_VOTE_MARGIN`` below ``reference`` on the ranks both have."""
+    return score_ratio(challenger, reference) < 1.0 - FLOOR_VOTE_MARGIN
+
+
+def is_unbeaten(floor: FloorScore, scores: Mapping[str, FloorScore]) -> bool:
+    """Whether no other floor in ``scores`` beats ``floor``."""
+    return not any(other.key != floor.key and beats(other, floor) for other in scores.values())
+
+
 def best_challenger(reference: FloorScore, scores: Mapping[str, FloorScore]) -> FloorScore | None:
     """
-    The floor that beats ``reference`` by the most, or None if none beats it by ``FLOOR_VOTE_MARGIN``.
+    The floor to move to from ``reference``, or None to stay.
 
-    Each floor is compared with ``reference`` on the ranks both have (``score_ratio``).
+    That is, of the floors that beat ``reference`` and that no floor beats
+    themselves (``is_unbeaten``), the one with the lowest ``score_ratio`` to
+    ``reference`` (ties to the lowest key, so the result does not depend on
+    dict order). Requiring the new floor to be unbeaten is what keeps the vote
+    from cycling; see the module docstring.
     """
     best: FloorScore | None = None
     best_ratio = math.inf
@@ -723,10 +747,12 @@ def best_challenger(reference: FloorScore, scores: Mapping[str, FloorScore]) -> 
         if candidate.key == reference.key:
             continue
         ratio = score_ratio(candidate, reference)
-        # Ties go to the lowest key, so the result does not depend on dict order.
+        if ratio >= 1.0 - FLOOR_VOTE_MARGIN:
+            continue
         if ratio < best_ratio or (ratio == best_ratio and best is not None and candidate.key < best.key):
-            best, best_ratio = candidate, ratio
-    return best if best_ratio < 1.0 - FLOOR_VOTE_MARGIN else None
+            if is_unbeaten(candidate, scores):
+                best, best_ratio = candidate, ratio
+    return best
 
 
 def choose_floor(device: BermudaDevice, current: str | None, scores: Mapping[str, FloorScore]) -> str:
@@ -737,18 +763,21 @@ def choose_floor(device: BermudaDevice, current: str | None, scores: Mapping[str
     ``scores`` must not be empty. Updates the device's challenger / streak.
 
     The *reference* floor is the current one, or (no current floor, or nothing
-    on it heard) the floor of the nearest heard scanner. Another floor beats it
-    when it scores more than ``FLOOR_VOTE_MARGIN`` below it on the ranks both
-    have; of several, the one that beats it by the most is the best.
+    on it heard) the floor of the nearest heard scanner. The best floor is
+    ``best_challenger``: of the floors that beat the reference and that no
+    floor beats, the one that beats it by the most; else the reference. Only
+    moving to unbeaten floors keeps the vote from cycling among floors that
+    beat each other in a circle (see the module docstring).
 
-    - No current floor: the best floor if one beats the reference, else the
-      reference, at once.
-    - The current floor is *beaten* when a floor beats it, or when nothing on
-      it is heard at all. The streak counts consecutive beaten refreshes,
-      whichever floor beats it; the switch then goes to that refresh's best
-      floor (with nothing heard on the current floor: a floor beating the
-      nearest floor, else the nearest floor). So two floors taking turns at
-      being best still unseat a current floor that both clearly beat.
+    - No current floor: the best floor, at once.
+    - The current floor is *beaten* when the best floor is another one: an
+      unbeaten floor beats it, or nothing on it is heard at all. The streak
+      counts consecutive beaten refreshes, whichever floor is best; the switch
+      then goes to that refresh's best floor (with nothing heard on the
+      current floor: an unbeaten floor beating the nearest floor, else the
+      nearest floor). So two floors taking turns at being best still unseat a
+      current floor that both clearly beat. A current floor beaten only by
+      floors that are beaten themselves is not beaten.
     """
     reference = vote_reference(current, scores)
     challenger = best_challenger(reference, scores)
@@ -787,26 +816,33 @@ class FloorVote:
         """
         Summarise the vote, eg ``First Floor* 4.67 (3/12), Basement 5.33 (3/7); challenger Basement 1/3``.
 
-        ``limit`` keeps only that many floors (best score first), plus the chosen
-        one if it is not among them. A chosen floor with nothing heard (it can
-        only be the current floor, held during the streak) is shown first as
-        ``chosen_name* -``. A floor compared with the chosen one (or, if that has
-        nothing heard, the nearest floor) on fewer ranks than either shows gets
-        the compared scores too, eg ``Garages 2.40 (2/2) [top 2: 2.40 vs 2.50]``.
+        The chosen floor comes first. A chosen floor with nothing heard (it can
+        only be the current floor, held during the streak) is shown as
+        ``chosen_name* -``. The other floors follow in the order the vote sees
+        them: by ``score_ratio`` to the chosen floor (or, if that has nothing
+        heard, to the nearest floor), so the floors that beat or nearly beat it
+        come first, not the floors with the lowest score of their own (those are
+        not comparable across floors of different sizes). ``limit`` keeps that
+        many floors, the chosen one included. A floor compared on fewer ranks
+        than either floor shows gets the compared scores too, eg
+        ``Garages 2.40 (2/2) [top 2: 2.40 vs 2.50]``.
         """
         scores = self.scores
         chosen = self.chosen
-        ranked = sorted(scores.values(), key=lambda s: (s.score, s.key))
+        if not scores:
+            return f"{self.chosen_name or chosen}* -"
+        reference = scores.get(chosen) or nearest_floor(scores)
+        others = sorted(
+            (s for s in scores.values() if s.key != chosen),
+            key=lambda s: (score_ratio(s, reference), s.key),
+        )
         if limit is not None:
-            kept = ranked[:limit]
-            if chosen in scores and scores[chosen] not in kept:
-                kept.append(scores[chosen])
-            ranked = kept
-        reference = scores.get(chosen) or (nearest_floor(scores) if scores else None)
+            others = others[: max(limit - 1, 0)]
+        ranked = [scores[chosen], *others] if chosen in scores else others
         parts = []
         for s in ranked:
             part = f"{s.name}{'*' if s.key == chosen else ''} {s.score:.2f} ({s.heard}/{s.known})"
-            if reference is not None and s is not reference:
+            if s is not reference:
                 k = compared_on(s, reference)
                 if 0 < k < max(len(s.ranks), len(reference.ranks)):
                     part += f" [top {k}: {s.score_on(k):.2f} vs {reference.score_on(k):.2f}]"
