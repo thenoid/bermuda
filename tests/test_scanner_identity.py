@@ -267,6 +267,29 @@ def test_merge_delete_leaves_nothing_the_resolver_could_hand_back():
     assert merged == {OTHER: 1}
 
 
+@pytest.mark.parametrize("edit", [7, None])
+def test_merge_keeps_an_entry_that_resolves_to_another_scanner_by_the_same_rule(edit):
+    """
+    Two scanners can match one entry by the same rule; it stays with the one it resolves to.
+
+    ``shared`` is ``first``'s BLE MAC and ``second``'s WiFi MAC, so both match it
+    by identifier and the resolver gives it to ``first`` (lower address). Editing
+    ``second`` used to remove it, losing ``first``'s value.
+    """
+    shared = "aa:bb:cc:dd:ee:10"
+    first = _scanner("0a:00:00:00:00:01", ble=shared)
+    second = _scanner("0b:00:00:00:00:02", wifi=shared)
+    stored = {shared: 5}
+    assert remap_to_current_scanners(stored, [first, second], unique_ids={}) == {first.address: 5}
+
+    merged, _ids = merge_scanner_values(stored, {second.address: edit}, [first, second], unique_ids={})
+    expected = {shared: 5} if edit is None else {shared: 5, second.address: edit}
+    assert merged == expected
+    resolved = remap_to_current_scanners(merged, [first, second], unique_ids={})
+    assert resolved[first.address] == 5
+    assert resolved.get(second.address) == edit
+
+
 # --- coordinator and advert ---------------------------------------------------------------------
 
 

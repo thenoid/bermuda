@@ -250,15 +250,29 @@ def remap_to_current_scanners(
 
 
 def _claimed_by(
-    key: Any, value: Any, cur: _Current, current: list[_Current], unique_ids: Mapping[str, Any] | None
+    key: Any,
+    value: Any,
+    cur: _Current,
+    current: list[_Current],
+    unique_ids: Mapping[str, Any] | None,
+    *,
+    resolved: Mapping[str, ScannerMatch],
 ) -> bool:
     """
     Whether a stored entry could belong to ``cur``, now or once better entries are gone.
 
-    True if the entry matches ``cur`` by any rule and no other current scanner
-    matches it by a strictly better rule (an entry saved under another current
-    scanner's exact address stays that scanner's).
+    True if the entry matches ``cur`` by any rule, is not currently resolved to
+    another scanner (``resolved`` is ``resolve_scanner_entries``' result for the
+    mapping as it stands), and no other current scanner matches it by a
+    strictly better rule (an entry saved under another current scanner's exact
+    address stays that scanner's).
+
+    The resolved check matters for ties: an entry that two scanners match by
+    the same rule resolves to one of them, and editing the other one must not
+    take it away.
     """
+    if (match := resolved.get(key)) is not None and match.address != cur[0]:
+        return False
     if (identity := _entry_identity(key, value, unique_ids)) is None:
         return False
     if (method := _match_method(identity, cur)) is None:
@@ -298,9 +312,11 @@ def merge_scanner_values(
           it by any rule (current address in any spelling, stored unique_id,
           BLE/WiFi MAC, or stored address as identity) is removed, unless
           another current scanner matches that entry by a strictly better
-          rule. Resolution picks only one entry per scanner, so a stale
-          entry under an old address would otherwise be left behind, and
-          come back as the scanner's value once the newer entry is deleted;
+          rule, or the entry currently resolves to another scanner (two
+          scanners can match one entry by the same rule). Resolution picks
+          only one entry per scanner, so a stale entry under an old address
+          would otherwise be left behind, and come back as the scanner's
+          value once the newer entry is deleted;
         - an updated scanner's value is then stored under its current
           address, so the setting is re-keyed rather than duplicated;
         - ``merged_unique_ids`` is ``unique_ids`` (or empty) with the same
@@ -326,14 +342,18 @@ def merge_scanner_values(
         # Repeat until nothing resolves to this scanner: removing its best
         # entry can let the resolver hand it an entry it could only claim
         # because a better-matching scanner already had one.
-        while doomed := {
-            *(key for key, val in stored.items() if _claimed_by(key, val, cur, current, lookup_ids)),
-            *(
-                key
-                for key, match in resolve_scanner_entries(stored, scanners, unique_ids=lookup_ids).items()
-                if match.address == address
-            ),
-        }:
+        while True:
+            resolved = resolve_scanner_entries(stored, scanners, unique_ids=lookup_ids)
+            doomed = {
+                *(
+                    key
+                    for key, val in stored.items()
+                    if _claimed_by(key, val, cur, current, lookup_ids, resolved=resolved)
+                ),
+                *(key for key, match in resolved.items() if match.address == address),
+            }
+            if not doomed:
+                break
             for key in doomed:
                 stored.pop(key)
                 merged_ids.pop(key, None)
