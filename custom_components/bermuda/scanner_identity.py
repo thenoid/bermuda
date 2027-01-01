@@ -457,7 +457,8 @@ def merge_scanner_values(
         others = _owned_by_others(stored, resolution, cur, lookup_ids)
         keep_own = False
         while True:
-            # On a second pass, this scanner's new value is already in place.
+            # On a second pass, this scanner's new value is already in place. Keeping it only
+            # saves dropping and re-adding it below (the result differs in key order alone).
             keep = set(others) | ({address} if keep_own else set())
             _drop_entries_of(stored, merged_ids, cur, resolution=resolution, unique_ids=lookup_ids, keep=keep)
             if value is not None:

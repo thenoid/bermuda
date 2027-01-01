@@ -582,9 +582,8 @@ class RoomTracker:
         else:
             self.candidate = guess.area_id
             self.streak = 1
-        current_gone = self.area_id is not None and (
-            current_mass < LEAVE_MASS or all(room.area_id != self.area_id for room in rooms)
-        )
+        # A current room that is no longer among ``rooms`` has no mass, so this also covers it.
+        current_gone = self.area_id is not None and current_mass < LEAVE_MASS
         # Leaving every room needs the streak: rooms around it may simply not be drawn, so
         # the mass outside all rooms is often large near a wall.
         clear_win = guess.area_id is not None and guess.confidence - current_mass >= SWITCH_MARGIN

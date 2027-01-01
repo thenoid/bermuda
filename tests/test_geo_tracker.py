@@ -30,13 +30,13 @@ from custom_components.bermuda.const import (
     CONF_ROOM_POLYGONS,
     CONF_GEO_LONGITUDE,
     CONF_GEO_ROTATION,
-    CONF_GEO_SCALE,
     CONF_GEO_Y_DOWN,
     CONF_SCANNER_POSITIONS,
     CONF_TRILAT_ENABLED,
     CONF_UPDATE_INTERVAL,
     DOMAIN,
     NAME,
+    RETIRED_OPTION_KEYS,
     SIGNAL_DEVICE_NEW,
     TRILAT_STALE_AFTER,
 )
@@ -206,11 +206,24 @@ async def test_geo_options_reach_coordinator_options(hass: HomeAssistant):
         CONF_GEO_LONGITUDE: 151.2,
         CONF_GEO_ROTATION: 30.0,
         CONF_GEO_Y_DOWN: False,
-        CONF_GEO_SCALE: 0.5,
     }
     coordinator = await _setup_coordinator(hass, options)
     for key, value in options.items():
         assert coordinator.options[key] == value, key
+
+
+async def test_saved_geo_scale_loads_and_is_dropped_on_the_next_save(hass: HomeAssistant):
+    """geo_scale is retired: options saved by an earlier build still load, and the next save drops it."""
+    coordinator = await _setup_coordinator(hass, ON | {"geo_scale": 0.5, CONF_GEO_ROTATION: 30.0})
+    assert "geo_scale" not in coordinator.options
+    assert coordinator.options[CONF_GEO_ROTATION] == 30.0
+    flow = await _flow(hass, ON | {"geo_scale": 0.5})
+    assert "geo_scale" not in flow.options
+    result = await flow.async_step_map_output(_form())
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert "geo_scale" not in result["data"]
+    assert result["data"][CONF_TRILAT_ENABLED] is True
+    assert "geo_scale" in RETIRED_OPTION_KEYS
 
 
 async def test_geo_options_default_off(hass: HomeAssistant):
@@ -220,7 +233,7 @@ async def test_geo_options_default_off(hass: HomeAssistant):
     assert defaults.options[CONF_GEO_LONGITUDE] is None
     assert defaults.options[CONF_GEO_ROTATION] == 0.0
     assert defaults.options[CONF_GEO_Y_DOWN] is True
-    assert defaults.options[CONF_GEO_SCALE] == 1.0
+    assert "geo_scale" not in defaults.options
 
 
 async def test_anchor_defaults_to_ha_home(hass: HomeAssistant, home):
@@ -490,7 +503,7 @@ async def _flow(hass: HomeAssistant, options: dict) -> BermudaOptionsFlowHandler
 
 
 def _form(**overrides):
-    values = {CONF_GEO_ENABLED: True, CONF_GEO_ROTATION: 0, CONF_GEO_Y_DOWN: True, CONF_GEO_SCALE: 1}
+    values = {CONF_GEO_ENABLED: True, CONF_GEO_ROTATION: 0, CONF_GEO_Y_DOWN: True}
     values.update(overrides)
     return {key: value for key, value in values.items() if value is not None}
 
@@ -507,21 +520,20 @@ async def test_map_output_form_shows_defaults_and_home(hass: HomeAssistant, home
     schema = {str(key): key for key in result["data_schema"].schema}
     assert schema[CONF_GEO_ENABLED].default() is False
     assert schema[CONF_GEO_Y_DOWN].default() is True
-    assert schema[CONF_GEO_SCALE].default() == 1.0
+    assert "geo_scale" not in schema
     assert schema[CONF_GEO_LATITUDE].description == {}  # empty: follows HA's home
 
 
 async def test_map_output_saves_and_normalises(hass: HomeAssistant):
     flow = await _flow(hass, {CONF_TRILAT_ENABLED: True})
     result = await flow.async_step_map_output(
-        _form(**{CONF_GEO_LATITUDE: -33.9, CONF_GEO_LONGITUDE: 151.2, CONF_GEO_ROTATION: -90, CONF_GEO_SCALE: 0.01})
+        _form(**{CONF_GEO_LATITUDE: -33.9, CONF_GEO_LONGITUDE: 151.2, CONF_GEO_ROTATION: -90})
     )
     assert result["type"] == FlowResultType.CREATE_ENTRY
     data = result["data"]
     assert data[CONF_GEO_ENABLED] is True
     assert (data[CONF_GEO_LATITUDE], data[CONF_GEO_LONGITUDE]) == (-33.9, 151.2)
     assert data[CONF_GEO_ROTATION] == 270.0
-    assert data[CONF_GEO_SCALE] == 0.01
     assert data[CONF_TRILAT_ENABLED] is True  # other options kept
 
 
@@ -553,7 +565,6 @@ async def test_map_output_empty_anchor_clears_saved_anchor(hass: HomeAssistant):
         ({CONF_GEO_LATITUDE: 1, CONF_GEO_LONGITUDE: 181}, {CONF_GEO_LONGITUDE: "geo_invalid_longitude"}),
         ({CONF_GEO_LATITUDE: 1}, {"base": "geo_anchor_incomplete"}),
         ({CONF_GEO_ROTATION: "north"}, {CONF_GEO_ROTATION: "geo_invalid_rotation"}),
-        ({CONF_GEO_SCALE: 0}, {CONF_GEO_SCALE: "geo_invalid_scale"}),
     ],
 )
 async def test_map_output_validation(hass: HomeAssistant, overrides, errors):

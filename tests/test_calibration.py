@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import statistics
 
 import pytest
 
@@ -177,7 +178,8 @@ def test_scanners_without_data_keep_their_offsets_and_are_reported():
     assert report.fit.without_data == (silent,)
 
 
-def test_same_floor_only_keeps_floor_loss_out_of_the_attenuation():
+def test_cross_floor_pairs_are_never_used():
+    """Without heights the distance across floors is unknown, so cross-floor pairs are always left out."""
     rng = random.Random(13)
     ground = _layout(rng, count=8, floor="ground")
     upstairs = _layout(rng, count=8, floor="upstairs", prefix="ab")
@@ -187,17 +189,34 @@ def test_same_floor_only_keeps_floor_loss_out_of_the_attenuation():
     points = _spots(rng, placements, truth, count=8, floor="ground", floor_loss=15.0)
     points += _spots(rng, placements, truth, count=8, floor="upstairs", floor_loss=15.0)
 
-    same = cal.fit(points, placements, current_attenuation=3.0)
-    mixed = cal.fit(points, placements, current_attenuation=3.0, same_floor_only=False)
+    result = cal.fit(points, placements, current_attenuation=3.0)
+    assert result.attenuation == pytest.approx(TRUE_N, abs=0.2)
+    assert result.excluded_other_floor == 16 * 8
+    assert result.pairs == 16 * 8
+    assert any("different floors were not used" in w and "128" in w for w in result.warnings)
+    # Exactly the fit of the same-floor data alone: the cross-floor samples change nothing.
+    same_only = [
+        cal.CapturePoint(
+            p.x, p.y, p.floor_id, p.ref_power, {a: v for a, v in p.rssi.items() if placements[a].floor_id == p.floor_id}
+        )
+        for p in points
+    ]
+    alone = cal.fit(same_only, placements, current_attenuation=3.0)
+    assert alone.excluded_other_floor == 0
+    assert not any("different floors" in w for w in alone.warnings)
+    assert (result.attenuation, result.offsets) == (alone.attenuation, alone.offsets)
+    # The option to mix floors in is gone.
+    with pytest.raises(TypeError):
+        cal.fit(points, placements, current_attenuation=3.0, same_floor_only=False)  # type: ignore[call-arg]
 
-    assert same.attenuation == pytest.approx(TRUE_N, abs=0.2)
-    assert same.excluded_other_floor == 16 * 8
-    assert same.pairs == 16 * 8
-    assert mixed.excluded_other_floor == 0
-    # The floor loss, which the model does not have, is partly read as a steeper fall-off.
-    assert mixed.attenuation > TRUE_N + 0.2
-    assert mixed.attenuation - TRUE_N > 2 * abs(same.attenuation - TRUE_N)
-    assert mixed.residual_rms_db > same.residual_rms_db
+
+def test_a_spot_right_above_a_scanner_is_not_a_half_metre_pair():
+    """The review's probe: a spot directly above a basement scanner used to count as 0.5 m away."""
+    placements = {"aa:01": cal.Placement(5.0, 5.0, "basement"), "aa:02": cal.Placement(1.0, 5.0, "first")}
+    point = cal.CapturePoint(5.0, 5.0, "first", REF_POWER, {"aa:01": [-80.0] * 5, "aa:02": [-65.0] * 5})
+    selection = cal.select_pairs([point], placements)
+    assert [p.scanner for p in selection.pairs] == ["aa:02"]
+    assert selection.other_floor == 1
 
 
 def test_floorless_homes_match_none_to_none():
@@ -334,3 +353,53 @@ def test_calibrate_cross_validation_reports_spots_it_cannot_refit():
     report = cal.calibrate(points, placements, current_attenuation=3.0)
     # Leaving one of two spots out leaves a single spot: n cannot be refitted.
     assert [e.status for e in report.cross_validated] == ["not_enough_data", "not_enough_data"]
+
+
+# --- the robustness the module docstring promises (each kills a mutant that survived the suite) -----
+
+
+def test_a_wild_sample_is_absorbed_by_the_pair_median():
+    """One sample with the phone in a pocket: the pair's RSSI is the median, not pulled by the outlier."""
+    placements = {"aa:01": cal.Placement(0.0, 0.0, "ground")}
+    samples = [-70.0] * 9 + [-120.0]
+    (pair,) = cal.select_pairs([cal.CapturePoint(3.0, 4.0, "ground", REF_POWER, {"aa:01": samples})], placements).pairs
+    assert pair.rssi == -70.0
+    assert pair.log_d == pytest.approx(math.log10(5.0))
+    assert pair.samples == 10
+
+
+def test_pairs_are_weighted_by_sample_count_with_diminishing_returns():
+    """m / (m + 5): three samples count for much less than sixty, but sixty are not twenty times three."""
+    placements = {"aa:01": cal.Placement(0.0, 0.0, "ground")}
+    few = cal.CapturePoint(3.0, 4.0, "ground", REF_POWER, {"aa:01": [-64.0] * 3})
+    many = cal.CapturePoint(4.0, 3.0, "ground", REF_POWER, {"aa:01": [-70.0] * 60})
+    pairs = cal.select_pairs([few, many], placements).pairs
+    assert [p.weight for p in pairs] == [3 / 8, 60 / 65]
+    # Both spots are 5 m away, so with n fixed the offset is the weighted mean of what each implies.
+    result = cal.fit(
+        [few, many], placements, current_attenuation=3.0, fit_attenuation=False, huber_k=math.inf, regularization=0.0
+    )
+    implied = [REF_POWER - rssi - 30.0 * math.log10(5.0) for rssi in (-64.0, -70.0)]
+    expected = (3 / 8 * implied[0] + 60 / 65 * implied[1]) / (3 / 8 + 60 / 65)
+    assert result.offsets["aa:01"] == pytest.approx(expected, abs=1e-9)
+
+
+def test_huber_scale_is_the_mad_in_sigmas():
+    """The robust sigma is MAD_TO_SIGMA (1.4826) times the median absolute residual."""
+    assert cal.MAD_TO_SIGMA == pytest.approx(1 / statistics.NormalDist().inv_cdf(0.75), rel=1e-4)
+    residuals = [2.0, -2.0, 2.0, -2.0, 20.0]  # median |residual| 2 dB
+    limit = cal.HUBER_K * cal.MAD_TO_SIGMA * 2.0
+    assert cal._huber_weights(residuals, cal.HUBER_K) == pytest.approx([1.0, 1.0, 1.0, 1.0, limit / 20.0])
+
+
+@pytest.mark.parametrize("true_n", [1.3, 6.0])
+def test_unusual_fitted_attenuation_is_reported(true_n):
+    """A fitted n outside 1.5-5 but inside the clamp bounds is kept, with a warning."""
+    rng = random.Random(23)
+    placements = _layout(rng)
+    truth = _true_offsets(rng, placements, spread=2.0)
+    points = _spots(rng, placements, truth, n=true_n, sample_sigma=1.0, pair_sigma=0.5)
+    result = cal.fit(points, placements, current_attenuation=3.0)
+    assert result.attenuation == pytest.approx(true_n, abs=0.2)
+    assert any("is unusual" in w for w in result.warnings), result.warnings
+    assert not any("implausible" in w for w in result.warnings)

@@ -344,3 +344,26 @@ def test_classify_is_fast_enough_for_the_update_loop():
     for x, y, acc in fixes:
         classify(floor, x, y, acc)
     assert (time.thread_time() - started) / len(fixes) < 1e-3
+
+
+# --- the documented tie-breaks, and leaving a room that is no longer drawn --------------------
+
+
+def test_equal_mass_goes_to_the_room_nearest_the_centre_then_the_smaller(monkeypatch):
+    """classify's tie-break: equal mass, then distance to the centre, then the smaller room (then area_id)."""
+    big = _rect("a_big", 0, 0, 10, 10)
+    small = _rect("b_small", 4, 4, 6, 6)
+    beside = _rect("c_beside", 10, 0, 20, 10)
+    monkeypatch.setattr(rooms, "room_masses", lambda rs, *_a: dict.fromkeys((r.area_id for r in rs), 0.4))
+    # The centre is in both big and small: the smaller one wins although its id sorts last.
+    assert classify([big, small], 5.0, 5.0, 1.0).area_id == "b_small"
+    # The centre is in c_beside only (0.1 m outside a_big, within the edge tolerance): the nearer room wins.
+    assert classify([big, beside], 10.1, 5.0, 1.0).area_id == "c_beside"
+
+
+def test_tracker_leaves_a_current_room_that_is_no_longer_among_the_rooms():
+    """A current room missing from ``rooms`` has no mass, so the tracker leaves it at once (no streak)."""
+    tracker = RoomTracker()
+    kitchen, pantry = _rect("kitchen", 0, 0, 4, 4), _rect("pantry", 4, 0, 8, 4)
+    assert tracker.update([kitchen, pantry], 2.0, 2.0, 1.0, "ground").area_id == "kitchen"
+    assert tracker.update([pantry], 2.0, 2.0, 1.0, "ground").area_id is None

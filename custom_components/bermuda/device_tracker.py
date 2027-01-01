@@ -28,7 +28,6 @@ from .const import (
     CONF_GEO_LATITUDE,
     CONF_GEO_LONGITUDE,
     CONF_GEO_ROTATION,
-    CONF_GEO_SCALE,
     CONF_GEO_Y_DOWN,
     CONF_TRILAT_ENABLED,
     DEFAULT_GEO_ENABLED,
@@ -63,7 +62,6 @@ def geo_frame(hass: HomeAssistant, options: Mapping[str, Any]) -> geo.GeoFrame |
         longitude=options.get(CONF_GEO_LONGITUDE),
         rotation=options.get(CONF_GEO_ROTATION),
         y_down=options.get(CONF_GEO_Y_DOWN),
-        scale=options.get(CONF_GEO_SCALE),
         home_latitude=hass.config.latitude,
         home_longitude=hass.config.longitude,
     )

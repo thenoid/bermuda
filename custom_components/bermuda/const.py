@@ -222,13 +222,12 @@ CONF_ROOM_POLYGONS = "room_polygons"
 DOCS[CONF_ROOM_POLYGONS] = "Per-area room outlines (metres), for the Position area sensor."
 
 # Trilateration tuning. Module constants rather than options, to keep the support surface small.
+# The solver's own tunables (anchor minimums, when to try least squares, sigma0, the
+# warm-start age and the display EMA) live in trilateration.SolverParams / DEFAULT_PARAMS,
+# the one set the live pipeline, the calibration and scripts/trilat_eval.py all use.
+# These are the ones for collecting ranges and publishing the result.
 TRILAT_MAX_AD_AGE: Final = 6.0  # s. Must stay above the ~3 s synthetic age of USB/BlueZ stamps.
-TRILAT_MIN_ANCHORS: Final = 3  # fewer same-floor ranges than this gives no fix
-TRILAT_LSQ_MIN_ANCHORS: Final = 4  # least-squares refinement is only tried with at least this many
 TRILAT_MIN_HISTORY: Final = 3  # adverts with fewer smoothed samples than this are down-weighted
-TRILAT_SIGMA0_DB: Final = 6.0  # base RSSI noise for the least-squares weights
-TRILAT_EMA_ALPHA: Final = 0.35  # display smoothing of the published x/y
-TRILAT_EMA_RESET_AFTER: Final = 30.0  # s. Display smoothing restarts after a gap this long
 TRILAT_DEADBAND_M: Final = 0.5  # m. Minimum move for the position entity to publish
 TRILAT_STALE_AFTER: Final = float(DISTANCE_TIMEOUT)  # s without a fresh solve before status is "stale"
 TRILAT_STEP_WARN: Final = 0.05  # s. Warn if one cycle's position step takes longer than this
@@ -271,11 +270,14 @@ CONF_GEO_ROTATION, DEFAULT_GEO_ROTATION = "geo_rotation", geo.DEFAULT_ROTATION
 DOCS[CONF_GEO_ROTATION] = "Compass bearing of 'up' on the floorplan, in degrees clockwise from true north."
 CONF_GEO_Y_DOWN, DEFAULT_GEO_Y_DOWN = "geo_y_down", geo.DEFAULT_Y_DOWN
 DOCS[CONF_GEO_Y_DOWN] = "True if y grows down the floorplan (image-style), False if it grows up."
-CONF_GEO_SCALE, DEFAULT_GEO_SCALE = "geo_scale", geo.DEFAULT_SCALE
-DOCS[CONF_GEO_SCALE] = "Metres per unit of the scanner positions (1 when they are in metres)."
 # Option keys that locate the home or describe its layout (the map anchor is the home's
 # GPS position). Masked in redacted dumps and diagnostics: redact_data() leaves numbers alone.
 LOCATION_OPTION_KEYS: Final = (CONF_GEO_LATITUDE, CONF_GEO_LONGITUDE, CONF_SCANNER_POSITIONS, CONF_ROOM_POLYGONS)
+# Option keys that earlier builds saved but nothing reads any more. The coordinator's
+# whitelist already ignores them; the options flow drops them, so the next save removes them.
+# geo_scale: positions are always metres (the solver needs them in metres), so a map scale
+# other than 1 could only ever be wrong.
+RETIRED_OPTION_KEYS: Final = ("geo_scale",)
 
 # Defaults
 DEFAULT_NAME = DOMAIN

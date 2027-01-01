@@ -36,10 +36,14 @@ This module solves those equations by weighted linear least squares:
   with Huber weights (residuals beyond ``1.345`` robust sigmas, estimated from
   the median absolute residual, are down-weighted), so a few such pairs do not
   drag ``n`` or the offsets;
-* **same floor only, by default.** A floor or ceiling adds a large, roughly
-  constant loss that the model does not have; cross-floor pairs would push
-  ``n`` up for everyone. Live positioning uses only same-floor scanners, so
-  that is also where accuracy matters;
+* **same floor only.** The layout has no heights, so the true distance of a
+  spot and a scanner on different floors is unknown (a spot right above a
+  scanner would count as 0.5 m away), and a floor or ceiling adds a large
+  loss the model does not have. Such a pair would put the floor's loss into
+  that scanner's offset and push ``n`` up for everyone, so cross-floor pairs
+  are never used (they are counted in ``excluded_other_floor``). Live
+  positioning uses only same-floor scanners too, so that is also where
+  accuracy matters;
 * **distances are floored at 0.5 m**, where the far-field model stops being
   meaningful anyway.
 
@@ -81,8 +85,8 @@ solve.
 Predicted improvement
 ---------------------
 :func:`evaluate_positions` re-solves the position of every capture point with
-``trilateration.solve`` (same-floor placed scanners, as the live pipeline
-does) from distances computed with the current and the proposed parameters,
+``trilateration.solve_ranges`` (same-floor placed scanners and the same solver
+parameters as the live pipeline) from distances computed with the current and the proposed parameters,
 and reports the error against the true spot. That is measured on the data the
 fit was made from, so it is optimistic; :func:`calibrate` also reports a
 leave-one-spot-out figure (each spot evaluated with parameters fitted without
@@ -97,7 +101,8 @@ import statistics
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .trilateration import MIN_ANCHORS, SIGMA0_DB, Obs, solve
+from .trilateration import DEFAULT_PARAMS, Obs, SolverParams, solve_ranges
+from .util import finite_float
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -112,6 +117,8 @@ SAMPLE_WEIGHT_HALF = 5
 """A pair with this many samples gets half the weight of one with very many."""
 HUBER_K = 1.345
 """Residuals beyond this many robust sigmas are down-weighted."""
+MAD_TO_SIGMA = 1.4826
+"""Median absolute residual to standard deviation, for Gaussian residuals (1 / Phi^-1(3/4))."""
 MIN_SCALE_DB = 1.0
 """Floor for the robust residual scale, so clean data does not mark every pair an outlier."""
 MIN_LOG_SPREAD = 0.03
@@ -271,32 +278,23 @@ class CalibrationReport:
     cross_validated: tuple[PointError, ...]
 
 
-def _finite(value: object) -> float | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        number = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return number if math.isfinite(number) else None
-
-
 def _clean_samples(samples: Sequence[float]) -> list[float]:
-    return [v for v in (_finite(s) for s in samples) if v is not None]
+    return [v for v in (finite_float(s) for s in samples) if v is not None]
 
 
 def select_pairs(
     points: Sequence[CapturePoint],
     placements: Mapping[str, Placement],
     *,
-    same_floor_only: bool = True,
     min_samples: int = DEFAULT_MIN_SAMPLES,
 ) -> PairSelection:
     """
     Turn capture points into pairs, one per (point, placed scanner) with enough samples.
 
-    With ``same_floor_only`` a pair is used only when the scanner's floor is the
-    point's floor (None matches None, for homes without floors).
+    A pair is used only when the scanner's floor is the point's floor (None
+    matches None, for homes without floors): there are no heights, so the
+    distance across floors is unknown. Cross-floor pairs are counted in
+    ``other_floor``.
     """
     pairs: list[Pair] = []
     other_floor = too_few = 0
@@ -310,7 +308,7 @@ def select_pairs(
             if placement is None:
                 unplaced.add(scanner)
                 continue
-            if same_floor_only and placement.floor_id != point.floor_id:
+            if placement.floor_id != point.floor_id:
                 other_floor += 1
                 continue
             if len(samples) < max(1, min_samples):
@@ -406,7 +404,7 @@ def _residuals(pairs: Sequence[Pair], n: float, offsets: Mapping[str, float]) ->
 def _huber_weights(residuals: Sequence[float], k: float) -> list[float]:
     if not residuals or not math.isfinite(k):
         return [1.0] * len(residuals)
-    scale = max(MIN_SCALE_DB, 1.4826 * statistics.median(abs(e) for e in residuals))
+    scale = max(MIN_SCALE_DB, MAD_TO_SIGMA * statistics.median(abs(e) for e in residuals))
     limit = k * scale
     return [1.0 if abs(e) <= limit else limit / abs(e) for e in residuals]
 
@@ -465,7 +463,6 @@ def fit(
     current_attenuation: float,
     current_offsets: Mapping[str, float] | None = None,
     fit_attenuation: bool = True,
-    same_floor_only: bool = True,
     min_samples: int = DEFAULT_MIN_SAMPLES,
     regularization: float = DEFAULT_REGULARIZATION,
     huber_k: float = HUBER_K,
@@ -477,20 +474,21 @@ def fit(
     the offsets in use now (missing scanners count as 0). With
     ``fit_attenuation=False``, ``n`` stays at ``current_attenuation`` and only
     the offsets are fitted (one spot is then enough). ``huber_k=math.inf``
-    gives plain least squares. Raises :class:`CalibrationError` when the data
+    gives plain least squares. Only same-floor (spot, scanner) pairs are used
+    (see :func:`select_pairs`); a warning says how many cross-floor pairs were
+    left out. Raises :class:`CalibrationError` when the data
     cannot support the fit.
     """
     if not points:
         raise CalibrationError(ERROR_NO_POINTS, "There are no capture points yet.")
-    prior = {address: float(v) for address, v in (current_offsets or {}).items() if _finite(v) is not None}
-    selection = select_pairs(points, placements, same_floor_only=same_floor_only, min_samples=min_samples)
+    prior = {address: float(v) for address, v in (current_offsets or {}).items() if finite_float(v) is not None}
+    selection = select_pairs(points, placements, min_samples=min_samples)
     pairs = selection.pairs
     if not pairs:
         raise CalibrationError(
             ERROR_NO_PAIRS,
-            "None of the captures has enough samples from a placed scanner"
-            + (" on the same floor" if same_floor_only else "")
-            + ". Check that the scanners have positions and the capture floors are right.",
+            "None of the captures has enough samples from a placed scanner on the same floor. "
+            "Check that the scanners have positions and the capture floors are right.",
         )
     used_points = {p.point for p in pairs}
     if fit_attenuation:
@@ -505,6 +503,11 @@ def fit(
 
     n0 = float(current_attenuation)
     warnings: list[str] = []
+    if selection.other_floor:
+        warnings.append(
+            f"{selection.other_floor} pair(s) of a spot and a scanner on different floors were not used: "
+            "scanner positions have no height, so their distance (and the floor's loss) is unknown."
+        )
     n, offsets, iterations, converged = _irls(
         pairs, prior, n0, fit_n=fit_attenuation, regularization=regularization, huber_k=huber_k
     )
@@ -590,6 +593,7 @@ def evaluate_point(
     max_radius: float,
     v_max: float = 3.0,
     min_samples: int = DEFAULT_MIN_SAMPLES,
+    params: SolverParams = DEFAULT_PARAMS,
 ) -> PointError:
     """
     Solve one capture point's position with the given parameters and measure the error.
@@ -597,7 +601,9 @@ def evaluate_point(
     Like the live pipeline it uses only placed scanners on the point's floor
     and drops distances beyond the scanner's own ``max_radius`` (or the global
     ``max_radius`` when it has none); each scanner's range comes from
-    its median raw RSSI at the spot.
+    its median raw RSSI at the spot. It solves with
+    ``trilateration.solve_ranges`` and the same solver ``params`` as the live
+    pipeline, without a warm start (each spot is solved on its own).
     """
     obs: list[Obs] = []
     for scanner, raw in point.rssi.items():
@@ -612,14 +618,7 @@ def evaluate_point(
         if not math.isfinite(distance) or distance > limit:
             continue
         obs.append(Obs(placement.x, placement.y, distance, 0.0))
-    result = solve(
-        obs,
-        n_att=attenuation,
-        v_max=v_max,
-        min_anchors=MIN_ANCHORS,
-        use_lsq=len(obs) >= 4,
-        sigma0=SIGMA0_DB,
-    )
+    result = solve_ranges(obs, n_att=attenuation, v_max=v_max, params=params)
     error = None
     if result.x is not None and result.y is not None:
         error = math.hypot(result.x - point.x, result.y - point.y)
@@ -667,7 +666,6 @@ def calibrate(
     current_attenuation: float,
     current_offsets: Mapping[str, float] | None = None,
     fit_attenuation: bool = True,
-    same_floor_only: bool = True,
     min_samples: int = DEFAULT_MIN_SAMPLES,
     regularization: float = DEFAULT_REGULARIZATION,
     huber_k: float = HUBER_K,
@@ -690,7 +688,6 @@ def calibrate(
         "current_attenuation": current_attenuation,
         "current_offsets": current_offsets,
         "fit_attenuation": fit_attenuation,
-        "same_floor_only": same_floor_only,
         "min_samples": min_samples,
         "regularization": regularization,
         "huber_k": huber_k,

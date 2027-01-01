@@ -15,10 +15,11 @@ from custom_components.bermuda.const import (
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_SCANNER_POSITIONS,
-    TRILAT_EMA_ALPHA,
     TRILAT_MAX_AD_AGE,
 )
-from custom_components.bermuda.trilateration import STATUS_INSUFFICIENT, STATUS_OK
+from custom_components.bermuda.trilateration import DEFAULT_PARAMS, STATUS_INSUFFICIENT, STATUS_OK
+
+TRILAT_EMA_ALPHA = DEFAULT_PARAMS.ema_alpha
 
 NOW = 1000.0
 OPTIONS = {CONF_MAX_RADIUS: 20.0, CONF_ATTENUATION: 3.0, CONF_MAX_VELOCITY: 3.0}
@@ -186,6 +187,15 @@ def test_no_area_winner_gives_no_ranges_when_the_home_has_floors():
     assert positioning.collect_ranges(_device(adverts), anchors, NOW, OPTIONS) == {}
 
 
+def test_no_area_winner_gives_no_ranges_when_only_some_anchors_have_a_floor():
+    """Some scanners have a floor, some not: still no ranges at all without an Area winner."""
+    scanners, anchors = _corner_setup()
+    scanners[1].floor_id = None
+    scanners[2].floor_id = None
+    adverts = [_advert(s, 4.0) for s in scanners]
+    assert positioning.collect_ranges(_device(adverts), anchors, NOW, OPTIONS) == {}
+
+
 def test_home_without_floors_uses_all_anchors():
     scanners, anchors = _corner_setup(floor_id=None)
     adverts = [_advert(s, 4.0) for s in scanners]
@@ -252,11 +262,19 @@ def test_solve_device_writes_plain_values():
 
     assert fix.status == STATUS_OK
     assert device.position_status == STATUS_OK
-    assert device.position_method in {"centroid", "lsq"}
+    # Exact ranges to four well-spread corners: least squares runs and lands on the spot
+    # (the centroid alone would be tens of centimetres off).
+    assert device.position_method == "lsq"
     assert device.position_anchors == 4
     assert device.position_floor_id == "ground"
     assert device.position_stamp == NOW
-    assert math.dist((device.position_x, device.position_y), truth) < 3.0
+    assert math.dist((device.position_x, device.position_y), truth) < 0.05
+    obs = [positioning.Obs(*CORNERS[s.address], math.dist(truth, CORNERS[s.address]), 0.5) for s in scanners]
+    centroid = positioning.solve_ranges(obs, n_att=3.0, v_max=3.0, params=positioning.SolverParams(use_lsq=False))
+    assert math.dist((centroid.x, centroid.y), truth) > 0.2, "the centroid alone is well off here"
+    # The accuracy is LM's (covariance-based), not the centroid's heuristic.
+    assert device.position_accuracy == positioning.solve_ranges(obs, n_att=3.0, v_max=3.0).accuracy
+    assert device.position_accuracy != centroid.accuracy
     assert device.position_accuracy > 0
     assert [r[0] for r in device.position_ranges] == list(CORNERS)
     assert all(isinstance(r[1], float) and r[2] == 0.5 for r in device.position_ranges)
@@ -264,6 +282,29 @@ def test_solve_device_writes_plain_values():
     values = {k: v for k, v in vars(device).items() if k.startswith("position_")}
     assert json.loads(json.dumps(values))["position_status"] == STATUS_OK
     assert state.prev is fix
+    assert state.prev_stamp == NOW
+
+
+def test_solve_device_warm_starts_from_the_previous_fix(monkeypatch):
+    """The second solve passes the previous raw fix and its age to the solver's warm-start rule."""
+    scanners, anchors = _corner_setup()
+    state = positioning.TrilatState()
+    calls = []
+    real = positioning.solve_ranges
+
+    def spy(obs, **kwargs):
+        calls.append(kwargs)
+        return real(obs, **kwargs)
+
+    monkeypatch.setattr(positioning, "solve_ranges", spy)
+    for now in (NOW, NOW + 2.0):
+        adverts = [_advert(s, d, stamp=now - 0.5) for s, d in zip(scanners, _ranges_to((4.0, 3.0), scanners).values())]
+        fix = positioning.solve_device(_tracked_device(adverts, scanners[0]), anchors, now, OPTIONS, state)
+    assert calls[0]["prev"] is None
+    assert calls[1]["prev"] is not None
+    assert calls[1]["prev_age"] == 2.0
+    # Warm-started on the spot, LM converges in one step.
+    assert (fix.method, fix.iterations) == ("lsq", 1)
 
 
 def test_solve_device_without_enough_anchors():

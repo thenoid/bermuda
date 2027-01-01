@@ -420,8 +420,9 @@ Tell Bermuda where your floorplan sits on the globe:
 - **y grows down the floorplan**: ticked (the default) if y increases towards
   the bottom of the plan, like the image-style frame suggested above; unticked
   if y increases upwards.
-- **Scale (metres per unit)**: leave at 1 (the default) for positions in
-  metres.
+
+There is no scale setting: scanner positions and room outlines are always in
+metres, because the solver compares them with distances in metres.
 
 A quick check: stand at the origin, then walk a few metres along your x axis,
 and see that the dot moves the same way on the map.

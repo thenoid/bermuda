@@ -212,6 +212,7 @@ async def test_save_without_positions_field_keeps_everything(hass: HomeAssistant
         {"x": float("nan"), "y": 1},
         {"x": float("inf"), "y": 1},
         {"x": True, "y": 1},
+        {"x": 10**400, "y": 1},  # too large for a float: used to raise OverflowError
     ],
 )
 @pytest.mark.parametrize("save", [True, False])

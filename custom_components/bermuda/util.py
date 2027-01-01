@@ -2,7 +2,36 @@
 
 from __future__ import annotations
 
+import math
 from functools import lru_cache
+from typing import Any
+
+import voluptuous as vol
+
+
+def finite_float(value: Any) -> float | None:
+    """
+    Return ``value`` as a finite float, or None if it is not one.
+
+    The one such helper in Bermuda. None and booleans are not numbers here;
+    strings that parse as numbers are. NaN, infinities and numbers too large
+    for a float (``10**400``, which ``float()`` refuses with OverflowError)
+    give None, as does anything else ``float()`` cannot convert.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def finite_number(value: Any) -> float:
+    """Voluptuous validator: :func:`finite_float`, raising ``vol.Invalid`` (never OverflowError) if it is None."""
+    if (number := finite_float(value)) is None:
+        raise vol.Invalid("expected a finite number")  # noqa: EM101, TRY003
+    return number
 
 
 @lru_cache(64)

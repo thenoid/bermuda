@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import voluptuous as vol
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError, Unauthorized
@@ -435,6 +436,10 @@ async def test_floors_exist_but_the_scanners_areas_have_none(hass: HomeAssistant
         assert result["scanners"][address]["spots"] == len(SPOTS)
     assert {s["address"] for s in result["scanners_without_data"]} == set(SCANNERS) - set(floorless)
     assert result["excluded_pairs"]["other_floor"] == len(SPOTS) * (len(SCANNERS) - len(floorless))
+    assert any("different floors were not used" in w for w in result["warnings"])
+    # same_floor_only is gone: cross-floor pairs cannot be mixed in any more.
+    with pytest.raises(vol.Invalid):
+        await _call(hass, "calibration_solve", {"same_floor_only": False})
 
 
 async def test_services_are_admin_only(hass: HomeAssistant, hass_read_only_user, quiet_update_loop):

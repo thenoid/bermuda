@@ -44,7 +44,6 @@ from .const import (
     CONF_GEO_LATITUDE,
     CONF_GEO_LONGITUDE,
     CONF_GEO_ROTATION,
-    CONF_GEO_SCALE,
     CONF_GEO_Y_DOWN,
     CONF_HISTORY_BACKEND,
     CONF_HISTORY_DEVICES,
@@ -74,7 +73,6 @@ from .const import (
     DEFAULT_FLOOR_VOTE,
     DEFAULT_GEO_ENABLED,
     DEFAULT_GEO_ROTATION,
-    DEFAULT_GEO_SCALE,
     DEFAULT_GEO_Y_DOWN,
     DEFAULT_HISTORY_BACKEND,
     DEFAULT_HISTORY_INFLUX_VERIFY_SSL,
@@ -94,16 +92,13 @@ from .const import (
     HISTORY_BACKENDS,
     NAME,
     PROJECT_URL,
-    TRILAT_MIN_ANCHORS,
+    RETIRED_OPTION_KEYS,
 )
 from .geo import (
     GEO_MAX_ABS_LATITUDE,
-    GEO_MAX_SCALE,
-    GEO_MIN_SCALE,
     valid_latitude,
     valid_longitude,
     valid_rotation,
-    valid_scale,
 )
 from .history import default_sqlite_path
 from .history_influx import (
@@ -114,7 +109,7 @@ from .history_influx import (
     async_validate_influx,
     is_valid_url,
 )
-from .positioning import finite_float, resolve_positions
+from .positioning import resolve_positions
 from .rooms import PolygonError, format_points, make_room, overlapping, parse_points
 from .scanner_identity import (
     merge_scanner_values,
@@ -122,7 +117,8 @@ from .scanner_identity import (
     remap_to_current_scanners,
     scanner_unique_id,
 )
-from .util import mac_redact, rssi_to_metres
+from .trilateration import DEFAULT_PARAMS
+from .util import finite_float, finite_number, mac_redact, rssi_to_metres
 
 if TYPE_CHECKING:
     from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
@@ -135,15 +131,10 @@ if TYPE_CHECKING:
 # from homeassistant import data_entry_flow
 
 
-def _finite(value):
-    """Voluptuous validator: a finite number (not a boolean), as a float."""
-    if (number := finite_float(value)) is None:
-        raise vol.Invalid("expected a finite number")  # noqa: EM101, TRY003
-    return number
-
-
 # One scanner's position, in metres. Extra keys (eg a pasted unique_id) are dropped.
-_POSITION_SCHEMA = vol.Schema({vol.Required("x"): _finite, vol.Required("y"): _finite}, extra=vol.REMOVE_EXTRA)
+_POSITION_SCHEMA = vol.Schema(
+    {vol.Required("x"): finite_number, vol.Required("y"): finite_number}, extra=vol.REMOVE_EXTRA
+)
 
 
 def finite_position(value) -> tuple[float, float] | None:
@@ -227,6 +218,9 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
     def __init__(self, config_entry: BermudaConfigEntry) -> None:
         """Initialize HACS options flow."""
         super().__init__(config_entry)
+        # Keys nothing reads any more are not carried into the next save.
+        for key in RETIRED_OPTION_KEYS:
+            self.options.pop(key, None)
         self.coordinator: BermudaDataUpdateCoordinator
         self.devices: dict[str, BermudaDevice]
         self._last_ref_power = None
@@ -597,7 +591,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
         The anchor latitude/longitude are optional: leave both empty to use
         HA's home location. Rotation is normalised to [0, 360).
         """
-        # The selectors below already bound latitude, longitude and scale in the UI, so
+        # The selectors below already bound latitude and longitude in the UI, so
         # the geo_invalid_* errors are a backstop for input that skips the form schema.
         errors: dict[str, str] = {}
         values = {
@@ -606,7 +600,6 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             CONF_GEO_LONGITUDE: self.options.get(CONF_GEO_LONGITUDE),
             CONF_GEO_ROTATION: self.options.get(CONF_GEO_ROTATION, DEFAULT_GEO_ROTATION),
             CONF_GEO_Y_DOWN: bool(self.options.get(CONF_GEO_Y_DOWN, DEFAULT_GEO_Y_DOWN)),
-            CONF_GEO_SCALE: self.options.get(CONF_GEO_SCALE, DEFAULT_GEO_SCALE),
         }
 
         if user_input is not None:
@@ -625,12 +618,8 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             rotation = valid_rotation(user_input.get(CONF_GEO_ROTATION, values[CONF_GEO_ROTATION]))
             if rotation is None:
                 errors[CONF_GEO_ROTATION] = "geo_invalid_rotation"
-            scale = valid_scale(user_input.get(CONF_GEO_SCALE, values[CONF_GEO_SCALE]))
-            if scale is None:
-                errors[CONF_GEO_SCALE] = "geo_invalid_scale"
             values[CONF_GEO_LATITUDE], values[CONF_GEO_LONGITUDE] = lat, lon
             values[CONF_GEO_ROTATION] = values[CONF_GEO_ROTATION] if rotation is None else rotation
-            values[CONF_GEO_SCALE] = values[CONF_GEO_SCALE] if scale is None else scale
             if not errors:
                 self.options.update(values)
                 return await self._update_options()
@@ -653,9 +642,6 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 NumberSelectorConfig(step="any", mode=NumberSelectorMode.BOX, unit_of_measurement="°")
             ),
             vol.Required(CONF_GEO_Y_DOWN, default=values[CONF_GEO_Y_DOWN]): BooleanSelector(),
-            vol.Required(CONF_GEO_SCALE, default=values[CONF_GEO_SCALE]): NumberSelector(
-                NumberSelectorConfig(min=GEO_MIN_SCALE, max=GEO_MAX_SCALE, step="any", mode=NumberSelectorMode.BOX)
-            ),
         }
         return self.async_show_form(
             step_id="map_output",
@@ -931,7 +917,8 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
 
         Submit without "Save and Close" re-renders the form with a preview table
         (name, area, floor, placed or not) and a warning for each floor with fewer
-        than TRILAT_MIN_ANCHORS placed scanners. Saving merges into the saved
+        placed scanners than the solver's minimum (DEFAULT_PARAMS.min_anchors).
+        Saving merges into the saved
         positions (scanner_identity.merge_scanner_values): offline scanners and
         rows the user deleted keep their saved position, ``null`` removes one, and
         a value that is not a pair of finite numbers is a form error.
@@ -1055,12 +1042,13 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             counts[0] += int(is_placed)
             counts[1] += 1
         summary = "\n"
+        min_anchors = DEFAULT_PARAMS.min_anchors
         for floor, (n_placed, n_total) in sorted(floors.items()):
             summary += f"- **{floor}**: {n_placed} of {n_total} scanners placed."
-            if n_placed < TRILAT_MIN_ANCHORS:
+            if n_placed < min_anchors:
                 summary += (
                     f' <ha-icon icon="mdi:alert-outline"></ha-icon> Trilateration unavailable on floor {floor}'
-                    f" (needs at least {TRILAT_MIN_ANCHORS} placed scanners)."
+                    f" (needs at least {min_anchors} placed scanners)."
                 )
             summary += "\n"
         return table + summary

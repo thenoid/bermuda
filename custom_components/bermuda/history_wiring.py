@@ -46,6 +46,7 @@ from .const import (
 )
 from .history import HistoryBackend, PositionHistoryRecorder, PositionSample, RangeObs, SqliteHistoryBackend
 from .history_influx import InfluxHistoryBackend
+from .util import finite_float
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -131,16 +132,6 @@ def geometric_mean(values: Iterable[Any]) -> float | None:
     return math.exp(total / count) if count else None
 
 
-def _finite(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
-
-
 def sample_ranges(device: Any, nowstamp: float) -> tuple[RangeObs, ...]:
     """
     The ranges behind the device's last fix as RangeObs, with the advert's raw RSSI and hist_distance mean.
@@ -163,7 +154,7 @@ def sample_ranges(device: Any, nowstamp: float) -> tuple[RangeObs, ...]:
         advert = adverts.get(address)
         rssi = hist = None
         if advert is not None:
-            rssi = _finite(getattr(advert, "rssi", None))
+            rssi = finite_float(getattr(advert, "rssi", None))
             hist = geometric_mean(getattr(advert, "hist_distance", None) or ())
         out.append(RangeObs(address, distance, age, weight, rssi, hist))
     return tuple(out)

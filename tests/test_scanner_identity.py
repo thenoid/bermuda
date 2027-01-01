@@ -638,3 +638,58 @@ def test_merge_of_every_scanner_is_fast_with_many_scanners():
         assert merged == {s.address: 5 for s in scanners}
         assert ids == identities
         assert elapsed < 0.25
+
+
+# --- tie-breaks and the re-key pass (each kills a mutant that survived the suite) --------------
+
+SHARED_UID = "cc:cc:cc:cc:cc:cc"
+OLD_A = "de:ad:be:ef:00:01"
+OLD_B = "de:ad:be:ef:00:02"
+
+
+def test_tied_entries_resolve_by_stored_key_whatever_their_order():
+    """Two stored entries match one scanner by the same rule: the smaller normalised key wins, in any order."""
+    proxy = _scanner(BLE, unique_id=SHARED_UID)
+    ids = {OLD_A: SHARED_UID, OLD_B: SHARED_UID}
+    for stored in ({OLD_B: 2, OLD_A: 1}, {OLD_A: 1, OLD_B: 2}):
+        assert list(resolve_scanner_entries(stored, [proxy], unique_ids=ids)) == [OLD_A]
+
+
+def test_tied_scanners_resolve_by_address_whatever_their_order():
+    """The coordinator passes a set of scanners: one entry two scanners match equally goes to the smaller address."""
+    low, high = _scanner("aa:00:00:00:00:01", unique_id=SHARED_UID), _scanner("aa:00:00:00:00:03", unique_id=SHARED_UID)
+    for scanners in ([low, high], [high, low]):
+        match = resolve_scanner_entries({OLD_A: 5}, scanners, unique_ids={OLD_A: SHARED_UID})[OLD_A]
+        assert match.address == low.address
+
+
+def test_edit_removes_a_tied_stale_entry_that_resolved_nowhere():
+    """
+    An entry the edited scanner matches, tied with another scanner, that resolved to neither is removed.
+
+    Only an entry another scanner matches *strictly* better, or one that resolved to another scanner, is kept.
+    """
+    one, three = (
+        _scanner("aa:00:00:00:00:01", unique_id=SHARED_UID),
+        _scanner("aa:00:00:00:00:03", unique_id=SHARED_UID),
+    )
+    stored = {one.address: 0, OLD_A: 1, OLD_B: 2}
+    ids = {OLD_A: SHARED_UID, OLD_B: SHARED_UID}
+    before = {key: m.address for key, m in resolve_scanner_entries(stored, [one, three], unique_ids=ids).items()}
+    assert before == {one.address: one.address, OLD_A: three.address}  # OLD_B resolves to nobody
+    merged, merged_ids = merge_scanner_values(stored, {one.address: 100}, [one, three], unique_ids=ids)
+    assert merged == {OLD_A: 1, one.address: 100}
+    assert merged_ids == {OLD_A: SHARED_UID, one.address: SHARED_UID}
+
+
+def test_delete_rekeys_a_tied_entry_to_the_scanner_it_belonged_to():
+    """Deleting a scanner's entry must not let the greedy resolver hand it the other scanner's tied entry."""
+    low, high = _scanner("aa:00:00:00:00:01", unique_id=SHARED_UID), _scanner("aa:00:00:00:00:03", unique_id=SHARED_UID)
+    stored = {low.address: 1, OLD_A: 3}
+    ids = {OLD_A: SHARED_UID}
+    assert resolve_scanner_entries(stored, [low, high], unique_ids=ids)[OLD_A].address == high.address
+    merged, merged_ids = merge_scanner_values(stored, {low.address: None}, [low, high], unique_ids=ids)
+    # Left under OLD_A it would now resolve to the deleted scanner; it is re-keyed under its owner instead.
+    assert merged == {high.address: 3}
+    assert merged_ids == {high.address: SHARED_UID}
+    assert remap_to_current_scanners(merged, [low, high], unique_ids=merged_ids) == {high.address: 3}
