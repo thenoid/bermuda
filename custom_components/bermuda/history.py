@@ -165,7 +165,16 @@ class Marker:
 
 @dataclass(frozen=True, slots=True)
 class LayoutEntry:
-    """A scanner's placed position at a moment, so recorded ranges can be re-solved offline."""
+    """
+    A scanner's placed position at a moment, so recorded ranges can be re-solved offline.
+
+    Like :class:`RoomEntry`, rows are written as whole snapshots: every placed
+    scanner at that moment, all with the same ``ts``, so a scanner missing
+    from a later snapshot was removed. A snapshot with no scanners is one
+    entry with an empty ``scanner_address``. (Files written before snapshots
+    hold only the scanners that changed; see ``layout_snapshots`` in the
+    SQLite schema.)
+    """
 
     ts: float
     scanner_address: str
@@ -391,6 +400,10 @@ _ADDITIVE_TABLES = (
         has_scanner INTEGER
     )""",
     "CREATE INDEX IF NOT EXISTS idx_room_layout_area_ts ON room_layout (area_id, ts)",
+    # The times of whole scanner-layout snapshots (see LayoutEntry). scanner_layout rows at
+    # such a time are the complete layout then; rows at any other time (written by older
+    # versions, which recorded only the scanners that changed) update the layout before them.
+    "CREATE TABLE IF NOT EXISTS layout_snapshots (ts REAL PRIMARY KEY)",
 )
 
 # Upgrades from version N to N+1, keyed by N. Each is a sequence of SQL statements.
@@ -615,13 +628,18 @@ class SqliteHistoryStore:
         )
 
     def insert_layout(self, entries: Sequence[LayoutEntry]) -> None:
-        rows = [(e.ts, e.scanner_address, e.name, e.x, e.y, e.floor_id) for e in entries]
-        self._write(
-            lambda conn: conn.executemany(
+        """Insert layout snapshots (each distinct ``ts`` is one) and mark their times as snapshots."""
+        rows = [(e.ts, e.scanner_address, e.name, e.x, e.y, e.floor_id) for e in entries if e.scanner_address]
+        stamps = [(ts,) for ts in sorted({e.ts for e in entries})]
+
+        def txn(conn: sqlite3.Connection) -> None:
+            conn.executemany(
                 "INSERT INTO scanner_layout (ts, scanner_address, name, x, y, floor_id) VALUES (?,?,?,?,?,?)",
                 rows,
             )
-        )
+            conn.executemany("INSERT OR IGNORE INTO layout_snapshots (ts) VALUES (?)", stamps)
+
+        self._write(txn)
 
     def insert_rooms(self, entries: Sequence[RoomEntry]) -> None:
         rows = [
@@ -901,7 +919,7 @@ class PositionHistoryRecorder:
         self._deadband = deadband_m
         self._buffer: deque[PositionSample] = deque()
         self._last: dict[str, PositionSample] = {}
-        self._layout: dict[str, tuple] = {}
+        self._layout: dict[str, tuple] | None = None  # the last snapshot queued
         self._layout_pending: list[LayoutEntry] = []
         self._markers: deque[Marker] = deque()
         self._marker_timeout = marker_timeout
@@ -1065,25 +1083,33 @@ class PositionHistoryRecorder:
     @callback
     def record_layout(self, anchors: Mapping[str, Any], ts: float | None = None) -> bool:
         """
-        Offer the current scanner layout: ``{address: (x, y, floor_id[, name])}``.
+        Offer the whole current scanner layout: ``{address: (x, y, floor_id[, name])}``.
 
-        Only scanners whose position changed since the last call are queued.
-        Returns True if anything was queued.
+        When anything differs from the last snapshot (a scanner placed, moved,
+        renamed or removed, or the first call since start), every placed
+        scanner is queued as one snapshot (see :class:`LayoutEntry`), so
+        readers can tell removed scanners from unchanged ones, as for
+        :meth:`record_rooms`. Scanners without a finite x/y are left out.
+        Returns True if a snapshot was queued.
         """
         if not self.running:
             return False
-        stamp = time.time() if ts is None else ts
-        queued = False
+        snapshot: dict[str, tuple] = {}
         for address, value in anchors.items():
-            x, y, floor_id = value[0], value[1], value[2]
-            name = value[3] if len(value) > 3 else None
-            key = (x, y, floor_id, name)
-            if self._layout.get(address) == key or _finite_or_none(x) is None or _finite_or_none(y) is None:
+            x, y = _finite_or_none(value[0]), _finite_or_none(value[1])
+            if x is None or y is None:
                 continue
-            self._layout[address] = key
-            self._layout_pending.append(LayoutEntry(stamp, address, name, float(x), float(y), floor_id))
-            queued = True
-        return queued
+            snapshot[str(address)] = (x, y, value[2], value[3] if len(value) > 3 else None)
+        if snapshot == self._layout:
+            return False
+        self._layout = snapshot
+        stamp = time.time() if ts is None else ts
+        entries = [
+            LayoutEntry(stamp, address, name, x, y, floor_id)
+            for address, (x, y, floor_id, name) in sorted(snapshot.items())
+        ]
+        self._layout_pending.extend(entries or [LayoutEntry(stamp, "", None, 0.0, 0.0, None)])
+        return True
 
     @callback
     def record_rooms(self, rooms: Mapping[str, Any], ts: float | None = None) -> bool:
@@ -1305,7 +1331,7 @@ class PositionHistoryRecorder:
         try:
             result = await self._call(self.backend.async_record_layout(pending))
         except asyncio.CancelledError:
-            # Possibly written twice later; duplicate layout rows are harmless.
+            # Possibly written twice later; a snapshot written twice is harmless.
             self._layout_pending = pending + self._layout_pending
             raise
         if result or not self.backend.available:
@@ -1313,10 +1339,8 @@ class PositionHistoryRecorder:
         if result is False:
             self._layout_pending = pending + self._layout_pending
             return
-        # The write raised: forget these entries so the next record_layout() offers them again.
-        for entry in pending:
-            if self._layout.get(entry.scanner_address) == (entry.x, entry.y, entry.floor_id, entry.name):
-                del self._layout[entry.scanner_address]
+        # The write raised: forget the last snapshot so the next record_layout() queues it again.
+        self._layout = None
 
     async def _write_rooms(self) -> None:
         pending, self._rooms_pending = self._rooms_pending, []

@@ -1784,10 +1784,10 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         recorder = getattr(self, "history_recorder", None)
         if recorder is None:
             return
-        if self._trilat_anchors:
-            recorder.record_layout(history_wiring.layout_from_anchors(self._trilat_anchors))
-        # Always offered, even when empty, so a later session that deleted every shape
-        # is recorded as such (the recorder writes only snapshots that changed).
+        # Both are always offered, even when empty, so a later session that removed every
+        # scanner position or shape is recorded as such (the recorder writes only snapshots
+        # that changed).
+        recorder.record_layout(history_wiring.layout_from_anchors(self._trilat_anchors))
         rooms = getattr(self, "_rooms", None) or {}
         recorder.record_rooms(positioning.room_layout(rooms, (getattr(s, "area_id", None) for s in self.get_scanners)))
 

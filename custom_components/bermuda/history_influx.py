@@ -19,6 +19,8 @@ Measurements (all timestamps in ms):
     ``duration_s``. The point's time is the marker's start.
 ``bermuda_scanner``
     the scanner layout: tags ``scanner``, ``name``, ``floor``; fields ``x``, ``y``.
+    Written as whole snapshots: every placed scanner, at the same time, each
+    time the layout changes (a scanner missing from the latest one was removed).
 ``bermuda_check``
     one point (field ``ok``) each time the options flow checks the settings.
 
@@ -251,9 +253,16 @@ def marker_line(marker: Marker) -> str:
 
 
 def layout_lines(entries: Iterable[LayoutEntry]) -> list[str]:
-    """One ``bermuda_scanner`` point per placed scanner."""
+    """
+    One ``bermuda_scanner`` point per placed scanner.
+
+    Entries come as whole snapshots (all points of one share a time, see
+    LayoutEntry); the marker entry of an empty snapshot has no point.
+    """
     lines = []
     for entry in entries:
+        if not entry.scanner_address:
+            continue
         line = format_line(
             MEASUREMENT_LAYOUT,
             {"scanner": entry.scanner_address, "name": entry.name, "floor": entry.floor_id},

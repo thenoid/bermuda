@@ -353,7 +353,8 @@ def test_history_layout_records_rooms_with_scanner_flags():
         get_scanners=[SimpleNamespace(area_id="kitchen"), SimpleNamespace(area_id=None)],
     )
     BermudaDataUpdateCoordinator._record_history_layout(coordinator)
-    recorder.record_layout.assert_not_called()
+    # No placed scanners: an empty layout is offered, so removing every scanner position is recorded.
+    recorder.record_layout.assert_called_once_with({})
     rooms = recorder.record_rooms.call_args.args[0]
     assert {area: value[2] for area, value in rooms.items()} == {"kitchen": True, "pantry": False, "bedroom": False}
     # Without shapes an empty set is offered, so deleting every shape is recorded too.

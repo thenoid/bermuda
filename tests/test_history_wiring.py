@@ -342,13 +342,27 @@ async def test_layout_recorded_at_start_and_when_anchors_change(hass: HomeAssist
         (address, x, y, "ground", f"Proxy {address[-2:]}") for address, (x, y) in CORNERS.items()
     }
 
-    # Unchanged anchors add nothing; a moved scanner adds just that one.
+    # Unchanged anchors add nothing; a moved scanner adds a whole new snapshot.
     coordinator._refresh_trilat_anchors()
+    await coordinator.history_recorder.async_flush()
+    assert len(backend.layouts) == 1
     moved = "aa:00:00:00:00:02"
     coordinator.options[CONF_SCANNER_POSITIONS] = POSITIONS | {moved: {"x": 11.0, "y": 0.5, "unique_id": moved}}
     coordinator._refresh_trilat_anchors()
     await coordinator.history_recorder.async_flush()
-    assert [(e.scanner_address, e.x, e.y) for e in backend.layouts[1]] == [(moved, 11.0, 0.5)]
+    snapshot = {e.scanner_address: (e.x, e.y) for e in backend.layouts[1]}
+    assert snapshot == dict(CORNERS) | {moved: (11.0, 0.5)}
+    assert len({e.ts for e in backend.layouts[1]}) == 1, "one snapshot, one time"
+    # A removed scanner is left out of the next snapshot; removing them all records an empty one.
+    removed = "aa:00:00:00:00:03"
+    coordinator.options[CONF_SCANNER_POSITIONS] = {a: p for a, p in POSITIONS.items() if a != removed}
+    coordinator._refresh_trilat_anchors()
+    await coordinator.history_recorder.async_flush()
+    assert {e.scanner_address for e in backend.layouts[2]} == set(CORNERS) - {removed}
+    coordinator.options[CONF_SCANNER_POSITIONS] = {}
+    coordinator._refresh_trilat_anchors()
+    await coordinator.history_recorder.async_flush()
+    assert [e.scanner_address for e in backend.layouts[3]] == [""]
     await coordinator.async_stop_history()
 
 

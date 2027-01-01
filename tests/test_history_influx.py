@@ -544,3 +544,15 @@ def test_error_keys_are_translated_and_not_duplicated_as_literals():
     tree = ast.parse(Path(config_flow.__file__).read_text(encoding="utf-8"))
     literals = {node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)}
     assert not literals & set(errors.values()), "use history_influx.ERROR_* instead of repeating the key"
+
+
+async def test_layout_snapshot_points_share_a_time_and_an_empty_one_writes_nothing(hass: HomeAssistant, aioclient_mock):
+    snapshot = [LayoutEntry(T0, "aa:01", None, 1.0, 2.0, None), LayoutEntry(T0, "aa:02", "Hall", 3.0, 4.0, "g")]
+    lines = layout_lines(snapshot)
+    assert len(lines) == 2
+    assert {line.rsplit(" ", 1)[1] for line in lines} == {str(int(T0 * 1000))}
+    assert layout_lines([LayoutEntry(T0, "", None, 0.0, 0.0, None)]) == []
+    aioclient_mock.post(WRITE, side_effect=_responder(204))
+    backend = await _backend(hass)
+    assert await backend.async_record_layout([LayoutEntry(T0, "", None, 0.0, 0.0, None)])
+    assert aioclient_mock.call_count == 0
