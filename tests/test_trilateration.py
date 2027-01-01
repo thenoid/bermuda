@@ -378,7 +378,7 @@ def test_warm_start_forms():
         Fix(5.0, 6.0, 1.0, 4, tri.METHOD_LSQ, tri.STATUS_OK),
         Fix(None, None, None, 0, tri.METHOD_NONE, tri.STATUS_INSUFFICIENT),  # ignored
         (math.nan, 1.0),  # ignored
-        (500.0, 500.0),  # far outside the anchors: ignored
+        (500.0, 500.0),  # far away and costlier than the centroid: ignored (the box rule has its own test)
     ):
         warm = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True, prev=prev)
         assert warm.method == tri.METHOD_LSQ
@@ -776,3 +776,99 @@ def test_smooth_restarts_when_the_blend_overflows():
 def test_decrement_of_a_singular_matrix_is_infinite():
     assert tri._decrement(0.0, 0.0, 0.0, 1.0, 1.0) == math.inf
     assert tri._decrement(2.0, 0.0, 2.0, 2.0, 0.0) == pytest.approx(1.0)
+
+
+# --- acceptance gates and pinned values (each kills a mutant that survived the suite) ----------
+
+
+def test_converged_retry_costlier_than_the_centroid_is_not_accepted(monkeypatch):
+    """The ring retry can start (and converge) above the centroid's cost: "no worse than the centroid" must hold."""
+    obs = _obs(CORNERS, 3.0, 4.0)
+    cen = tri.solve(obs, n_att=N_ATT, v_max=V_MAX)
+    model = tri._LogModel(obs, N_ATT, tri.SIGMA0_DB, V_MAX)
+    centroid_cost = model.cost(cen.x, cen.y)
+    runs = iter(
+        [
+            tri.LMResult(cen.x, cen.y, centroid_cost, centroid_cost, False, 20, None),  # first run: not converged
+            tri.LMResult(6.0, 5.0, centroid_cost + 1.0, centroid_cost + 2.0, True, 7, 1.0),  # retry: worse
+        ]
+    )
+    monkeypatch.setattr(tri, "_lm_run", lambda *_args: next(runs))
+    fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert (fix.method, fix.status, fix.iterations) == (tri.METHOD_CENTROID, tri.STATUS_OK, 27)
+    assert (fix.x, fix.y, fix.accuracy) == (cen.x, cen.y, cen.accuracy)
+
+
+def _start_setup(truth):
+    obs = _obs(CORNERS, *truth)
+    model = tri._LogModel(obs, N_ATT, tri.SIGMA0_DB, V_MAX)
+    cen = tri.weighted_centroid(obs, V_MAX)
+    box = tri._bbox(obs, tri.LM_BBOX_MARGIN)
+    return model, (cen[0], cen[1]), model.cost(cen[0], cen[1]), box
+
+
+def test_warm_start_outside_the_box_is_ignored_even_when_cheaper():
+    """Ranges consistent with a spot beyond the box: a prev there beats the centroid's cost, but is not used."""
+    model, centroid, centroid_cost, box = _start_setup((16.0, 5.0))
+    prev = (16.0, 5.0)
+    assert not tri._inside(*prev, box)
+    assert model.cost(*prev) < centroid_cost, "the cost check alone would let it through"
+    assert tri._lm_start(model, centroid=centroid, centroid_cost=centroid_cost, prev=prev, box=box) == centroid
+
+
+def test_warm_start_costlier_than_the_centroid_is_ignored():
+    model, centroid, centroid_cost, box = _start_setup((3.0, 4.0))
+    far = (11.5, 9.5)  # inside the box, far from the spot
+    assert tri._inside(*far, box)
+    assert model.cost(*far) > centroid_cost
+    assert tri._lm_start(model, centroid=centroid, centroid_cost=centroid_cost, prev=far, box=box) == centroid
+    near = (3.1, 4.1)
+    assert model.cost(*near) < centroid_cost
+    assert tri._lm_start(model, centroid=centroid, centroid_cost=centroid_cost, prev=near, box=box) == near
+
+
+def test_hessian_matches_finite_differences_beyond_the_huber_threshold():
+    """The true Hessian, including the Huber tail's curvature term, against central differences of the cost."""
+    anchors = [*CORNERS, (6.0, 0.0)]
+    obs = _obs(anchors, 4.0, 3.0, scale=[1.0, 1.0, 1.0, 1.0, 4.0])  # the last range is far off
+    model = tri._LogModel(obs, N_ATT, tri.SIGMA0_DB, V_MAX)
+    px, py = 4.0, 3.0
+    zs = []
+    for o, sw in zip(obs, model.sw, strict=True):
+        r = model.half_k * (math.log((px - o.x) ** 2 + (py - o.y) ** 2 + model.eps2) - math.log(o.d**2 + model.eps2))
+        zs.append(abs(r * sw))
+    assert zs[-1] > 1.5 * model.c, "one residual must be well into the Huber tail"
+    assert all(z < 0.8 * model.c for z in zs[:-1]), "and the others well inside it"
+    h = 1e-4
+    f = model.cost
+    fd_xx = (f(px + h, py) - 2 * f(px, py) + f(px - h, py)) / h**2
+    fd_yy = (f(px, py + h) - 2 * f(px, py) + f(px, py - h)) / h**2
+    fd_xy = (f(px + h, py + h) - f(px + h, py - h) - f(px - h, py + h) + f(px - h, py - h)) / (4 * h * h)
+    ha, hb, hc = model.hessian(px, py)
+    assert ha == pytest.approx(fd_xx, rel=1e-3, abs=1e-4)
+    assert hb == pytest.approx(fd_xy, rel=1e-3, abs=1e-4)
+    assert hc == pytest.approx(fd_yy, rel=1e-3, abs=1e-4)
+
+
+def test_lm_age_weighting_is_in_db():
+    """An aged range's LM variance is sigma0^2 + (k v age / d)^2, with k = 10 n / ln 10 (dB per unit of ln d)."""
+    obs = [Obs(0.0, 0.0, 2.0, 1.5), Obs(10.0, 0.0, 4.0, 0.0), Obs(0.0, 10.0, 0.2, 2.0, 0.5)]
+    model = tri._LogModel(obs, N_ATT, tri.SIGMA0_DB, V_MAX)
+    k = 10 * N_ATT / math.log(10)
+    expected = [
+        math.sqrt(1.0 / (tri.SIGMA0_DB**2 + (k * V_MAX * 1.5 / 2.0) ** 2)),
+        1.0 / tri.SIGMA0_DB,
+        math.sqrt(0.5 / (tri.SIGMA0_DB**2 + (k * V_MAX * 2.0 / tri.CENTROID_MIN_RANGE) ** 2)),
+    ]
+    assert model.sw == pytest.approx(expected, rel=1e-12)
+
+
+def test_centroid_accuracy_is_the_weighted_rms_range_disagreement():
+    """Four anchors at equal range 1 m: the centroid is the middle, and its accuracy the RMS disagreement."""
+    obs = [Obs(x, y, 1.0, 0.0) for x, y in ((0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0))]
+    cx, cy, accuracy = tri.weighted_centroid(obs, V_MAX)
+    assert (cx, cy) == pytest.approx((5.0, 5.0))
+    assert accuracy == pytest.approx(math.hypot(5.0, 5.0) - 1.0, rel=1e-12)
+    # Below the floor the heuristic is floored at CENTROID_MIN_ACCURACY.
+    close = [Obs(x, y, math.hypot(x - 1.0, y - 1.0), 0.0) for x, y in ((0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0))]
+    assert tri.weighted_centroid(close, V_MAX)[2] == tri.CENTROID_MIN_ACCURACY

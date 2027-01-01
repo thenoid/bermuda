@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import statistics
 
 import pytest
 
@@ -352,3 +353,53 @@ def test_calibrate_cross_validation_reports_spots_it_cannot_refit():
     report = cal.calibrate(points, placements, current_attenuation=3.0)
     # Leaving one of two spots out leaves a single spot: n cannot be refitted.
     assert [e.status for e in report.cross_validated] == ["not_enough_data", "not_enough_data"]
+
+
+# --- the robustness the module docstring promises (each kills a mutant that survived the suite) -----
+
+
+def test_a_wild_sample_is_absorbed_by_the_pair_median():
+    """One sample with the phone in a pocket: the pair's RSSI is the median, not pulled by the outlier."""
+    placements = {"aa:01": cal.Placement(0.0, 0.0, "ground")}
+    samples = [-70.0] * 9 + [-120.0]
+    (pair,) = cal.select_pairs([cal.CapturePoint(3.0, 4.0, "ground", REF_POWER, {"aa:01": samples})], placements).pairs
+    assert pair.rssi == -70.0
+    assert pair.log_d == pytest.approx(math.log10(5.0))
+    assert pair.samples == 10
+
+
+def test_pairs_are_weighted_by_sample_count_with_diminishing_returns():
+    """m / (m + 5): three samples count for much less than sixty, but sixty are not twenty times three."""
+    placements = {"aa:01": cal.Placement(0.0, 0.0, "ground")}
+    few = cal.CapturePoint(3.0, 4.0, "ground", REF_POWER, {"aa:01": [-64.0] * 3})
+    many = cal.CapturePoint(4.0, 3.0, "ground", REF_POWER, {"aa:01": [-70.0] * 60})
+    pairs = cal.select_pairs([few, many], placements).pairs
+    assert [p.weight for p in pairs] == [3 / 8, 60 / 65]
+    # Both spots are 5 m away, so with n fixed the offset is the weighted mean of what each implies.
+    result = cal.fit(
+        [few, many], placements, current_attenuation=3.0, fit_attenuation=False, huber_k=math.inf, regularization=0.0
+    )
+    implied = [REF_POWER - rssi - 30.0 * math.log10(5.0) for rssi in (-64.0, -70.0)]
+    expected = (3 / 8 * implied[0] + 60 / 65 * implied[1]) / (3 / 8 + 60 / 65)
+    assert result.offsets["aa:01"] == pytest.approx(expected, abs=1e-9)
+
+
+def test_huber_scale_is_the_mad_in_sigmas():
+    """The robust sigma is MAD_TO_SIGMA (1.4826) times the median absolute residual."""
+    assert cal.MAD_TO_SIGMA == pytest.approx(1 / statistics.NormalDist().inv_cdf(0.75), rel=1e-4)
+    residuals = [2.0, -2.0, 2.0, -2.0, 20.0]  # median |residual| 2 dB
+    limit = cal.HUBER_K * cal.MAD_TO_SIGMA * 2.0
+    assert cal._huber_weights(residuals, cal.HUBER_K) == pytest.approx([1.0, 1.0, 1.0, 1.0, limit / 20.0])
+
+
+@pytest.mark.parametrize("true_n", [1.3, 6.0])
+def test_unusual_fitted_attenuation_is_reported(true_n):
+    """A fitted n outside 1.5-5 but inside the clamp bounds is kept, with a warning."""
+    rng = random.Random(23)
+    placements = _layout(rng)
+    truth = _true_offsets(rng, placements, spread=2.0)
+    points = _spots(rng, placements, truth, n=true_n, sample_sigma=1.0, pair_sigma=0.5)
+    result = cal.fit(points, placements, current_attenuation=3.0)
+    assert result.attenuation == pytest.approx(true_n, abs=0.2)
+    assert any("is unusual" in w for w in result.warnings), result.warnings
+    assert not any("implausible" in w for w in result.warnings)

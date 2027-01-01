@@ -568,3 +568,14 @@ async def test_coordinator_updates_reach_the_state_machine(hass: HomeAssistant, 
     entity._handle_coordinator_update()
     await hass.async_block_till_done()
     assert hass.states.get(entity.entity_id).state == "unknown"
+
+
+async def test_floor_only_change_publishes_at_once(hass: HomeAssistant, clock):
+    """Same room, other floor (the area was moved to another floor): shown at once, not after the interval."""
+    device = _device(position_area_id="kitchen", position_area_confidence=0.9)
+    entity = _entity(hass, device)
+    assert _published(entity)[1]["floor_id"] == "ground"
+    clock.now = T0 + 1
+    device.position_stamp = clock.now
+    device.position_floor_id = "upstairs"
+    assert _published(entity)[1] == {"area_id": "kitchen", "floor_id": "upstairs", "confidence": 0.9}

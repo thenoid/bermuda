@@ -116,6 +116,8 @@ SAMPLE_WEIGHT_HALF = 5
 """A pair with this many samples gets half the weight of one with very many."""
 HUBER_K = 1.345
 """Residuals beyond this many robust sigmas are down-weighted."""
+MAD_TO_SIGMA = 1.4826
+"""Median absolute residual to standard deviation, for Gaussian residuals (1 / Phi^-1(3/4))."""
 MIN_SCALE_DB = 1.0
 """Floor for the robust residual scale, so clean data does not mark every pair an outlier."""
 MIN_LOG_SPREAD = 0.03
@@ -411,7 +413,7 @@ def _residuals(pairs: Sequence[Pair], n: float, offsets: Mapping[str, float]) ->
 def _huber_weights(residuals: Sequence[float], k: float) -> list[float]:
     if not residuals or not math.isfinite(k):
         return [1.0] * len(residuals)
-    scale = max(MIN_SCALE_DB, 1.4826 * statistics.median(abs(e) for e in residuals))
+    scale = max(MIN_SCALE_DB, MAD_TO_SIGMA * statistics.median(abs(e) for e in residuals))
     limit = k * scale
     return [1.0 if abs(e) <= limit else limit / abs(e) for e in residuals]
 
