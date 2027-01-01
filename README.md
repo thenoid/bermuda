@@ -97,8 +97,9 @@ for any person/user.
 >   [Scanner identity](#scanner-identity-addresses-that-change)).
 > - Saving **Calibration 2: Scanner RSSI Offsets** keeps the offsets of
 >   scanners that are offline, instead of dropping them.
-> - The per-scanner distance sensors now have their `area_id` and
->   `area_name` attributes (they were always missing before).
+> - The per-scanner distance sensors (filtered and raw) now have their `area_id`,
+>   `area_name`, `area_scanner_mac` and `area_scanner_name` attributes (they
+>   were always missing before).
 >
 > The options menu also has the new (off) entries, and the diagnostics
 > download and `bermuda.dump_devices` output have a few new keys, mostly

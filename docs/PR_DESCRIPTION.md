@@ -28,8 +28,8 @@ Optional extras, each off by default and each built on the position:
 Three smaller changes affect every user (see [Behaviour changes](#behaviour-changes-for-existing-users)):
 per-scanner RSSI offsets now follow a scanner whose address changes, the
 Calibration 2 save no longer drops offsets of offline scanners, and the
-per-scanner distance sensors now carry their `area_id` / `area_name`
-attributes.
+per-scanner distance sensors now carry their `area_id`, `area_name`,
+`area_scanner_mac` and `area_scanner_name` attributes.
 
 ## Why
 
@@ -195,8 +195,8 @@ These apply whether or not trilateration is enabled:
   them from the scanners that are online: offline scanners keep their
   offsets, a deleted or renamed row no longer raises `KeyError`, and a
   non-numeric value is a form error instead of an exception.
-- **Per-scanner distance sensors** now return their `area_id` and
-  `area_name` attributes. The old `hasattr(advert, "source")` check was
+- **Per-scanner distance sensors** (filtered and raw) now return their
+  `area_id`, `area_name`, `area_scanner_mac` and `area_scanner_name` attributes. The old `hasattr(advert, "source")` check was
   always false.
 - **New keys in existing outputs**, empty or `None` while the features are
   off: the diagnostics download gains `trilateration` and
@@ -224,7 +224,7 @@ These apply whether or not trilateration is enabled:
 
 ## Testing
 
-- The suite grows from 78 to 825 tests, all passing with the CI flags
+- The suite grows from 78 to 913 tests, all passing with the CI flags
   (`--timeout=9 -n auto`). New tests are deterministic (seeded where random)
   and each finishes well under the timeout.
 - Characterization tests for the area race were written and passing before
