@@ -546,7 +546,7 @@ def test_area_tests_defaults():
 
 _AREAS = {
     "living": SimpleNamespace(name="Living Room", icon=None, floor_id="first"),
-    "theater": SimpleNamespace(name="Theater", icon=None, floor_id="basement"),
+    "den": SimpleNamespace(name="Den", icon=None, floor_id="basement"),
 }
 _FLOORS = {
     "first": SimpleNamespace(name="First Floor", icon=None, level=1),
@@ -570,8 +570,8 @@ def real_device():
 
 def test_floor_follows_winning_scanner(real_device):
     living = _advert("living proxy", "living", 2.0, rssi=-62.0)
-    theater = _advert("theater proxy", "theater", 4.5, rssi=-75.0)
-    real_device.adverts = {("m", "living"): living, ("m", "theater"): theater}
+    den = _advert("den proxy", "den", 4.5, rssi=-75.0)
+    real_device.adverts = {("m", "living"): living, ("m", "den"): den}
 
     _race(real_device)
 
@@ -583,13 +583,13 @@ def test_floor_follows_winning_scanner(real_device):
     assert real_device.diag_area_switch is None  # instawin then a farther challenger: no reason recorded
 
     # The basement proxy now hears it much closer: area and floor move together.
-    theater.rssi_distance = 1.0
-    theater.hist_distance_by_interval = [1.0, 1.0]
-    theater.stamp = monotonic_time_coarse()
+    den.rssi_distance = 1.0
+    den.hist_distance_by_interval = [1.0, 1.0]
+    den.stamp = monotonic_time_coarse()
     _race(real_device)
 
-    assert real_device.area_advert is theater
-    assert (real_device.area_id, real_device.floor_id, real_device.floor_level) == ("theater", "basement", -1)
+    assert real_device.area_advert is den
+    assert (real_device.area_id, real_device.floor_id, real_device.floor_level) == ("den", "basement", -1)
     assert real_device.area_distance == 1.0
     assert _reason(real_device) == "WIN by not losing!"
 
@@ -674,7 +674,7 @@ def test_candidate_policy_seam_can_restrict_candidates_and_drop_incumbent(monkey
     Here the "basement" advert is nearest and is the incumbent, but a policy that
     only allows first-floor adverts makes the first-floor scanner win.
     """
-    basement = _advert("basement", "theater", 1.0)
+    basement = _advert("basement", "den", 1.0)
     first_near = _advert("first near", "living", 3.0)
     first_far = _advert("first far", "kitchen", 8.0)
     calls = []

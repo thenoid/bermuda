@@ -216,7 +216,7 @@ These apply whether or not trilateration is enabled:
 
 ## Testing
 
-- The suite grows from 78 to 823 tests, all passing with the CI flags
+- The suite grows from 78 to 825 tests, all passing with the CI flags
   (`--timeout=9 -n auto`). New tests are deterministic (seeded where random)
   and each finishes well under the timeout.
 - Characterization tests for the area race were written and passing before

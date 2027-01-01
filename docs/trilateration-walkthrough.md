@@ -51,7 +51,7 @@ The options and entities used here are described in the README's
    |-----------------|--------------|------|------|-------------------|
    | sofa            | first_floor  | 3.2  | 4.5  | living_room       |
    | kitchen island  | first_floor  | 9.0  | 7.1  | kitchen           |
-   | foyer           | first_floor  | 6.0  | 0.8  | front_foyer       |
+   | hallway         | first_floor  | 6.0  | 0.8  | hallway           |
 
    - **Floor** is the HA floor id (Settings > Areas, labels & zones > Floors).
    - **Area** is the HA area id where that spot is, e.g. `living_room`. It is

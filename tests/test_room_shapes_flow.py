@@ -28,9 +28,9 @@ async def _areas(hass: HomeAssistant) -> dict[str, str]:
     return {
         "kitchen": areas.async_create("Kitchen", floor_id=ground).id,
         "lounge": areas.async_create("Lounge", floor_id=ground).id,
-        "closet": areas.async_create("Master Closet", floor_id=ground).id,
+        "closet": areas.async_create("Walk-in Closet", floor_id=ground).id,
         "bedroom": areas.async_create("Bedroom", floor_id=first).id,
-        "porch": areas.async_create("Front Porch").id,  # no floor
+        "porch": areas.async_create("Porch").id,  # no floor
         "ground": ground,
         "first": first,
     }
@@ -91,13 +91,13 @@ async def test_form_lists_areas_and_previews_shapes_per_floor(hass: HomeAssistan
     assert result["step_id"] == "room_shapes"
     options = _area_options(result)
     assert options[ids["kitchen"]] == "Kitchen (Ground): shape"
-    assert options[ids["closet"]] == "Master Closet (Ground): no shape, no scanner"
-    assert options[ids["porch"]] == "Front Porch (no floor): no shape, no scanner"
+    assert options[ids["closet"]] == "Walk-in Closet (Ground): no shape, no scanner"
+    assert options[ids["porch"]] == "Porch (no floor): no shape, no scanner"
     preview = _preview(result)
     assert "**Ground**: 1 of 3 areas have a shape." in preview
     assert "**First**: 0 of 1 areas have a shape." in preview
     assert "|Kitchen|4 corners, 12.0 m²|yes|" in preview
-    assert "|Master Closet|none|no|" in preview
+    assert "|Walk-in Closet|none|no|" in preview
     assert "Trilateration is off" not in preview
 
 
@@ -114,8 +114,8 @@ async def test_edit_shows_current_shape_then_stages_without_saving(hass: HomeAss
     result = await _edit(flow, ids["closet"], "4,0; 5.5,0; 5.5,2; 4,2")
     assert result["type"] == FlowResultType.FORM
     assert result["step_id"] == "room_shapes"
-    assert "Staged **Master Closet**: 4 corners, 3.0 m² (not saved yet)." in _preview(result)
-    assert "|Master Closet|4 corners, 3.0 m²|no|" in _preview(result)
+    assert "Staged **Walk-in Closet**: 4 corners, 3.0 m² (not saved yet)." in _preview(result)
+    assert "|Walk-in Closet|4 corners, 3.0 m²|no|" in _preview(result)
     assert flow.options[CONF_ROOM_POLYGONS] == saved, "nothing is saved until Save and Close"
     # The staged notice is shown once.
     assert "Staged" not in _preview(await flow.async_step_room_shapes())

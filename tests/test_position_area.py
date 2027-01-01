@@ -311,7 +311,7 @@ async def test_coordinator_uses_existing_areas_and_their_floors(hass: HomeAssist
     floors = fr.async_get(hass)
     ground = floors.async_create("Ground").floor_id
     areas = ar.async_get(hass)
-    closet = areas.async_create("Master Closet", floor_id=ground).id
+    closet = areas.async_create("Walk-in Closet", floor_id=ground).id
     rooms = {
         closet: {"floor_id": None, "points": [[0, 0], [2, 0], [2, 2], [0, 2]]},
         "deleted_area": {"floor_id": ground, "points": [[5, 0], [7, 0], [7, 2], [5, 2]]},

@@ -292,27 +292,27 @@ def test_eval_rooms_at_uses_the_latest_snapshot_so_deleted_rooms_stay_gone(ev):
     rooms = ev.RoomLayout(rooms_module)
     bedroom = [(0, 0), (4, 0), (4, 4), (0, 4)]
     closet = [(4, 0), (6, 0), (6, 2), (4, 2)]
-    # Session 1: bedroom + kids_bathroom. Session 2: kids_bathroom deleted, master_closet drawn over it.
+    # Session 1: bedroom + guest_bathroom. Session 2: guest_bathroom deleted, walk_in_closet drawn over it.
     rooms.add(0.0, "bedroom", "ground", bedroom, has_scanner=True)
-    rooms.add(0.0, "kids_bathroom", "ground", closet, has_scanner=False)
+    rooms.add(0.0, "guest_bathroom", "ground", closet, has_scanner=False)
     rooms.add(100.0, "bedroom", "ground", bedroom, has_scanner=True)
-    rooms.add(100.0, "master_closet", "ground", closet, has_scanner=False)
+    rooms.add(100.0, "walk_in_closet", "ground", closet, has_scanner=False)
     # Session 3: every shape deleted.
     rooms.add(300.0, "", None, [], has_scanner=None)
 
     def ids(ts):
         return sorted(r.area_id for floor in rooms.rooms_at(ts).values() for r in floor)
 
-    assert ids(-5.0) == ["bedroom", "kids_bathroom"], "before the first snapshot: the earliest"
-    assert ids(50.0) == ["bedroom", "kids_bathroom"]
-    assert ids(200.0) == ["bedroom", "master_closet"]
+    assert ids(-5.0) == ["bedroom", "guest_bathroom"], "before the first snapshot: the earliest"
+    assert ids(50.0) == ["bedroom", "guest_bathroom"]
+    assert ids(200.0) == ["bedroom", "walk_in_closet"]
     assert ids(400.0) == []
     assert len(rooms) == 3
 
     def s(ts):
         return ev.Sample(ts, "d", None, "ground", None, 5.0, 1.0, 0.5, "centroid", "ok", 4)
 
-    assert ev.position_areas([s(200.0)], rooms, rooms_module) == ["master_closet"]
+    assert ev.position_areas([s(200.0)], rooms, rooms_module) == ["walk_in_closet"]
 
 
 async def test_eval_reads_snapshots_recorded_across_sessions(ev, hass: HomeAssistant, tmp_path):
@@ -321,8 +321,8 @@ async def test_eval_reads_snapshots_recorded_across_sessions(ev, hass: HomeAssis
     bedroom = [(0, 0), (4, 0), (4, 4), (0, 4)]
     closet = [(4, 0), (6, 0), (6, 2), (4, 2)]
     for ts, layout in (
-        (T0, {"bedroom": ("ground", bedroom, True), "kids_bathroom": ("ground", closet, False)}),
-        (T0 + 100, {"bedroom": ("ground", bedroom, True), "master_closet": ("ground", closet, False)}),
+        (T0, {"bedroom": ("ground", bedroom, True), "guest_bathroom": ("ground", closet, False)}),
+        (T0 + 100, {"bedroom": ("ground", bedroom, True), "walk_in_closet": ("ground", closet, False)}),
     ):
         rec = PositionHistoryRecorder(hass, SqliteHistoryBackend(hass, path), flush_interval=999.0)
         assert await rec.async_start()
@@ -334,8 +334,8 @@ async def test_eval_reads_snapshots_recorded_across_sessions(ev, hass: HomeAssis
         rooms = ev.load_rooms(conn, ev.load_rooms_module())
     finally:
         conn.close()
-    assert sorted(r.area_id for r in rooms.rooms_at(T0 + 200)["ground"]) == ["bedroom", "master_closet"]
-    assert sorted(r.area_id for r in rooms.rooms_at(T0 + 50)["ground"]) == ["bedroom", "kids_bathroom"]
+    assert sorted(r.area_id for r in rooms.rooms_at(T0 + 200)["ground"]) == ["bedroom", "walk_in_closet"]
+    assert sorted(r.area_id for r in rooms.rooms_at(T0 + 50)["ground"]) == ["bedroom", "guest_bathroom"]
 
 
 def test_eval_scores_position_room_against_the_area(ev, rooms_db):

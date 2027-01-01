@@ -42,8 +42,8 @@ The floor vote (``CONF_FLOOR_VOTE``, default off)
 -------------------------------------------------
 
 Without it the floor is a by-product of the single winning scanner, so one
-scanner straight through the floor (the Basement Theater's proxy 3 m below the
-First Floor Living Room) can beat the three Living Room proxies 4-6 m away
+scanner straight through the floor (a basement den's proxy 3 m below a
+ground-floor living room) can beat the three living room proxies 4-6 m away
 across the room. The floor vote (TRILATERATION_PLAN.md, section 0, decision 4)
 picks the floor first, from how well each floor's *group* of scanners hears the
 device, and then runs the unchanged race among that floor's scanners only.
@@ -68,8 +68,8 @@ runs exactly as without the option.
   ``FLOOR_VOTE_ROSTER_MAX_AGE`` (60) seconds, so an offline proxy does not count),
   and never fewer than the floor's scanners with an advert (with an area, fresh
   or not) for this device. Without a roster (direct calls, tests) only the
-  latter are counted. Counting from the adverts alone would let a 7-proxy
-  Basement heard only by its 2 Theater proxies pose as a 2-proxy floor.
+  latter are counted. Counting from the adverts alone would let a 6-proxy
+  basement heard only by its 2 den proxies pose as a 2-proxy floor.
 - Each floor with at least one heard scanner is scored from its best
   ``k = min(FLOOR_VOTE_TOP_K, known)`` distances, as a weighted mean with rank
   weights ``FLOOR_VOTE_WEIGHTS`` (nearest weighs most). Lower is better. Floors
@@ -81,13 +81,13 @@ runs exactly as without the option.
   is weaker evidence than one where several do.
 
 Fairness to floors of different sizes: ``k`` is capped by ``known``, so the
-Garages (2 scanners) are scored from 2 distances and a one-scanner shed from 1,
+garage (2 scanners) is scored from 2 distances and a one-scanner shed from 1,
 with no penalty for scanners they do not have. Big floors are not favoured for
 being big either: only their best 3 count. A floor is only penalised for
 scanners it has that are *not* hearing the device, which is exactly the
-one-theater-proxy-through-the-floor case. Weighting the nearest scanner most
-keeps sparse groups (Outside: 6 proxies around the house, a device in the yard
-is usually near only one or two) competitive with dense indoor floors.
+one-den-proxy-through-the-floor case. Weighting the nearest scanner most
+keeps sparse groups (outside: a few proxies around the house, a device in the
+yard is usually near only one or two) competitive with dense indoor floors.
 
 *Hysteresis* (``FLOOR_VOTE_MARGIN``, ``FLOOR_VOTE_CYCLES``). The *current* floor
 is the incumbent advert's floor. It is *beaten* in a refresh when the best floor
@@ -95,7 +95,7 @@ scores more than ``FLOOR_VOTE_MARGIN`` (10%) below it, or when nothing on it is
 heard at all. After ``FLOOR_VOTE_CYCLES`` (3) consecutive beaten refreshes (about
 3 s at the usual 1.05 s update interval) the floor changes to that refresh's best
 floor. The streak counts beatings by *any* floor, so two floors taking turns at
-being best (the Garages and Outside at the garage door) still unseat a floor
+being best (the garage and outside at the garage door) still unseat a floor
 they both clearly beat. A refresh that is not beaten resets the streak, so a
 device on the stairs whose scores wobble around each other stays put. While the
 current floor is held but nothing on it is heard, the race only sees that
@@ -112,7 +112,7 @@ usual advantages (percentage and historical hysteresis).
 
 *Diagnostics.* Every refresh stores a summary in ``device.diag_floor_vote``
 (visible in ``dump_devices``), eg
-``First Floor* 4.67 (3/12), Basement 5.33 (3/7); challenger Basement 1/3``:
+``First Floor* 4.67 (3/10), Basement 5.33 (3/6); challenger Basement 1/3``:
 floors by score, ``*`` marks the chosen one, then heard/known scanners, then any
 challenger's streak (a held current floor with nothing heard shows as
 ``Name* -``). When a switch is recorded, the full summary is also kept in
@@ -673,7 +673,7 @@ def format_floor_scores(
     limit: int | None = None,
 ) -> str:
     """
-    Summarise the vote, eg ``First Floor* 4.67 (3/12), Basement 5.33 (3/7); challenger Basement 1/3``.
+    Summarise the vote, eg ``First Floor* 4.67 (3/10), Basement 5.33 (3/6); challenger Basement 1/3``.
 
     ``limit`` keeps only that many floors (best first), plus the chosen one if it
     is not among them. A chosen floor with nothing heard (it can only be the

@@ -386,7 +386,7 @@ async def test_record_marker_resolves_names_and_duration(hass: HomeAssistant):
     _entry, coordinator = await _setup(hass, {CONF_HISTORY_DEVICES: [TRACKED.upper()]})
     device = coordinator._get_or_create_device(TRACKED)
     device.create_sensor = True
-    device.name = "Rocky Phone"
+    device.name = "Alex Phone"
     backend = await _start_fake(hass, coordinator)
 
     with patch("custom_components.bermuda.coordinator.time.time", return_value=T0):
@@ -400,7 +400,7 @@ async def test_record_marker_resolves_names_and_duration(hass: HomeAssistant):
                 "floor": "First Floor",
                 "area": "living room",
                 "duration_s": 60,
-                "device": "rocky phone",
+                "device": "alex phone",
                 "note": "phone in pocket",
             },
             blocking=True,

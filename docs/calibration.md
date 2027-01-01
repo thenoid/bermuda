@@ -135,7 +135,7 @@ script:
           for_each:
             - { label: sofa, x: 3.2, y: 4.5 }
             - { label: kitchen island, x: 9.0, y: 7.1 }
-            - { label: foyer, x: 6.0, y: 0.8 }
+            - { label: hallway, x: 6.0, y: 0.8 }
           sequence:
             - action: notify.mobile_app_my_phone
               data:

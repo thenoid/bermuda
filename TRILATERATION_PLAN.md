@@ -5,7 +5,7 @@
 1. **Upstream strategy:** build the whole feature (Phases 0–4) in a fork first, then open the upstream issue and PRs with real field data. Keep the work splittable into small PRs.
 2. **Entity shape:** one Position sensor per device, as in §3.7. State is the accuracy in m; attributes are x, y, floor_id, anchors, method and status.
 3. **Multi-level homes:** no z. Each floor gets its own x/y using only scanners on that floor (§3.6).
-4. **New, early step, the floor vote:** choose the floor by how well each floor's *group* of scanners hears the device, instead of the single nearest scanner. The motivating case: a device in the First Floor Living Room gets assigned to the Basement Theater directly below it. This changes area/floor selection, which reverses §3.8 and §7 debate 10 for floor choice only. So extract `area_selection.py` first, with no behaviour change, and put the floor vote behind an option, tested against the field data. It benefits both the existing Area/Floor sensors and position gating.
+4. **New, early step, the floor vote:** choose the floor by how well each floor's *group* of scanners hears the device, instead of the single nearest scanner. The motivating case: a device in a ground-floor living room gets assigned to a basement room directly below it. This changes area/floor selection, which reverses §3.8 and §7 debate 10 for floor choice only. So extract `area_selection.py` first, with no behaviour change, and put the floor vote behind an option, tested against the field data. It benefits both the existing Area/Floor sensors and position gating.
 5. **History:**
    - The HA recorder never stores x/y; `x`, `y` and `anchors` are always unrecorded.
    - New option "Position history: Off / SQLite file / InfluxDB", default Off.
@@ -15,13 +15,13 @@
 6. **Scanner identity:** scanner positions are stored by address with a `unique_id` fallback (§3.2). `CONF_RSSI_OFFSETS` gets the same fallback in its own small PR.
 7. **Phase 4 extras:** all three are in scope, built in this order:
    1. the calibration helper;
-   2. room polygons, for rooms with no scanner (Front Foyer, Master Bathroom, Master Closet, Kids Bathroom, Mama Office, Equipment Room, Front Porch);
+   2. room polygons, for rooms with no scanner (hallways, bathrooms, closets, small offices, a porch and the like);
    3. lat/long map output, as a separate opt-in TrackerEntity so the existing BaseScannerEntity tracker is untouched (see the #761 caveat).
 8. **Field data:** the developer will run the full marked-spot ground-truth procedure in their home.
 9. **Reference install:**
-   - HA Container on x86_64, HA 2026.12.4, Python 3.14.
-   - About 200 active devices.
-   - 36 scanners: Basement 7, First Floor 12, Second Floor 9, Garages 2, Outside 6. Only the garages fall below the 3-anchor minimum.
+   - HA Container on x86_64, a current HA release and Python 3.14.
+   - Some hundreds of active devices.
+   - A three-level house with about three scanners per room, plus a garage and outdoor scanners. Only the garage falls below the 3-anchor minimum.
    - Performance budget is not a concern on this hardware, but keep the 50 ms step warning for slower hosts.
 
 ### 0.1 Implementation notes (deviations made during the build)
@@ -39,7 +39,7 @@ Where the code differs from the sections below, the code is right. The notable d
 - **User-facing documentation** is the README's "Position (trilateration)" section, docs/calibration.md and docs/trilateration-walkthrough.md. Where they and this plan differ on behaviour, they (and the code) are right; docs/PR_DESCRIPTION.md is the draft upstream PR text.
 - **The stale rule is applied in two places, from one helper** (`positioning.fix_is_stale`): the coordinator sets status `stale` after `TRILAT_STALE_AFTER` (30 s) without a fresh solve, and the Position sensor, Position area sensor and map tracker apply the same test when they render (`positioning.has_published_fix`). So a fix also reads as stale in a cycle where the coordinator did not run the position step. The three entities share one rate limit (`entity.BermudaViewEntity`).
 
-Repo: /Users/rocky/Documents/repos/bermuda (main @ cc780ea). This is a read-only analysis: no files were changed.
+Repo: bermuda (main @ cc780ea). This is a read-only analysis: no files were changed.
 In the citations below, "verified" means I re-read the code in this session, and "critic-verified" means a critic verified it and I did not re-check. Anything marked as an assumption is one.
 
 ---
