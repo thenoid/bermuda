@@ -160,6 +160,36 @@ def _prepare_scanners(scanners: Iterable[Any]) -> list[_Current]:
     return current
 
 
+class _Scanners:
+    """
+    The current scanners, prepared once, indexed by every identifier they are known by.
+
+    A stored entry can only match a scanner that has the entry's key or stored
+    unique_id among its identifiers (the address and unique_id are identifiers
+    too), so :meth:`candidates` finds every scanner an entry could match with
+    two dict lookups instead of a scan of all scanners. That keeps a resolve
+    O(entries + scanners) rather than O(entries x scanners).
+    """
+
+    __slots__ = ("by_identifier", "current")
+
+    def __init__(self, scanners: Iterable[Any]) -> None:
+        self.current = _prepare_scanners(scanners)
+        self.by_identifier: dict[str, list[int]] = {}
+        for position, cur in enumerate(self.current):
+            for identifier in cur[3]:
+                self.by_identifier.setdefault(identifier, []).append(position)
+
+    def candidates(self, identity: tuple[str, str | None]) -> list[_Current]:
+        """The scanners ``identity`` could match, in the order they were given (so ties break as before)."""
+        key_norm, uid = identity
+        positions: Iterable[int] = self.by_identifier.get(key_norm, ())
+        if uid is not None and uid != key_norm and (more := self.by_identifier.get(uid)):
+            positions = sorted({*positions, *more})
+        current = self.current
+        return [current[position] for position in positions]
+
+
 def _entry_identity(key: Any, value: Any, unique_ids: Mapping[str, Any] | None) -> tuple[str, str | None] | None:
     """Return ``(normalised key, normalised stored unique_id)`` for a stored entry, or None for a junk key."""
     if (key_norm := normalise_address(key)) is None:
@@ -205,16 +235,22 @@ def resolve_scanner_entries(
         return {}
     if not isinstance(unique_ids, Mapping):
         unique_ids = None
+    return _resolve(stored, _Scanners(scanners), unique_ids)
 
-    current = _prepare_scanners(scanners)
 
+def _resolve(
+    stored: Mapping[str, Any],
+    index: _Scanners,
+    unique_ids: Mapping[str, Any] | None,
+) -> dict[str, ScannerMatch]:
+    """:func:`resolve_scanner_entries` on prepared scanners (``unique_ids`` already checked)."""
     candidates: list[tuple[int, str, str, str, str, Any]] = []
     for key, value in stored.items():
         if (identity := _entry_identity(key, value, unique_ids)) is None:
             continue
         candidates.extend(
             (_MATCH_RANK[method], identity[0], cur[0], key, method, cur[1])
-            for cur in current
+            for cur in index.candidates(identity)
             if (method := _match_method(identity, cur)) is not None
         )
 
@@ -253,7 +289,7 @@ def _claimed_by(
     key: Any,
     value: Any,
     cur: _Current,
-    current: list[_Current],
+    index: _Scanners,
     unique_ids: Mapping[str, Any] | None,
 ) -> bool:
     """
@@ -268,15 +304,44 @@ def _claimed_by(
     if (method := _match_method(identity, cur)) is None:
         return False
     rank = _MATCH_RANK[method]
-    for other in current:
+    for other in index.candidates(identity):
         if other[0] != cur[0] and (m := _match_method(identity, other)) is not None and _MATCH_RANK[m] < rank:
             return False
     return True
 
 
+class _Resolution:
+    """
+    :func:`_resolve` of a mapping that a merge is editing in place, computed only when it is stale.
+
+    The merge resolves the mapping several times per updated scanner, often with
+    no edit in between (the end of one update and the start of the next), so the
+    last result is reused until :meth:`invalidate` is called. Every change to the
+    mapping or to its unique_ids must be followed by ``invalidate()``.
+    """
+
+    __slots__ = ("_result", "index", "stored", "unique_ids")
+
+    def __init__(self, stored: Mapping[str, Any], index: _Scanners, unique_ids: Mapping[str, Any] | None) -> None:
+        self.stored = stored
+        self.index = index
+        self.unique_ids = unique_ids
+        self._result: dict[str, ScannerMatch] | None = None
+
+    def get(self) -> dict[str, ScannerMatch]:
+        """The resolution of the mapping as it is now."""
+        if self._result is None:
+            self._result = _resolve(self.stored, self.index, self.unique_ids)
+        return self._result
+
+    def invalidate(self) -> None:
+        """Forget the cached result (the mapping or its unique_ids changed)."""
+        self._result = None
+
+
 def _owned_by_others(
     stored: Mapping[str, Any],
-    scanners: list[Any],
+    resolution: _Resolution,
     cur: _Current,
     unique_ids: Mapping[str, Any] | None,
 ) -> dict[str, ScannerMatch]:
@@ -290,7 +355,7 @@ def _owned_by_others(
     scanner it resolves to. Entries ``cur`` does not match are never touched.
     """
     owned = {}
-    for key, match in resolve_scanner_entries(stored, scanners, unique_ids=unique_ids).items():
+    for key, match in resolution.get().items():
         if match.address == cur[0] or (identity := _entry_identity(key, stored[key], unique_ids)) is None:
             continue
         if (method := _match_method(identity, cur)) is not None and _MATCH_RANK[method] >= _MATCH_RANK[match.method]:
@@ -303,8 +368,7 @@ def _drop_entries_of(
     merged_ids: dict[str, str],
     cur: _Current,
     *,
-    current: list[_Current],
-    scanners: list[Any],
+    resolution: _Resolution,
     unique_ids: Mapping[str, Any] | None,
     keep: set[str],
 ) -> None:
@@ -313,9 +377,10 @@ def _drop_entries_of(
     # can let the resolver hand it an entry it could only claim because a
     # better-matching scanner already had one.
     while True:
-        resolved = resolve_scanner_entries(stored, scanners, unique_ids=unique_ids)
+        resolved = resolution.get()
+        index = resolution.index
         doomed = {
-            *(key for key, val in stored.items() if _claimed_by(key, val, cur, current, unique_ids)),
+            *(key for key, val in stored.items() if _claimed_by(key, val, cur, index, unique_ids)),
             *(key for key, match in resolved.items() if match.address == cur[0]),
         } - keep
         if not doomed:
@@ -323,6 +388,7 @@ def _drop_entries_of(
         for key in doomed:
             stored.pop(key)
             merged_ids.pop(key, None)
+        resolution.invalidate()
 
 
 def merge_scanner_values(
@@ -379,32 +445,32 @@ def merge_scanner_values(
     merged_ids: dict[str, str] = dict(unique_ids) if isinstance(unique_ids, Mapping) else {}
     # Look identities up in the mapping as it is being edited, or in the values.
     lookup_ids = merged_ids if isinstance(unique_ids, Mapping) else None
-    scanners = list(scanners)
-    current = _prepare_scanners(scanners)
-    by_address = {cur[0]: cur for cur in current}
+    # Prepared and indexed once: the scanners do not change during the merge.
+    index = _Scanners(scanners)
+    by_address = {cur[0]: cur for cur in index.current}
+    resolution = _Resolution(stored, index, lookup_ids)
 
     for raw_address, value in updates.items():
         address = normalise_address(raw_address)
         if address is None or (cur := by_address.get(address)) is None:
             continue
-        others = _owned_by_others(stored, scanners, cur, lookup_ids)
+        others = _owned_by_others(stored, resolution, cur, lookup_ids)
         keep_own = False
         while True:
             # On a second pass, this scanner's new value is already in place.
             keep = set(others) | ({address} if keep_own else set())
-            _drop_entries_of(
-                stored, merged_ids, cur, current=current, scanners=scanners, unique_ids=lookup_ids, keep=keep
-            )
+            _drop_entries_of(stored, merged_ids, cur, resolution=resolution, unique_ids=lookup_ids, keep=keep)
             if value is not None:
                 stored[address] = value
                 if (uid := scanner_unique_id(cur[1])) is not None:
                     merged_ids[address] = uid
+                resolution.invalidate()
             # The greedy resolver can hand another scanner's entry to this one
             # once this one's own entries are gone (say, after a delete, an
             # entry both match by the same rule). Re-key such an entry under
             # its owner's address, where nothing else can take it, and check
             # again.
-            resolved = resolve_scanner_entries(stored, scanners, unique_ids=lookup_ids)
+            resolved = resolution.get()
             moved = False
             for key, match in list(others.items()):
                 if ((now := resolved.get(key)) is not None and now.address == match.address) or (
@@ -417,7 +483,9 @@ def merge_scanner_values(
                     merged_ids[match.address] = uid
                 del others[key]
                 moved = True
-            if not moved:
+            if moved:
+                resolution.invalidate()
+            else:
                 break
             keep_own = value is not None
     return stored, merged_ids
