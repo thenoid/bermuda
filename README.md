@@ -454,7 +454,7 @@ writes to the HA recorder, and it needs trilateration to be set up.
 **SQLite file** (the easier choice, and the one the evaluation script reads)
 writes to `<your HA config folder>/bermuda/position_history.sqlite`, in
 batches, off the event loop. **Keep history for** (default 7 days) deletes
-older rows every hour, and **Maximum file size** (default 1024 MB) deletes the
+older rows every hour, and **Maximum file size** (default 256 MB, at most 10240 MB) deletes the
 oldest rows once the file reaches it (you will see a warning in the log).
 Markers, the scanner layout and the room shapes are never deleted.
 

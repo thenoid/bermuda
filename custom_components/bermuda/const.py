@@ -247,7 +247,9 @@ CONF_HISTORY_DEVICES = "history_devices"
 DOCS[CONF_HISTORY_DEVICES] = "Devices whose positions are recorded to the position history."
 CONF_HISTORY_RETENTION_DAYS, DEFAULT_HISTORY_RETENTION_DAYS = "history_retention_days", 7
 DOCS[CONF_HISTORY_RETENTION_DAYS] = "SQLite history: samples older than this many days are deleted."
-CONF_HISTORY_MAX_SIZE_MB, DEFAULT_HISTORY_MAX_SIZE_MB = "history_max_size_mb", 1024
+# The file goes into every Home Assistant backup, so the default cap is modest.
+CONF_HISTORY_MAX_SIZE_MB, DEFAULT_HISTORY_MAX_SIZE_MB = "history_max_size_mb", 256
+HISTORY_MAX_SIZE_MB_MIN, HISTORY_MAX_SIZE_MB_MAX = 10, 10_240  # the options form's bounds
 DOCS[CONF_HISTORY_MAX_SIZE_MB] = "SQLite history: the oldest samples are deleted once the file reaches this size."
 CONF_HISTORY_INFLUX_URL = "history_influx_url"
 CONF_HISTORY_INFLUX_ORG = "history_influx_org"

@@ -139,7 +139,7 @@ async def test_history_defaults_off_and_nothing_started(hass: HomeAssistant):
     assert coordinator.options[CONF_HISTORY_BACKEND] == "off"
     assert coordinator.options[CONF_HISTORY_DEVICES] == []
     assert coordinator.options[CONF_HISTORY_RETENTION_DAYS] == 7
-    assert coordinator.options[CONF_HISTORY_MAX_SIZE_MB] == 1024
+    assert coordinator.options[CONF_HISTORY_MAX_SIZE_MB] == 256
     assert coordinator.options[CONF_HISTORY_INFLUX_VERIFY_SSL] is True
     assert coordinator.history_recorder is None
     assert not await coordinator.async_start_history()
@@ -671,7 +671,7 @@ def test_helpers():
         {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_RETENTION_DAYS: "junk", CONF_HISTORY_MAX_SIZE_MB: -5},
     )
     assert backend._retention == 7 * 86400
-    assert backend._max_size_mb == 1024
+    assert backend._max_size_mb == 256
     assert history_wiring.build_backend(None, {CONF_HISTORY_BACKEND: "nonsense"}) is None
     # A device without a solve has no ranges; a range without an advert keeps None extras.
     assert history_wiring.sample_ranges(SimpleNamespace(position_ranges=()), 0.0, {}, {}) == ()
@@ -751,7 +751,7 @@ def _form_input(**overrides):
         CONF_HISTORY_BACKEND: "off",
         CONF_HISTORY_DEVICES: [],
         CONF_HISTORY_RETENTION_DAYS: 7.0,
-        CONF_HISTORY_MAX_SIZE_MB: 1024.0,
+        CONF_HISTORY_MAX_SIZE_MB: 256.0,
         CONF_HISTORY_INFLUX_VERIFY_SSL: True,
     }
     data.update(overrides)
@@ -791,6 +791,11 @@ async def test_options_step_rejects_bad_numbers(hass: HomeAssistant):
     result = await flow.async_step_position_history(_form_input(**{CONF_HISTORY_RETENTION_DAYS: 0}))
     assert result["type"] == FlowResultType.FORM
     assert result["errors"] == {CONF_HISTORY_RETENTION_DAYS: "history_invalid_number"}
+    # The file goes into every backup: at most 10 GB.
+    result = await flow.async_step_position_history(_form_input(**{CONF_HISTORY_MAX_SIZE_MB: 10_241}))
+    assert result["errors"] == {CONF_HISTORY_MAX_SIZE_MB: "history_invalid_number"}
+    selector = next(v for k, v in result["data_schema"].schema.items() if k == CONF_HISTORY_MAX_SIZE_MB)
+    assert (selector.config["min"], selector.config["max"]) == (10, 10_240)
 
 
 @pytest.mark.parametrize(

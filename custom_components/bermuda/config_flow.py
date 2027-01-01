@@ -92,6 +92,8 @@ from .const import (
     HISTORY_BACKEND_INFLUXDB,
     HISTORY_BACKEND_OFF,
     HISTORY_BACKENDS,
+    HISTORY_MAX_SIZE_MB_MAX,
+    HISTORY_MAX_SIZE_MB_MIN,
     NAME,
     PROJECT_URL,
     TRILAT_MIN_ANCHORS,
@@ -512,7 +514,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 token = ""  # history off: do not keep a credential around
             for key, low, high in (
                 (CONF_HISTORY_RETENTION_DAYS, 1, 3650),
-                (CONF_HISTORY_MAX_SIZE_MB, 10, 1_000_000),
+                (CONF_HISTORY_MAX_SIZE_MB, HISTORY_MAX_SIZE_MB_MIN, HISTORY_MAX_SIZE_MB_MAX),
             ):
                 number = finite_float(values[key])
                 if number is None or not low <= number <= high:
@@ -567,7 +569,11 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             ),
             vol.Required(CONF_HISTORY_MAX_SIZE_MB, default=values[CONF_HISTORY_MAX_SIZE_MB]): NumberSelector(
                 NumberSelectorConfig(
-                    min=10, max=1_000_000, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="MB"
+                    min=HISTORY_MAX_SIZE_MB_MIN,
+                    max=HISTORY_MAX_SIZE_MB_MAX,
+                    step=1,
+                    mode=NumberSelectorMode.BOX,
+                    unit_of_measurement="MB",
                 )
             ),
             vol.Optional(

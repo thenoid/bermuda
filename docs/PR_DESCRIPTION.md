@@ -140,7 +140,7 @@ Home Assistant side:
 | Global Options | `floor_vote` (False) |
 | Trilateration: scanner positions | `trilat_enabled` (False), `scanner_positions` ({}) |
 | Room shapes (Position area) | `room_polygons` ({}) |
-| Position history | `history_backend` ("off"), `history_devices` ([]), `history_retention_days` (7), `history_max_size_mb` (1024), `history_influx_url`, `history_influx_org`, `history_influx_bucket`, `history_influx_token`, `history_influx_verify_ssl` (True) |
+| Position history | `history_backend` ("off"), `history_devices` ([]), `history_retention_days` (7), `history_max_size_mb` (256), `history_influx_url`, `history_influx_org`, `history_influx_bucket`, `history_influx_token`, `history_influx_verify_ssl` (True) |
 | Map output (latitude/longitude) | `geo_enabled` (False), `geo_latitude` / `geo_longitude` (None: HA's home location), `geo_rotation` (0), `geo_y_down` (True), `geo_scale` (1) |
 
 Plus `scanner_identities` ({}), written alongside `rssi_offsets`. All keys are

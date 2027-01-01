@@ -67,7 +67,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
 
-from .const import _LOGGER, _LOGGER_SPAM_LESS, DOMAIN
+from .const import _LOGGER, _LOGGER_SPAM_LESS, DEFAULT_HISTORY_MAX_SIZE_MB, DOMAIN
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -94,7 +94,7 @@ MARKER_FAILED = "failed"  # not stored (refused, the queue is full, or history i
 SQLITE_DIRNAME = DOMAIN
 SQLITE_FILENAME = "position_history.sqlite"
 DEFAULT_RETENTION_DAYS = 7
-DEFAULT_MAX_SIZE_MB = 1024.0  # the oldest samples are deleted once the file's data reaches this
+DEFAULT_MAX_SIZE_MB = float(DEFAULT_HISTORY_MAX_SIZE_MB)  # the oldest samples are deleted once the data reaches this
 _SIZE_TRIM_TARGET = 0.9  # ...down to this fraction of the cap
 DEFAULT_JOURNAL_SIZE_LIMIT = 16 * 1024 * 1024  # bytes the WAL file is truncated to after a checkpoint
 DEFAULT_PURGE_INTERVAL = 3600.0  # s between retention sweeps
