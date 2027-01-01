@@ -700,7 +700,7 @@ class SqliteHistoryStore:
 
     def checkpoint(self) -> tuple[int, int, int] | None:
         """
-        Move everything in the WAL into the main file and empty the WAL (``wal_checkpoint(TRUNCATE)``).
+        Move everything in the WAL into the main file and empty the WAL (a TRUNCATE checkpoint).
 
         Returns SQLite's ``(busy, wal pages, pages checkpointed)``, or None if the file is not open.
         """
