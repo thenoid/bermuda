@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -21,7 +22,8 @@ from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMockResponse
 
-from custom_components.bermuda import history_wiring, positioning
+from custom_components.bermuda import backup as bermuda_backup
+from custom_components.bermuda import history, history_wiring, positioning
 from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
 from custom_components.bermuda.const import (
     ADDR_TYPE_PRIVATE_BLE_DEVICE,
@@ -534,6 +536,105 @@ async def test_unload_flushes_the_buffer(hass: HomeAssistant, sqlite_path):
     assert coordinator.history_recorder is None
     assert not recorder.running
     assert _rows(sqlite_path, "SELECT device_address FROM samples") == [(TRACKED,)]
+
+
+async def test_removing_the_entry_deletes_the_history_file_only(hass: HomeAssistant, sqlite_path, caplog):
+    """Unloading (or switching history off) keeps the file; removing Bermuda deletes it, and nothing else."""
+    entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_DEVICES: [TRACKED.upper()]})
+    assert coordinator.history_recorder.record(_sample(addr=TRACKED))
+    await coordinator.history_recorder.async_flush()
+    folder = sqlite_path.parent
+    keep = [folder / "walkthrough.sqlite", folder / "position_history.sqlite.bak"]
+    for path in keep:
+        path.write_bytes(b"mine")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert sqlite_path.exists()
+    # As left behind by a crash (never touch these while the file is open: -shm is memory-mapped).
+    for name in ("-wal", "-shm"):
+        (folder / (sqlite_path.name + name)).write_bytes(b"")
+    with caplog.at_level(logging.INFO):
+        await hass.config_entries.async_remove(entry.entry_id)
+        await hass.async_block_till_done()
+    assert sorted(p.name for p in folder.iterdir()) == sorted(p.name for p in keep)
+    assert f"Deleted the position history file {sqlite_path}" in caplog.text
+
+
+async def test_removing_the_entry_survives_a_file_that_cannot_be_deleted(hass: HomeAssistant, sqlite_path, caplog):
+    entry, _coordinator = await _setup(hass)
+    with patch("custom_components.bermuda.history.remove_sqlite_files", side_effect=PermissionError("read-only")):
+        await hass.config_entries.async_remove(entry.entry_id)
+        await hass.async_block_till_done()
+    assert "Could not delete the position history file" in caplog.text
+    assert "read-only" in caplog.text
+    # Without a file there is nothing to delete, and nothing to log.
+    assert history.remove_sqlite_files(sqlite_path) == []
+
+
+async def test_backup_checkpoints_the_file_and_pauses_writes(hass: HomeAssistant, sqlite_path):
+    """During a backup the file on disk is complete on its own and does not change; writes wait, then go out."""
+    _entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_DEVICES: [TRACKED.upper()]})
+    recorder = coordinator.history_recorder
+    assert recorder.record(_sample(addr=TRACKED, ts=T0))
+
+    await bermuda_backup.async_pre_backup(hass)
+    # Flushed and checkpointed: the main file alone (as a backup copies it) holds the sample.
+    wal = sqlite_path.with_name(sqlite_path.name + "-wal")
+    assert not wal.exists() or wal.stat().st_size == 0
+    copy = sqlite_path.with_name("copy.sqlite")
+    copy.write_bytes(sqlite_path.read_bytes())
+    assert _rows(copy, "SELECT COUNT(*) FROM samples") == [(1,)]
+    before = sqlite_path.read_bytes()
+
+    # Nothing is written while the backup runs; samples and markers wait.
+    assert recorder.record(_sample(addr=TRACKED, ts=T0 + 60, x=5.0))
+    assert await recorder.async_flush() == 0
+    assert await recorder.async_record_marker(history.Marker(T0 + 61, None, "sofa", None, 1.0, 1.0)) == "queued"
+    assert recorder.running
+    assert recorder.buffered == 1
+    assert sqlite_path.read_bytes() == before
+    assert not wal.exists() or wal.stat().st_size == 0
+
+    await bermuda_backup.async_post_backup(hass)
+    await recorder._flush_task  # what waited goes out straight away, not at the next timer tick
+    assert _rows(sqlite_path, "SELECT COUNT(*) FROM samples") == [(2,)]
+    assert _rows(sqlite_path, "SELECT label FROM markers") == [("sofa",)]
+    assert recorder.stats["dropped"] == 0
+    await coordinator.async_stop_history()
+
+
+async def test_backup_pause_ends_by_itself_and_hooks_never_raise(hass: HomeAssistant, sqlite_path, caplog, monkeypatch):
+    _entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite"})
+    backend = coordinator.history_recorder.backend
+    monkeypatch.setattr(history, "BACKUP_MAX_PAUSE", 0.01)
+    await bermuda_backup.async_pre_backup(hass)
+    assert backend.paused
+    await asyncio.sleep(0.05)  # the backup's end was never signalled
+    assert not backend.paused
+    assert "paused for a backup that did not end" in caplog.text
+    await bermuda_backup.async_post_backup(hass)  # late: harmless
+
+    # A history that fails to prepare does not stop the backup.
+    with patch.object(coordinator.history_recorder, "async_pre_backup", side_effect=RuntimeError("boom")):
+        await bermuda_backup.async_pre_backup(hass)
+    with patch.object(coordinator.history_recorder, "post_backup", side_effect=RuntimeError("boom")):
+        await bermuda_backup.async_post_backup(hass)
+    assert caplog.text.count("RuntimeError: boom") == 2
+    await coordinator.async_stop_history()
+
+
+async def test_backup_leaves_influx_and_off_alone(hass: HomeAssistant, aioclient_mock):
+    aioclient_mock.post(INFLUX_WRITE, status=204)
+    _entry, coordinator = await _setup(hass, INFLUX_OPTIONS)
+    recorder = coordinator.history_recorder
+    assert recorder.record(_sample(addr=TRACKED))
+    await bermuda_backup.async_pre_backup(hass)
+    assert aioclient_mock.call_count == 0  # no flush for a backend without a local file
+    await bermuda_backup.async_post_backup(hass)
+    assert recorder.buffered == 1
+    await coordinator.async_stop_history()
+    # History off: nothing to do.
+    await bermuda_backup.async_pre_backup(hass)
+    await bermuda_backup.async_post_backup(hass)
 
 
 async def test_home_assistant_stop_flushes(hass: HomeAssistant, sqlite_path):

@@ -124,7 +124,11 @@ Home Assistant side:
 - `history.py`, `history_influx.py`, `history_wiring.py`: a backend-agnostic
   recorder that buffers on the event loop and flushes in batches (every 5 s)
   through the executor (SQLite) or async HTTP (InfluxDB), with retention, a
-  size cap, marker queueing and a bounded shutdown flush.
+  size cap, marker queueing and a bounded shutdown flush. InfluxDB redirects
+  are never followed (a 3xx is a configuration error).
+- `backup.py`: HA's backup platform. Before a backup the SQLite history is
+  flushed, its WAL checkpointed and its writes paused; they resume after.
+  Removing the config entry deletes the history file.
 - `calibration_capture.py`: the calibration actions and their persistent
   store (an HA `Store`, removed with the config entry).
 - `config_flow.py`: the new options steps; the Calibration 2 save now merges.
@@ -299,7 +303,10 @@ Before promoting anything out of "experimental", on at least one real install:
 - [ ] Check the log for the 50 ms position-step warning and for INFO lines
       about RSSI offsets matched by fallback.
 - [ ] Confirm the diagnostics download and `dump_devices` with `redact: true`
-      contain no coordinates, scanner positions, room shapes or map anchor.
+      contain no coordinates, scanner positions, room shapes, map anchor, or
+      InfluxDB URL, organisation or bucket.
+- [ ] With SQLite history on, make an HA backup and check the log shows no
+      history errors and recording carries on afterwards.
 
 ## Suggested PR split
 

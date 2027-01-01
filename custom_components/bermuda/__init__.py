@@ -20,6 +20,7 @@ from homeassistant.helpers.entity_registry import async_migrate_entries
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.loader import BASE_PRELOAD_PLATFORMS
 
+from . import history
 from .calibration_capture import async_remove_store
 from .const import _LOGGER, CONF_DEVICES, DOMAIN, PLATFORMS, STARTUP_MESSAGE
 from .coordinator import BermudaDataUpdateCoordinator
@@ -243,8 +244,22 @@ async def async_unload_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> 
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> None:
-    """The entry is deleted: remove its stored calibration captures too."""
+    """
+    The entry is deleted: remove its stored calibration captures and the position history file too.
+
+    The history file (and its -wal and -shm files) holds where the chosen devices
+    were, second by second, and the home's layout: it should not outlive Bermuda.
+    Only that exact file is deleted. Switching history Off keeps it.
+    """
     await async_remove_store(hass, entry.entry_id)
+    path = history.default_sqlite_path(hass)
+    try:
+        removed = await hass.async_add_executor_job(history.remove_sqlite_files, path)
+    except OSError as err:
+        _LOGGER.warning("Could not delete the position history file %s: %s. Delete it by hand", path, err)
+    else:
+        if removed:
+            _LOGGER.info("Deleted the position history file %s", path)
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> None:

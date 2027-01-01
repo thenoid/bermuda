@@ -458,6 +458,25 @@ older rows every hour, and **Maximum file size** (default 256 MB, at most 10240 
 oldest rows once the file reaches it (you will see a warning in the log).
 Markers, the scanner layout and the room shapes are never deleted.
 
+**The SQLite file and backups.** The file is
+`<your HA config folder>/bermuda/position_history.sqlite` (with
+`position_history.sqlite-wal` next to it while Home Assistant runs). It holds
+where your chosen devices were, second by second, and your home's layout, so
+treat it as private.
+
+- It is in your config folder, so **every Home Assistant backup includes it**,
+  up to its **Maximum file size** (default 256 MB). Bermuda pauses its writes
+  and folds the WAL into the main file while a backup runs, so the copy is
+  consistent; samples recorded meanwhile are written once it is done.
+- Switching **Position history** to **Off** (or to InfluxDB) **keeps the
+  file**. To delete it, switch history off first, then delete
+  `bermuda/position_history.sqlite` and any `position_history.sqlite-wal` and
+  `-shm` files next to it (for example with the File editor or Samba add-on,
+  or `rm /config/bermuda/position_history.sqlite*` in a terminal).
+- **Removing the Bermuda integration deletes the file** (and its `-wal` and
+  `-shm` files). Nothing else in the `bermuda` folder is touched, so a copy
+  you made there for the walkthrough stays.
+
 **InfluxDB** (2.x, or 3.x through its v2 write API) writes to a server you
 already run, for example for Grafana. Fill in the **InfluxDB URL** (for
 example `http://192.168.1.10:8086`), **organisation** (required: InfluxDB 2.x
@@ -470,9 +489,18 @@ a self-signed certificate.
   point and tells you if the server can't be reached, the token is refused,
   the bucket doesn't exist or the write is refused (with InfluxDB's own
   message). Nothing is saved until the check passes.
+- Bermuda never follows a redirect. If the URL redirects (for example
+  `http://` to `https://`, or to a login proxy's sign-in page), the check
+  tells you where it points so you can enter the final address instead. A URL
+  with a user name or password in it is refused: the token is the only
+  credential.
 - The token is never shown again after you save it; leave the field empty to
   keep it, or tick **Remove the saved token**. Choosing **Off** also deletes
-  it. To clear the URL, organisation or bucket, empty the field and submit.
+  it. The saved token is only kept while the URL points to the same server
+  (scheme, host and port): point it at another server and you need to enter
+  that server's token. To clear the URL, organisation or bucket, empty the
+  field and submit. Diagnostics never include the token, URL, organisation or
+  bucket.
 - The data lands in four measurements: `bermuda_position` (the dot),
   `bermuda_range` (the distance to each scanner), `bermuda_marker` (your
   markers) and `bermuda_scanner` (where the scanners are, written as a whole
