@@ -401,6 +401,33 @@ async def test_stop_waits_for_a_marker_write_in_flight(hass: HomeAssistant):
     assert backend.stopped
 
 
+async def test_marker_written_just_before_stop_answers_saved(hass: HomeAssistant):
+    """
+    Stop can start after a marker's write finished but before async_record_marker resumes.
+
+    Stop then accounts for the finished write (saved, counted as written);
+    the service used to answer "failed" for that saved marker.
+    """
+    backend = FakeBackend()
+    backend.marker_gate = asyncio.Event()
+    rec, _ = await _recorder(hass, backend)
+    marker = Marker(T0, None, "sofa", None, 1.0, 1.0)
+    answer = hass.async_create_task(rec.async_record_marker(marker))
+    while backend.marker_calls == 0:
+        await asyncio.sleep(0)
+    (write,) = rec._marker_tasks
+    stops = []
+    # Runs right after the write ends, in the same loop turn as the callback that wakes
+    # async_record_marker (added before this one), so always before it resumes.
+    write.add_done_callback(lambda _task: stops.append(hass.async_create_task(rec.async_stop(), eager_start=True)))
+    backend.marker_gate.set()
+    assert await answer == MARKER_SAVED
+    await stops[0]
+    assert backend.markers == [marker]
+    assert rec.stats["markers_written"] == 1
+    assert rec.stats["markers_dropped"] == 0
+
+
 async def test_stop_writes_a_marker_whose_slow_write_failed(hass: HomeAssistant):
     """A write in flight that fails transiently during stop is queued and goes out with the final flush."""
     backend = FakeBackend()

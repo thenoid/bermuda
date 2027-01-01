@@ -1196,7 +1196,11 @@ class PositionHistoryRecorder:
         """Account for a finished marker write, queueing the marker if it was not written."""
         marker = self._marker_tasks.pop(task, None)
         if marker is None:
-            # Already accounted for (async_stop gave up on it and logged it as dropped).
+            # Already accounted for, by async_stop. It may have settled the write for us: stop
+            # can start after the write finished but before async_record_marker resumes.
+            if task.done() and not task.cancelled() and task.result():
+                return MARKER_SAVED
+            # Otherwise stop gave up on it (logged as dropped) or queued it for its final flush.
             return MARKER_FAILED
         result = None if task.cancelled() else task.result()
         if result:
