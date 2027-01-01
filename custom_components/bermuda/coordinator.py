@@ -201,6 +201,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self._hascanner_timestamps: dict[str, dict[str, float]] = {}  # scanner_address, device_address, stamp
         self._scanner_list: set[str] = set()
         self._scanners: set[BermudaDevice] = set()  # Set of all in self.devices that is_scanner=True
+        self._floor_roster: dict[str, int] | None = None  # scanners per floor, per cycle, for the floor vote
         self.irk_manager = BermudaIrkManager()
 
         self.ar = ar.async_get(self.hass)
@@ -689,6 +690,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 # Recalculate smoothed distances, last_seen etc
                 device.calculate_data()
 
+            self._update_floor_roster(nowstamp)
             self._refresh_areas_by_min_distance()
 
             # We might need to freshen deliberately on first start if no new scanners
@@ -1293,12 +1295,22 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         """Set area for ALL devices based on closest beacon."""
         area_selection.refresh_areas_by_min_distance(self.devices.values(), self._refresh_area_by_min_distance)
 
+    def _update_floor_roster(self, nowstamp: float) -> None:
+        """Count the scanners on each floor, once per cycle, for the floor vote (None while it is off)."""
+        self._floor_roster = (
+            area_selection.count_scanners_by_floor(self._scanners, nowstamp)
+            if self.options.get(CONF_FLOOR_VOTE)
+            else None
+        )
+
     # The Area-test results class now lives in area_selection; kept here for existing callers.
     AreaTests = area_selection.AreaTests
 
     def _refresh_area_by_min_distance(self, device: BermudaDevice):
         """Very basic Area setting by finding closest proxy to a given device."""
-        area_selection.refresh_area_by_min_distance(device, self.options)
+        area_selection.refresh_area_by_min_distance(
+            device, self.options, floor_roster=getattr(self, "_floor_roster", None)
+        )
 
     def _refresh_scanners(self, force=False):
         """

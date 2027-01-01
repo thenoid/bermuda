@@ -62,9 +62,14 @@ runs exactly as without the option.
   has-an-area filters as the race) are *heard*. A metadevice or a rotating MAC can
   have several adverts per scanner; each scanner counts once, with its nearest
   heard distance.
-- ``known`` for a floor counts the scanners on it that have *any* advert with an
-  area for this device, fresh or not. It stands in for "scanners on this floor
-  that could hear this device", without reaching into the coordinator.
+- ``known`` for a floor is how many scanners it has: the coordinator's
+  ``floor_roster`` (``count_scanners_by_floor``, computed once per update cycle
+  from every scanner with an area that reported anything in the last
+  ``FLOOR_VOTE_ROSTER_MAX_AGE`` (60) seconds, so an offline proxy does not count),
+  and never fewer than the floor's scanners with an advert (with an area, fresh
+  or not) for this device. Without a roster (direct calls, tests) only the
+  latter are counted. Counting from the adverts alone would let a 7-proxy
+  Basement heard only by its 2 Theater proxies pose as a 2-proxy floor.
 - Each floor with at least one heard scanner is scored from its best
   ``k = min(FLOOR_VOTE_TOP_K, known)`` distances, as a weighted mean with rank
   weights ``FLOOR_VOTE_WEIGHTS`` (nearest weighs most). Lower is better. Floors
@@ -85,15 +90,20 @@ keeps sparse groups (Outside: 6 proxies around the house, a device in the yard
 is usually near only one or two) competitive with dense indoor floors.
 
 *Hysteresis* (``FLOOR_VOTE_MARGIN``, ``FLOOR_VOTE_CYCLES``). The *current* floor
-is the incumbent advert's floor. The best-scoring floor replaces it only when
-its score is more than ``FLOOR_VOTE_MARGIN`` (10%) lower than the current
-floor's, in ``FLOOR_VOTE_CYCLES`` (3) consecutive refreshes, for the same
-challenger (about 3 s at the usual 1.05 s update interval). Anything else resets
-the streak, so a device on the stairs whose scores wobble around each other
-stays put. The best floor is taken at once when there is no current floor (no
-incumbent, or one the race would not defend either: no distance or no area) or
-when nothing on the current floor is heard any more. The challenger and streak live on the device
-(``floor_vote_challenger``, ``floor_vote_streak``).
+is the incumbent advert's floor. It is *beaten* in a refresh when the best floor
+scores more than ``FLOOR_VOTE_MARGIN`` (10%) below it, or when nothing on it is
+heard at all. After ``FLOOR_VOTE_CYCLES`` (3) consecutive beaten refreshes (about
+3 s at the usual 1.05 s update interval) the floor changes to that refresh's best
+floor. The streak counts beatings by *any* floor, so two floors taking turns at
+being best (the Garages and Outside at the garage door) still unseat a floor
+they both clearly beat. A refresh that is not beaten resets the streak, so a
+device on the stairs whose scores wobble around each other stays put. While the
+current floor is held but nothing on it is heard, the race only sees that
+floor's (stale) adverts, so it keeps the incumbent, as the plain race would. The
+best floor is taken at once only when there is no current floor (no incumbent,
+or one the race would not defend either: no distance or no area). The latest
+challenger and the streak live on the device (``floor_vote_challenger``,
+``floor_vote_streak``).
 
 *The race within the floor.* Candidates are cut down to the chosen floor's
 adverts. An incumbent on another floor is dropped (passed to the race as None),
@@ -104,9 +114,14 @@ usual advantages (percentage and historical hysteresis).
 (visible in ``dump_devices``), eg
 ``First Floor* 4.67 (3/12), Basement 5.33 (3/7); challenger Basement 1/3``:
 floors by score, ``*`` marks the chosen one, then heard/known scanners, then any
-challenger's streak. When the option is on, a recorded ``diag_area_switch`` ends
-with a ``floors|`` line holding that summary (it is the first thing cut by the
-255 character limit, so the ``reason`` line survives). When the floor vote
+challenger's streak (a held current floor with nothing heard shows as
+``Name* -``). When a switch is recorded, the full summary is also kept in
+``device.diag_area_switch_floors``, which the Area Switch Diagnostic sensor
+shows as its ``floor_vote`` attribute (it only changes on a switch, so it adds no
+recorder churn). The sensor's text itself ends with a ``floors|`` line holding
+only the best ``FLOOR_VOTE_DIAG_FLOORS`` (2) floors (plus the chosen one); it is
+the first thing cut by the 255 character limit, so with long names it may not
+fit, but the ``reason`` line gets priority. When the floor vote
 unseats an incumbent on another floor, the race itself never compared the two
 (the old incumbent was not in it), so the diag text is rebuilt for *old
 incumbent vs winner* with the reason ``FLOOR_VOTE_REASON``; the usual text
@@ -116,7 +131,9 @@ Adding another policy
 ---------------------
 
 A ``CandidatePolicy`` takes ``(device, incumbent, candidates, max_radius, nowstamp)``
-and returns ``(incumbent, candidates)`` to race with. Select it in
+and returns ``(incumbent, candidates)`` to race with (``floor_vote_policy`` also
+takes the keyword-only ``floor_roster``, which ``refresh_area_by_min_distance``
+passes through to it alone). Select it in
 ``candidate_policy_for``, and remember that new options must also be added to
 the coordinator's options defaults and whitelist. With no policy selected,
 behaviour is exactly the race described above.
@@ -164,6 +181,10 @@ FLOOR_VOTE_MARGIN = 0.10
 """A challenger floor's score must be this fraction below the current floor's score..."""
 FLOOR_VOTE_CYCLES = 3
 """...in this many consecutive refreshes before the floor changes."""
+FLOOR_VOTE_ROSTER_MAX_AGE = 60.0
+"""A scanner silent for longer than this (seconds) is left out of its floor's roster."""
+FLOOR_VOTE_DIAG_FLOORS = 2
+"""How many floors (best first) the ``floors|`` line of the diag text shows."""
 FLOOR_VOTE_REASON = "WIN on floor vote"
 """AreaTests reason recorded when the floor vote unseats an incumbent on another floor."""
 NO_FLOOR = "<no floor>"
@@ -274,8 +295,14 @@ def refresh_area_by_min_distance(
     device: BermudaDevice,
     options: Mapping[str, Any],
     nowstamp: float | None = None,
+    floor_roster: Mapping[str, int] | None = None,
 ) -> None:
-    """Very basic Area setting by finding closest proxy to a given device."""
+    """
+    Very basic Area setting by finding closest proxy to a given device.
+
+    ``floor_roster`` (from ``count_scanners_by_floor``, once per cycle) is only
+    used by the floor vote; None makes it count scanners from the device's adverts.
+    """
     # The current area_scanner (which might be None) is the one to beat.
     incumbent: BermudaAdvert | None = device.area_advert
     candidates: Iterable[BermudaAdvert] = device.adverts.values()
@@ -286,7 +313,11 @@ def refresh_area_by_min_distance(
 
     # Seam for alternative strategies (eg the floor vote). None means "plain race".
     policy = candidate_policy_for(options)
-    if policy is not None:
+    if policy is floor_vote_policy:
+        incumbent, candidates = floor_vote_policy(
+            device, incumbent, candidates, _max_radius, nowstamp, floor_roster=floor_roster
+        )
+    elif policy is not None:
         incumbent, candidates = policy(device, incumbent, candidates, _max_radius, nowstamp)
     # Set when the floor vote dropped an incumbent on another floor: that incumbent
     # is not in the race, so the race's own tests can not explain the switch.
@@ -297,10 +328,13 @@ def refresh_area_by_min_distance(
     if policy is floor_vote_policy and unseated is not None and incumbent is not None and incumbent is not unseated:
         tests = floor_switch_tests(device, unseated, incumbent, nowstamp)
     if policy is floor_vote_policy:
-        tests.floors = device.diag_floor_vote or ""
+        tests.floors = getattr(device, "diag_floor_vote_short", None) or ""
 
     if device.area_advert != incumbent and tests.reason is not None:
         device.diag_area_switch = tests.sensortext()
+        if policy is floor_vote_policy:
+            # The full summary, untruncated, for the diagnostic sensor's attribute.
+            device.diag_area_switch_floors = device.diag_floor_vote
 
     # Apply the newly-found closest scanner (or apply None if we didn't find one)
     device.apply_scanner_selection(incumbent)
@@ -501,7 +535,7 @@ class FloorScore:
     name: str
     score: float
     heard: int  # scanners on this floor with an advert that passes is_area_candidate
-    known: int  # scanners on this floor with any advert (that has an area) for the device
+    known: int  # scanners on this floor: the roster's count, or at least those with an advert for the device
 
 
 def floor_key(advert: BermudaAdvert) -> str:
@@ -510,10 +544,31 @@ def floor_key(advert: BermudaAdvert) -> str:
     return NO_FLOOR if floor_id is None else floor_id
 
 
+def count_scanners_by_floor(scanners: Iterable[Any], nowstamp: float) -> dict[str, int]:
+    """
+    Count the scanners in each floor-vote group, for ``score_floors``' roster.
+
+    Only scanners with an area (the others can never win an area) that have
+    reported anything within ``FLOOR_VOTE_ROSTER_MAX_AGE`` count, so a proxy that
+    is offline does not hold its floor back. Call once per update cycle; O(scanners).
+    """
+    roster: dict[str, int] = {}
+    for scanner in scanners:
+        if getattr(scanner, "area_id", None) is None:
+            continue
+        if getattr(scanner, "last_seen", 0) < nowstamp - FLOOR_VOTE_ROSTER_MAX_AGE:
+            continue
+        floor_id = getattr(scanner, "floor_id", None)
+        key = NO_FLOOR if floor_id is None else floor_id
+        roster[key] = roster.get(key, 0) + 1
+    return roster
+
+
 def score_floors(
     candidates: Iterable[BermudaAdvert],
     max_radius: float,
     nowstamp: float,
+    floor_roster: Mapping[str, int] | None = None,
 ) -> tuple[dict[str, FloorScore], bool]:
     """
     Score each floor from the device's adverts, in one pass.
@@ -521,9 +576,14 @@ def score_floors(
     Returns ``(scores, any_floor)``: a FloorScore for every floor with at least one
     heard scanner, and whether any advert (with an area) came from a scanner on a
     real floor. With ``any_floor`` False there is nothing to vote on.
+
+    ``floor_roster`` maps floor keys to how many scanners each floor has (see
+    ``count_scanners_by_floor``). Without it, only scanners with an advert for
+    this device are counted, which under-counts a floor whose other scanners
+    have never heard the device.
     """
     nearest: dict[int, float] = {}  # id(scanner_device) -> nearest heard distance
-    scanner_floor: dict[int, str] = {}  # id(scanner_device) -> floor key, for every known scanner
+    scanner_floor: dict[int, str] = {}  # id(scanner_device) -> floor key, for every scanner with an advert
     floor_names: dict[str, str] = {}
     any_floor = False
     for advert in candidates:
@@ -551,6 +611,9 @@ def score_floors(
         known[key] = known.get(key, 0) + 1
         if sid in nearest:
             heard.setdefault(key, []).append(nearest[sid])
+    if floor_roster:
+        for key, count in known.items():
+            known[key] = max(count, floor_roster.get(key, 0))
 
     scores: dict[str, FloorScore] = {}
     for key, distances in heard.items():
@@ -576,33 +639,56 @@ def choose_floor(device: BermudaDevice, current: str | None, scores: Mapping[str
 
     ``current`` is the incumbent's floor key (None for no usable incumbent) and
     ``scores`` must not be empty. Updates the device's challenger / streak.
+
+    The streak counts consecutive refreshes in which the current floor is *beaten*
+    (the best floor scores more than ``FLOOR_VOTE_MARGIN`` below it, or nothing on
+    it is heard at all), whichever floor beats it; the switch then goes to that
+    refresh's best floor. So two floors taking turns at being best still unseat a
+    current floor that both clearly beat.
     """
     # Ties go to the current floor, then to the lowest key, so the result is deterministic.
     best = min(scores.values(), key=lambda s: (s.score, s.key != current, s.key))
-    if current is None or current not in scores or best.key == current:
+    if current is None or best.key == current:
         _reset_floor_challenger(device)
         return best.key
 
-    if best.score < scores[current].score * (1 - FLOOR_VOTE_MARGIN):
-        if getattr(device, "floor_vote_challenger", None) == best.key:
-            device.floor_vote_streak = getattr(device, "floor_vote_streak", 0) + 1
-        else:
-            device.floor_vote_challenger = best.key
-            device.floor_vote_streak = 1
-        if device.floor_vote_streak >= FLOOR_VOTE_CYCLES:
-            _reset_floor_challenger(device)
-            return best.key
-    else:
+    current_score = scores.get(current)
+    if current_score is not None and best.score >= current_score.score * (1 - FLOOR_VOTE_MARGIN):
         _reset_floor_challenger(device)
+        return current
+
+    device.floor_vote_challenger = best.key  # this refresh's best, shown in the diag text
+    device.floor_vote_streak = getattr(device, "floor_vote_streak", 0) + 1
+    if device.floor_vote_streak >= FLOOR_VOTE_CYCLES:
+        _reset_floor_challenger(device)
+        return best.key
     return current
 
 
-def format_floor_scores(device: BermudaDevice, scores: Mapping[str, FloorScore], chosen: str) -> str:
-    """Summarise the vote, eg ``First Floor* 4.67 (3/12), Basement 5.33 (3/7); challenger Basement 1/3``."""
-    text = ", ".join(
-        f"{s.name}{'*' if s.key == chosen else ''} {s.score:.2f} ({s.heard}/{s.known})"
-        for s in sorted(scores.values(), key=lambda s: (s.score, s.key))
-    )
+def format_floor_scores(
+    device: BermudaDevice,
+    scores: Mapping[str, FloorScore],
+    chosen: str,
+    chosen_name: str | None = None,
+    limit: int | None = None,
+) -> str:
+    """
+    Summarise the vote, eg ``First Floor* 4.67 (3/12), Basement 5.33 (3/7); challenger Basement 1/3``.
+
+    ``limit`` keeps only that many floors (best first), plus the chosen one if it
+    is not among them. A chosen floor with nothing heard (it can only be the
+    current floor, held during the streak) is shown first as ``chosen_name* -``.
+    """
+    ranked = sorted(scores.values(), key=lambda s: (s.score, s.key))
+    if limit is not None:
+        kept = ranked[:limit]
+        if chosen in scores and scores[chosen] not in kept:
+            kept.append(scores[chosen])
+        ranked = kept
+    parts = [f"{s.name}{'*' if s.key == chosen else ''} {s.score:.2f} ({s.heard}/{s.known})" for s in ranked]
+    if chosen not in scores:
+        parts.insert(0, f"{chosen_name or chosen}* -")
+    text = ", ".join(parts)
     challenger = getattr(device, "floor_vote_challenger", None)
     if challenger is not None and challenger in scores:
         text += f"; challenger {scores[challenger].name} {device.floor_vote_streak}/{FLOOR_VOTE_CYCLES}"
@@ -615,6 +701,8 @@ def floor_vote_policy(
     candidates: Iterable[BermudaAdvert],
     max_radius: float,
     nowstamp: float,
+    *,
+    floor_roster: Mapping[str, int] | None = None,
 ) -> tuple[BermudaAdvert | None, Iterable[BermudaAdvert]]:
     """
     Candidate policy: choose the floor by group evidence, then race only on that floor.
@@ -623,20 +711,25 @@ def floor_vote_policy(
     adverts. Returns its inputs unchanged when there is nothing to vote on.
     """
     candidates = list(candidates)
-    scores, any_floor = score_floors(candidates, max_radius, nowstamp)
+    scores, any_floor = score_floors(candidates, max_radius, nowstamp, floor_roster)
     if not any_floor or not scores:
         # No floors (the race alone decides, exactly as without the option), or
         # nothing fresh enough to vote with (the race will keep the incumbent).
         _reset_floor_challenger(device)
         device.diag_floor_vote = None
+        device.diag_floor_vote_short = None
         return incumbent, candidates
 
     # An incumbent the race would not defend (no distance or no area) gives no current floor.
-    current = None
+    current = current_name = None
     if incumbent is not None and incumbent.rssi_distance is not None and incumbent.area_id is not None:
         current = floor_key(incumbent)
+        current_name = NO_FLOOR_NAME if current == NO_FLOOR else getattr(incumbent.scanner_device, "floor_name", None)
     chosen = choose_floor(device, current, scores)
-    device.diag_floor_vote = format_floor_scores(device, scores, chosen)
+    device.diag_floor_vote = format_floor_scores(device, scores, chosen, current_name)
+    device.diag_floor_vote_short = format_floor_scores(
+        device, scores, chosen, current_name, limit=FLOOR_VOTE_DIAG_FLOORS
+    )
 
     if incumbent is not None and floor_key(incumbent) != chosen:
         incumbent = None  # a leader on another floor must not defend its area
