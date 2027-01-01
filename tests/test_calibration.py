@@ -1,0 +1,323 @@
+"""The calibration maths: fit attenuation and per-scanner offsets from spots with known positions."""
+
+from __future__ import annotations
+
+import math
+import random
+
+import pytest
+
+from custom_components.bermuda import calibration as cal
+from custom_components.bermuda.util import rssi_to_metres
+
+REF_POWER = -59.0
+TRUE_N = 2.6
+
+
+def _layout(rng, count=12, floor="ground", width=20.0, depth=15.0, prefix="aa"):
+    return {
+        f"{prefix}:00:00:00:00:{i:02x}": cal.Placement(rng.uniform(0, width), rng.uniform(0, depth), floor)
+        for i in range(count)
+    }
+
+
+def _capture(
+    rng,
+    x,
+    y,
+    placements,
+    offsets,
+    *,
+    floor="ground",
+    n=TRUE_N,
+    ref_power=REF_POWER,
+    samples=40,
+    sample_sigma=4.0,
+    pair_sigma=1.5,
+    floor_loss=0.0,
+    bias=None,
+):
+    """RSSI a device at (x, y) would produce: the log-distance model plus noise, raw (before the offset)."""
+    rssi = {}
+    for address, p in placements.items():
+        d = max(math.hypot(x - p.x, y - p.y), cal.MIN_DISTANCE_M)
+        mean = ref_power - 10 * n * math.log10(d) - offsets.get(address, 0.0) + rng.gauss(0, pair_sigma)
+        if p.floor_id != floor:
+            mean -= floor_loss
+        if bias is not None:
+            mean += bias.get(address, 0.0)
+        rssi[address] = [round(mean + rng.gauss(0, sample_sigma)) for _ in range(samples)]
+    return cal.CapturePoint(x, y, floor, REF_POWER, rssi)
+
+
+def _spots(rng, placements, offsets, count=12, **kwargs):
+    return [_capture(rng, rng.uniform(0, 20), rng.uniform(0, 15), placements, offsets, **kwargs) for _ in range(count)]
+
+
+def _true_offsets(rng, placements, spread=6.0):
+    return {address: rng.uniform(-spread, spread) for address in placements}
+
+
+def test_model_distance_matches_bermuda():
+    assert cal.model_distance(-70, -55, 3, 2.5) == pytest.approx(rssi_to_metres(-70 + 3, -55, 2.5))
+
+
+def test_recovers_attenuation_and_offsets_from_noisy_captures():
+    rng = random.Random(7)
+    placements = _layout(rng)
+    truth = _true_offsets(rng, placements)
+    points = _spots(rng, placements, truth)
+
+    result = cal.fit(points, placements, current_attenuation=3.5, current_offsets={})
+
+    assert result.attenuation == pytest.approx(TRUE_N, abs=0.15)
+    assert max(abs(result.offsets[a] - truth[a]) for a in placements) < 1.5
+    assert result.residual_rms_db < result.residual_rms_current_db
+    assert result.points == 12
+    assert result.pairs == 12 * 12
+    assert result.without_data == ()
+    assert result.converged
+    stats = result.scanners[next(iter(placements))]
+    assert stats.spots == 12
+    assert stats.samples == 12 * 40
+    assert 2.5 < stats.sample_spread_db < 5.5  # the 4 dB sample noise
+    assert stats.residual_max_db >= stats.residual_rms_db > 0
+
+
+def test_fixed_attenuation_fits_offsets_only_and_one_spot_is_enough():
+    rng = random.Random(3)
+    placements = _layout(rng, count=6)
+    truth = _true_offsets(rng, placements)
+    points = [_capture(rng, 5, 5, placements, truth, pair_sigma=0.0)]
+
+    with pytest.raises(cal.CalibrationError) as err:
+        cal.fit(points, placements, current_attenuation=TRUE_N)
+    assert err.value.code == cal.ERROR_TOO_FEW_POINTS
+
+    result = cal.fit(points, placements, current_attenuation=TRUE_N, fit_attenuation=False, regularization=0)
+    assert result.attenuation == TRUE_N
+    assert not result.attenuation_fitted
+    assert max(abs(result.offsets[a] - truth[a]) for a in placements) < 1.5
+
+
+def test_robust_to_outlier_spots():
+    rng = random.Random(11)
+    placements = _layout(rng)
+    truth = _true_offsets(rng, placements)
+    # About one pair in eight is 15-25 dB weaker than the model (a body or an appliance in the way).
+    points = []
+    for _ in range(12):
+        bias = {a: -rng.uniform(15, 25) for a in placements if rng.random() < 0.125}
+        points.append(_capture(rng, rng.uniform(0, 20), rng.uniform(0, 15), placements, truth, bias=bias))
+
+    robust = cal.fit(points, placements, current_attenuation=3.0)
+    plain = cal.fit(points, placements, current_attenuation=3.0, huber_k=math.inf)
+
+    # The outliers mostly land in the offsets (each scanner's level), where plain least squares suffers.
+    assert abs(robust.attenuation - TRUE_N) < 0.25
+    robust_offsets = sorted(abs(robust.offsets[a] - truth[a]) for a in placements)
+    plain_offsets = sorted(abs(plain.offsets[a] - truth[a]) for a in placements)
+    assert robust_offsets[len(placements) // 2] < 2.0
+    assert sum(robust_offsets) < 0.7 * sum(plain_offsets)
+    assert max(robust_offsets) < max(plain_offsets)
+
+
+def test_regularisation_pulls_sparse_scanners_toward_their_current_offset():
+    rng = random.Random(5)
+    placements = _layout(rng, count=8)
+    truth = _true_offsets(rng, placements, spread=2.0)
+    lonely = "bb:00:00:00:00:01"
+    placements[lonely] = cal.Placement(25.0, 7.0, "ground")
+    truth[lonely] = 8.0
+    points = _spots(rng, {k: v for k, v in placements.items() if k != lonely}, truth, count=8, pair_sigma=0.0)
+    # The lonely scanner is heard at a single spot only.
+    points.append(_capture(rng, 22.0, 7.0, placements, truth, pair_sigma=0.0))
+    current = {lonely: 0.0}
+
+    def lonely_offset(regularization):
+        result = cal.fit(
+            points, placements, current_attenuation=3.0, current_offsets=current, regularization=regularization
+        )
+        assert result.scanners[lonely].spots == 1
+        return result.offsets[lonely]
+
+    free = lonely_offset(1e-9)
+    default = lonely_offset(cal.DEFAULT_REGULARIZATION)
+    assert free == pytest.approx(truth[lonely], abs=1.5)
+    assert 0.0 < default < free  # pulled part of the way back toward the current 0
+    assert default > 0.6 * free
+
+    # A very stiff prior keeps the offsets' differences as they are: every offset
+    # moves by the same common shift, which the data still decides.
+    stiff = cal.fit(points, placements, current_attenuation=3.0, current_offsets=current, regularization=1e6)
+    changes = [stiff.offsets[a] - current.get(a, 0.0) for a in placements]
+    assert max(changes) - min(changes) < 0.05
+    assert stiff.common_shift_db == pytest.approx(changes[0], abs=0.05)
+
+    result = cal.fit(points, placements, current_attenuation=3.0, current_offsets=current)
+    assert any("only one spot" in w for w in result.warnings)
+
+
+def test_scanners_without_data_keep_their_offsets_and_are_reported():
+    rng = random.Random(9)
+    placements = _layout(rng, count=6)
+    truth = _true_offsets(rng, placements)
+    points = _spots(rng, placements, truth, count=6)
+    silent = "cc:00:00:00:00:01"
+    placements[silent] = cal.Placement(1.0, 1.0, "ground")
+    unplaced = "dd:00:00:00:00:01"
+    points[0].rssi[unplaced] = [-70] * 10
+
+    result = cal.fit(points, placements, current_attenuation=3.0, current_offsets={silent: 4.0})
+    assert silent not in result.offsets
+    assert result.without_data == (silent,)
+    assert result.unplaced == (unplaced,)
+
+    report = cal.calibrate(points, placements, current_attenuation=3.0, current_offsets={silent: 4.0})
+    assert report.fit.without_data == (silent,)
+
+
+def test_same_floor_only_keeps_floor_loss_out_of_the_attenuation():
+    rng = random.Random(13)
+    ground = _layout(rng, count=8, floor="ground")
+    upstairs = _layout(rng, count=8, floor="upstairs", prefix="ab")
+    placements = ground | upstairs
+    truth = _true_offsets(rng, placements, spread=3.0)
+    # Spots on both floors; every cross-floor path loses another 15 dB through the floor.
+    points = _spots(rng, placements, truth, count=8, floor="ground", floor_loss=15.0)
+    points += _spots(rng, placements, truth, count=8, floor="upstairs", floor_loss=15.0)
+
+    same = cal.fit(points, placements, current_attenuation=3.0)
+    mixed = cal.fit(points, placements, current_attenuation=3.0, same_floor_only=False)
+
+    assert same.attenuation == pytest.approx(TRUE_N, abs=0.2)
+    assert same.excluded_other_floor == 16 * 8
+    assert same.pairs == 16 * 8
+    assert mixed.excluded_other_floor == 0
+    # The floor loss, which the model does not have, is partly read as a steeper fall-off.
+    assert mixed.attenuation > TRUE_N + 0.2
+    assert mixed.attenuation - TRUE_N > 2 * abs(same.attenuation - TRUE_N)
+    assert mixed.residual_rms_db > same.residual_rms_db
+
+
+def test_floorless_homes_match_none_to_none():
+    rng = random.Random(17)
+    placements = _layout(rng, count=6, floor=None)
+    truth = _true_offsets(rng, placements)
+    points = _spots(rng, placements, truth, count=6, floor=None)
+    result = cal.fit(points, placements, current_attenuation=3.0)
+    assert result.pairs == 36
+    assert result.excluded_other_floor == 0
+
+
+def test_insufficient_data_errors():
+    rng = random.Random(19)
+    placements = _layout(rng, count=5)
+    truth = _true_offsets(rng, placements)
+
+    with pytest.raises(cal.CalibrationError) as err:
+        cal.fit([], placements, current_attenuation=3.0)
+    assert err.value.code == cal.ERROR_NO_POINTS
+
+    points = _spots(rng, placements, truth, count=3)
+    with pytest.raises(cal.CalibrationError) as err:
+        cal.fit(points, {}, current_attenuation=3.0)
+    assert err.value.code == cal.ERROR_NO_PAIRS
+
+    # Every pair has too few samples.
+    few = _spots(rng, placements, truth, count=3, samples=2)
+    with pytest.raises(cal.CalibrationError) as err:
+        cal.fit(few, placements, current_attenuation=3.0)
+    assert err.value.code == cal.ERROR_NO_PAIRS
+    assert cal.select_pairs(few, placements).too_few_samples == 15
+    assert len(cal.select_pairs(few, placements, min_samples=2).pairs) == 15
+
+    # Two captures at the same spot: no distance spread, so n is not identifiable.
+    same_spot = [_capture(rng, 4, 4, placements, truth), _capture(rng, 4, 4, placements, truth)]
+    with pytest.raises(cal.CalibrationError) as err:
+        cal.fit(same_spot, placements, current_attenuation=3.0)
+    assert err.value.code == cal.ERROR_NO_DISTANCE_SPREAD
+    # ...but the offsets alone can still be fitted.
+    assert cal.fit(same_spot, placements, current_attenuation=3.0, fit_attenuation=False).pairs == 10
+
+    # Junk samples are ignored rather than raising.
+    junk = cal.CapturePoint(1, 1, "ground", REF_POWER, {next(iter(placements)): [math.nan, None, "x"]})
+    assert cal.select_pairs([junk], placements).pairs == ()
+
+
+def test_wrong_ref_power_shows_up_as_a_common_shift():
+    rng = random.Random(23)
+    placements = _layout(rng, count=8)
+    truth = dict.fromkeys(placements, 0.0)
+    # The device really transmits 6 dB weaker than its ref_power says.
+    points = _spots(rng, placements, truth, count=8, ref_power=REF_POWER - 6)
+    result = cal.fit(points, placements, current_attenuation=TRUE_N)
+    assert result.common_shift_db == pytest.approx(6.0, abs=1.0)
+    assert any("ref_power" in w for w in result.warnings)
+
+
+def test_implausible_attenuation_is_clamped():
+    rng = random.Random(29)
+    placements = _layout(rng, count=6)
+    truth = _true_offsets(rng, placements)
+    points = _spots(rng, placements, truth, count=6, n=12.0, sample_sigma=1.0, pair_sigma=0.0)
+    result = cal.fit(points, placements, current_attenuation=3.0)
+    assert result.attenuation == cal.ATTENUATION_BOUNDS[1]
+    assert any("limited" in w for w in result.warnings)
+
+
+def test_calibrate_predicts_the_position_improvement():
+    rng = random.Random(31)
+    placements = _layout(rng, count=10)
+    truth = _true_offsets(rng, placements, spread=7.0)
+    points = _spots(rng, placements, truth, count=10)
+
+    report = cal.calibrate(points, placements, current_attenuation=3.5, current_offsets={}, max_radius=40.0)
+
+    before = cal.summarize(report.current)
+    after = cal.summarize(report.proposed)
+    held_out = cal.summarize(report.cross_validated)
+    assert before.points == after.points == held_out.points == 10
+    assert after.fixed == 10
+    assert after.median_m < before.median_m
+    assert held_out.median_m < before.median_m
+    assert after.median_m <= held_out.median_m + 0.5  # in-sample is the optimistic one
+    assert {e.status for e in report.proposed} <= {"ok", "not_converged"}
+    assert all(e.anchors == 10 for e in report.proposed)
+
+
+def test_evaluate_uses_same_floor_scanners_and_max_radius_only():
+    placements = {
+        "aa:01": cal.Placement(0, 0, "ground"),
+        "aa:02": cal.Placement(10, 0, "ground"),
+        "aa:03": cal.Placement(0, 10, "ground"),
+        "aa:04": cal.Placement(5, 5, "upstairs"),
+    }
+    n = 2.0
+
+    def rssi_at(d):
+        return [REF_POWER - 10 * n * math.log10(d)] * 5
+
+    point = cal.CapturePoint(
+        3, 3, "ground", REF_POWER, {a: rssi_at(max(math.hypot(3 - p.x, 3 - p.y), 0.5)) for a, p in placements.items()}
+    )
+    error = cal.evaluate_point(point, 0, placements, attenuation=n, offsets={}, max_radius=20)
+    assert error.anchors == 3
+    assert error.error_m is not None
+    assert error.error_m < 3.0
+
+    # A radius shorter than two of the ranges leaves too few anchors for a fix.
+    error = cal.evaluate_point(point, 0, placements, attenuation=n, offsets={}, max_radius=5)
+    assert error.error_m is None
+    assert error.status == "insufficient_anchors"
+    assert cal.summarize([error]) == cal.ErrorSummary(1, 0, None, None, None)
+
+
+def test_calibrate_cross_validation_reports_spots_it_cannot_refit():
+    rng = random.Random(37)
+    placements = _layout(rng, count=5)
+    truth = _true_offsets(rng, placements)
+    points = _spots(rng, placements, truth, count=2)
+    report = cal.calibrate(points, placements, current_attenuation=3.0)
+    # Leaving one of two spots out leaves a single spot: n cannot be refitted.
+    assert [e.status for e in report.cross_validated] == ["not_enough_data", "not_enough_data"]
