@@ -106,8 +106,10 @@ them.
   line (a line gives status `collinear` and a much worse accuracy).
 - Your Areas assigned to Floors in HA, if you have more than one floor.
 - **Calibrate first**: set the global reference power and attenuation, then the
-  per-scanner RSSI offsets (the Calibration steps in Bermuda's options). Bad
-  distances make a bad position, however many scanners you have.
+  per-scanner RSSI offsets (the Calibration steps in Bermuda's options, or the
+  `bermuda.calibration_*` actions described in [calibration.md](docs/calibration.md),
+  which fit them from a few measured spots). Bad distances make a bad position,
+  however many scanners you have.
 
 ### Entering scanner positions
 
@@ -224,10 +226,11 @@ recorder:
       - sensor.*_position
 ```
 
-Keeping a history of positions will be a separate, opt-in option that writes
-to its own file, not to the recorder. It is not in the options yet; it is
-planned for a later update. To measure how accurate the estimates are in your
-home, see [the marked-spot walkthrough](docs/trilateration-walkthrough.md).
+Keeping a history of positions is a separate, opt-in option: **Position
+history** in Bermuda's options. It is off by default, records only the devices
+you choose, and writes to its own SQLite file or to an InfluxDB server, never
+to the HA recorder. To measure how accurate the estimates are in your home,
+see [the marked-spot walkthrough](docs/trilateration-walkthrough.md).
 
 ## FAQ
 
