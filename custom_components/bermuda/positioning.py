@@ -154,16 +154,18 @@ def collect_ranges(
 
     Per TRILATERATION_PLAN.md section 3.3:
 
-    * one advert per scanner, from ``device.freshest_adverts_by_scanner``: not
-      older than TRILAT_MAX_AD_AGE, with a distance, and a smoothed advert
-      preferred over a fresher unsmoothed one (metadevices hold one advert per
-      source address per scanner);
     * only scanners that are anchors;
     * floor gate: only anchors on the floor of the device's Area winner
       (:func:`area_floor_id`), and none at all without an Area winner. When no
       anchor has a floor (a home without floors) every anchor is used;
     * the distance must be within the scanner's ``max_radius`` (or the global
       CONF_MAX_RADIUS), as for Area selection;
+    * one advert per scanner, from ``device.freshest_adverts_by_scanner``
+      among the adverts passing the filters above: not older than
+      TRILAT_MAX_AD_AGE, with a distance, and a smoothed advert preferred over
+      a fresher unsmoothed one (metadevices hold one advert per source address
+      per scanner). Filtering first means an out-of-radius smoothed advert
+      never hides a fresh in-radius one (plan section 3.3);
     * the weight is halved for USB/BlueZ scanners, and halved for an advert
       with fewer than TRILAT_MIN_HISTORY smoothed samples (no smoothed advert
       for that scanner was available);
@@ -174,26 +176,30 @@ def collect_ranges(
         return {}
     floor_id = area_floor_id(device)
     global_max_radius = options.get(CONF_MAX_RADIUS, DEFAULT_MAX_RADIUS)
+
+    def max_radius_of(anchor: Anchor) -> float:
+        return getattr(anchor.scanner, "max_radius", 0) or global_max_radius
+
+    def usable(advert: Any) -> bool:
+        anchor = anchors.get(advert.scanner_address)
+        return (
+            anchor is not None
+            and (not gated or anchor.floor_id == floor_id)
+            and advert.rssi_distance <= max_radius_of(anchor)
+        )
+
     ranges: dict[str, Obs] = {}
     for address, advert in device.freshest_adverts_by_scanner(
-        TRILAT_MAX_AD_AGE, nowstamp, min_history=TRILAT_MIN_HISTORY
+        TRILAT_MAX_AD_AGE, nowstamp, min_history=TRILAT_MIN_HISTORY, accept=usable
     ).items():
-        anchor = anchors.get(address)
-        if anchor is None:
-            continue
-        if gated and anchor.floor_id != floor_id:
-            continue
-        max_radius = getattr(anchor.scanner, "max_radius", 0) or global_max_radius
-        distance = advert.rssi_distance
-        if distance is None or distance > max_radius:
-            continue
+        anchor = anchors[address]
         weight = 1.0
         if not getattr(anchor.scanner, "is_remote_scanner", True):
             weight *= WEIGHT_LOCAL_SCANNER
         if len(advert.hist_distance_by_interval) < TRILAT_MIN_HISTORY:
             weight *= WEIGHT_SHORT_HISTORY
         age = min(max(nowstamp - advert.stamp, 0.0), TRILAT_MAX_AD_AGE)
-        ranges[address] = Obs(anchor.x, anchor.y, min(distance, max_radius), age, weight)
+        ranges[address] = Obs(anchor.x, anchor.y, advert.rssi_distance, age, weight)
     return ranges
 
 
