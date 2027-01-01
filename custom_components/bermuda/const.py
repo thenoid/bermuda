@@ -265,6 +265,9 @@ CONF_GEO_Y_DOWN, DEFAULT_GEO_Y_DOWN = "geo_y_down", geo.DEFAULT_Y_DOWN
 DOCS[CONF_GEO_Y_DOWN] = "True if y grows down the floorplan (image-style), False if it grows up."
 CONF_GEO_SCALE, DEFAULT_GEO_SCALE = "geo_scale", geo.DEFAULT_SCALE
 DOCS[CONF_GEO_SCALE] = "Metres per unit of the scanner positions (1 when they are in metres)."
+# Option keys that locate the home or describe its layout (the map anchor is the home's
+# GPS position). Masked in redacted dumps and diagnostics: redact_data() leaves numbers alone.
+LOCATION_OPTION_KEYS: Final = (CONF_GEO_LATITUDE, CONF_GEO_LONGITUDE, CONF_SCANNER_POSITIONS)
 
 # Defaults
 DEFAULT_NAME = DOMAIN

@@ -266,6 +266,8 @@ fix for 30 seconds) it has no coordinates and its state is `unknown`: it does
 simply stops being heard. As for the Position sensor, the recorder never stores
 its `latitude`, `longitude` or `gps_accuracy`, so the map card cannot draw a
 trail of past positions for it.
+The anchor is your home's GPS position, so Bermuda's diagnostics download and
+redacted `dump_devices` output mask it (and the scanner positions).
 
 > [!WARNING]
 > **Do not attach a Map position tracker to a Person** unless you understand
