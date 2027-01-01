@@ -390,7 +390,7 @@ class SqliteHistoryStore:
             return result
 
     def insert_samples(self, samples: Sequence[PositionSample], purge_before: float | None = None) -> int:
-        """Insert a batch; optionally purge samples older than ``purge_before`` afterwards. Returns rows purged."""
+        """Insert a batch and, if ``purge_before`` is given, delete samples older than it. Returns rows purged."""
         rows = [
             (
                 s.ts,
@@ -408,16 +408,23 @@ class SqliteHistoryStore:
             )
             for s in samples
         ]
-        self._write(
-            lambda conn: conn.executemany(
+
+        def txn(conn: sqlite3.Connection) -> int:
+            conn.executemany(
                 "INSERT INTO samples (ts, device_address, device_name, floor_id, area_id, x, y, accuracy,"
                 " method, status, anchors, ranges) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 rows,
             )
-        )
-        if purge_before is not None:
-            return self.purge(purge_before)
-        return 0
+            if purge_before is None:
+                return 0
+            return conn.execute("DELETE FROM samples WHERE ts < ?", (purge_before,)).rowcount
+
+        # Insert and purge share one transaction, so a failure never half-applies
+        # a batch (which the recorder would then write twice on retry).
+        deleted = self._write(txn)
+        if deleted:
+            self._vacuum()
+        return deleted
 
     def insert_marker(self, marker: Marker) -> None:
         row = (
@@ -452,10 +459,15 @@ class SqliteHistoryStore:
         """Delete samples older than ``before`` (epoch s) and return the space to the file system."""
         deleted = self._write(lambda conn: conn.execute("DELETE FROM samples WHERE ts < ?", (before,)).rowcount)
         if deleted:
-            with self._lock:
-                if self._conn is not None:
-                    self._conn.execute("PRAGMA incremental_vacuum")
+            self._vacuum()
         return deleted
+
+    def _vacuum(self) -> None:
+        """Best effort: hand freed pages back to the file system (auto_vacuum=INCREMENTAL)."""
+        with self._lock:
+            if self._conn is not None:
+                with contextlib.suppress(sqlite3.OperationalError):
+                    self._conn.execute("PRAGMA incremental_vacuum").fetchall()
 
     def close(self) -> None:
         with self._lock:
