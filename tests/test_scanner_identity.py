@@ -183,6 +183,89 @@ def test_merge_none_deletes_and_unknown_addresses_are_ignored():
     assert ids == {}
 
 
+@pytest.mark.parametrize(
+    ("stored", "unique_ids"),
+    [
+        # Current entry plus a legacy one under the pre-2025.3 WiFi MAC (no identities stored).
+        pytest.param({BLE: 8, WIFI: 3, OFFLINE: 2}, {}, id="legacy-wifi-key"),
+        # Current entry plus one under some older address, found by its stored unique_id.
+        pytest.param(
+            {BLE: 8, "de:ad:be:ef:00:01": 3, OFFLINE: 2},
+            {BLE: WIFI, "de:ad:be:ef:00:01": WIFI, OFFLINE: OFFLINE},
+            id="stored-unique-id",
+        ),
+        # Both, plus an un-normalised spelling of the current address.
+        pytest.param(
+            {BLE.upper(): 9, BLE: 8, WIFI: 3, "de:ad:be:ef:00:01": 1, OFFLINE: 2},
+            {"de:ad:be:ef:00:01": WIFI, OFFLINE: OFFLINE},
+            id="several-orphans",
+        ),
+    ],
+)
+def test_merge_delete_removes_orphans_so_nothing_resurrects(stored, unique_ids):
+    """Resolution picks one entry per scanner, so deleting only that one used to bring an orphan back."""
+    proxy = _proxy_after_esphome_2025_3()
+    merged, ids = merge_scanner_values(stored, {BLE: None}, [proxy], unique_ids=unique_ids)
+    assert merged == {OFFLINE: 2}
+    assert set(ids) <= {OFFLINE}
+    assert remap_to_current_scanners(merged, [proxy], unique_ids=ids) == {}
+
+
+def test_merge_delete_removes_orphans_in_the_positions_shape():
+    """Positions keep the unique_id in the value; an orphan found that way is removed too."""
+    proxy = _proxy_after_esphome_2025_3()
+    stored = {
+        BLE: {"x": 1.0, "y": 2.0, "unique_id": WIFI},
+        "de:ad:be:ef:00:01": {"x": 5.0, "y": 6.0, "unique_id": WIFI},
+        OFFLINE: {"x": 0.0, "y": 0.0, "unique_id": OFFLINE},
+    }
+    merged, _ids = merge_scanner_values(stored, {BLE: None}, [proxy])
+    assert merged == {OFFLINE: stored[OFFLINE]}
+    assert remap_to_current_scanners(merged, [proxy]) == {}
+
+
+def test_merge_update_removes_orphans():
+    proxy = _proxy_after_esphome_2025_3()
+    stored = {BLE: 8, WIFI: 3, "de:ad:be:ef:00:01": 1, OFFLINE: 2}
+    unique_ids = {BLE: WIFI, "de:ad:be:ef:00:01": WIFI, OFFLINE: OFFLINE}
+    merged, ids = merge_scanner_values(stored, {BLE: 5}, [proxy], unique_ids=unique_ids)
+    assert merged == {BLE: 5, OFFLINE: 2}
+    assert ids == {BLE: WIFI, OFFLINE: OFFLINE}
+    # ...so deleting it afterwards leaves nothing behind either.
+    merged, ids = merge_scanner_values(merged, {BLE: None}, [proxy], unique_ids=ids)
+    assert merged == {OFFLINE: 2}
+    assert ids == {OFFLINE: OFFLINE}
+
+
+def test_merge_keeps_an_entry_another_scanner_owns_by_address():
+    """An entry under another current scanner's address stays, even if it matches the edited one loosely."""
+    owner = _scanner(WIFI)
+    other = _scanner(OTHER, unique_id=OTHER, wifi=WIFI)  # lists WIFI as one of its identifiers
+    stored = {WIFI: 4, OTHER: 1}
+    merged, _ids = merge_scanner_values(stored, {OTHER: None}, [other, owner], unique_ids={})
+    assert merged == {WIFI: 4}
+    merged, _ids = merge_scanner_values(stored, {OTHER: 7}, [other, owner], unique_ids={})
+    assert merged == {WIFI: 4, OTHER: 7}
+    assert remap_to_current_scanners(merged, [other, owner], unique_ids={}) == {WIFI: 4, OTHER: 7}
+
+
+def test_merge_delete_leaves_nothing_the_resolver_could_hand_back():
+    """
+    An entry a better-matching scanner does not need can still resolve to the deleted scanner.
+
+    ``shared`` matches ``owner`` by unique_id and ``proxy`` only by identifier, but
+    ``owner`` already has an exact entry, so the resolver gives ``shared`` to the
+    proxy once the proxy's own entry is gone.
+    """
+    proxy = _proxy_after_esphome_2025_3()
+    owner = _scanner(OTHER, unique_id="0a:0a:0a:0a:0a:0a")
+    stored = {BLE: 8, OTHER: 1, WIFI: 3}
+    unique_ids = {WIFI: "0a:0a:0a:0a:0a:0a"}
+    merged, ids = merge_scanner_values(stored, {BLE: None}, [proxy, owner], unique_ids=unique_ids)
+    assert remap_to_current_scanners(merged, [proxy, owner], unique_ids=ids) == {OTHER: 1}
+    assert merged == {OTHER: 1}
+
+
 # --- coordinator and advert ---------------------------------------------------------------------
 
 
