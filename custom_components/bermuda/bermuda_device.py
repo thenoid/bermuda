@@ -146,6 +146,18 @@ class BermudaDevice:
         self.create_all_done: bool = False  # All platform entities are done and ready.
         self.last_seen: float = 0  # stamp from most recent scanner spotting. monotonic_time_coarse
         self.diag_area_switch: str | None = None  # saves output of AreaTests
+        # Estimated position (experimental trilateration, see positioning.py). Only ever
+        # plain floats/ints/strings, because to_dict() serialises vars(self).
+        self.position_x: float | None = None  # m, display-smoothed
+        self.position_y: float | None = None  # m, display-smoothed
+        self.position_accuracy: float | None = None  # m, unsmoothed
+        self.position_anchors: int | None = None  # ranges the last solve used
+        self.position_method: str | None = None  # "centroid", "lsq" or "none"
+        self.position_status: str | None = None  # trilateration.STATUS_* or "stale"
+        self.position_floor_id: str | None = None  # floor whose scanners were used
+        self.position_stamp: float | None = None  # monotonic stamp of the last solve
+        # The ranges behind the last solve: ((scanner address, distance m, age s), ...)
+        self.position_ranges: tuple[tuple[str, float, float], ...] = ()
         self.adverts: dict[
             tuple[str, str], BermudaAdvert
         ] = {}  # str will be a scanner address OR a deviceaddress__scanneraddress

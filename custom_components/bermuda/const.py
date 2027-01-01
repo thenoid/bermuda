@@ -199,6 +199,27 @@ DOCS[CONF_SMOOTHING_SAMPLES] = (
     " make for slower distance increases. 10 or 20 seems good."
 )
 
+# Trilateration (experimental, opt-in). See TRILATERATION_PLAN.md and positioning.py.
+CONF_TRILAT_ENABLED, DEFAULT_TRILAT_ENABLED = "trilat_enabled", False
+DOCS[CONF_TRILAT_ENABLED] = "Estimate an x/y position for tracked devices from placed scanners (experimental)."
+CONF_SCANNER_POSITIONS = "scanner_positions"
+# {scanner address: {"x": metres, "y": metres, "unique_id": scanner unique_id}}, in one
+# global frame for all floors. The unique_id lets a position follow its scanner after
+# the scanner's address changes, see scanner_identity.py.
+DOCS[CONF_SCANNER_POSITIONS] = "Per-scanner x/y coordinates in metres, keyed by scanner address."
+
+# Trilateration tuning. Module constants rather than options, to keep the support surface small.
+TRILAT_MAX_AD_AGE: Final = 6.0  # s. Must stay above the ~3 s synthetic age of USB/BlueZ stamps.
+TRILAT_MIN_ANCHORS: Final = 3  # fewer same-floor ranges than this gives no fix
+TRILAT_LSQ_MIN_ANCHORS: Final = 4  # least-squares refinement is only tried with at least this many
+TRILAT_MIN_HISTORY: Final = 3  # adverts with fewer smoothed samples than this are down-weighted
+TRILAT_SIGMA0_DB: Final = 6.0  # base RSSI noise for the least-squares weights
+TRILAT_EMA_ALPHA: Final = 0.35  # display smoothing of the published x/y
+TRILAT_EMA_RESET_AFTER: Final = 30.0  # s. Display smoothing restarts after a gap this long
+TRILAT_DEADBAND_M: Final = 0.5  # m. Minimum move for the position entity to publish
+TRILAT_STALE_AFTER: Final = float(DISTANCE_TIMEOUT)  # s without a fresh solve before status is "stale"
+TRILAT_STEP_WARN: Final = 0.05  # s. Warn if one cycle's position step takes longer than this
+
 # Defaults
 DEFAULT_NAME = DOMAIN
 

@@ -31,5 +31,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: Bermuda
         "irk_manager": coordinator.redact_data(coordinator.irk_manager.async_diagnostics_no_redactions()),
         "devices": await coordinator.service_dump_devices(call),
         "bt_manager": coordinator.redact_data(bt_diags),
+        # Counts only: coordinates are left out of the (always redacted) diagnostics.
+        "trilateration": coordinator.trilat_diagnostics(redact=True),
     }
     return data
