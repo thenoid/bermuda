@@ -36,10 +36,14 @@ This module solves those equations by weighted linear least squares:
   with Huber weights (residuals beyond ``1.345`` robust sigmas, estimated from
   the median absolute residual, are down-weighted), so a few such pairs do not
   drag ``n`` or the offsets;
-* **same floor only, by default.** A floor or ceiling adds a large, roughly
-  constant loss that the model does not have; cross-floor pairs would push
-  ``n`` up for everyone. Live positioning uses only same-floor scanners, so
-  that is also where accuracy matters;
+* **same floor only.** The layout has no heights, so the true distance of a
+  spot and a scanner on different floors is unknown (a spot right above a
+  scanner would count as 0.5 m away), and a floor or ceiling adds a large
+  loss the model does not have. Such a pair would put the floor's loss into
+  that scanner's offset and push ``n`` up for everyone, so cross-floor pairs
+  are never used (they are counted in ``excluded_other_floor``). Live
+  positioning uses only same-floor scanners too, so that is also where
+  accuracy matters;
 * **distances are floored at 0.5 m**, where the far-field model stops being
   meaningful anyway.
 
@@ -289,14 +293,15 @@ def select_pairs(
     points: Sequence[CapturePoint],
     placements: Mapping[str, Placement],
     *,
-    same_floor_only: bool = True,
     min_samples: int = DEFAULT_MIN_SAMPLES,
 ) -> PairSelection:
     """
     Turn capture points into pairs, one per (point, placed scanner) with enough samples.
 
-    With ``same_floor_only`` a pair is used only when the scanner's floor is the
-    point's floor (None matches None, for homes without floors).
+    A pair is used only when the scanner's floor is the point's floor (None
+    matches None, for homes without floors): there are no heights, so the
+    distance across floors is unknown. Cross-floor pairs are counted in
+    ``other_floor``.
     """
     pairs: list[Pair] = []
     other_floor = too_few = 0
@@ -310,7 +315,7 @@ def select_pairs(
             if placement is None:
                 unplaced.add(scanner)
                 continue
-            if same_floor_only and placement.floor_id != point.floor_id:
+            if placement.floor_id != point.floor_id:
                 other_floor += 1
                 continue
             if len(samples) < max(1, min_samples):
@@ -465,7 +470,6 @@ def fit(
     current_attenuation: float,
     current_offsets: Mapping[str, float] | None = None,
     fit_attenuation: bool = True,
-    same_floor_only: bool = True,
     min_samples: int = DEFAULT_MIN_SAMPLES,
     regularization: float = DEFAULT_REGULARIZATION,
     huber_k: float = HUBER_K,
@@ -477,20 +481,21 @@ def fit(
     the offsets in use now (missing scanners count as 0). With
     ``fit_attenuation=False``, ``n`` stays at ``current_attenuation`` and only
     the offsets are fitted (one spot is then enough). ``huber_k=math.inf``
-    gives plain least squares. Raises :class:`CalibrationError` when the data
+    gives plain least squares. Only same-floor (spot, scanner) pairs are used
+    (see :func:`select_pairs`); a warning says how many cross-floor pairs were
+    left out. Raises :class:`CalibrationError` when the data
     cannot support the fit.
     """
     if not points:
         raise CalibrationError(ERROR_NO_POINTS, "There are no capture points yet.")
     prior = {address: float(v) for address, v in (current_offsets or {}).items() if _finite(v) is not None}
-    selection = select_pairs(points, placements, same_floor_only=same_floor_only, min_samples=min_samples)
+    selection = select_pairs(points, placements, min_samples=min_samples)
     pairs = selection.pairs
     if not pairs:
         raise CalibrationError(
             ERROR_NO_PAIRS,
-            "None of the captures has enough samples from a placed scanner"
-            + (" on the same floor" if same_floor_only else "")
-            + ". Check that the scanners have positions and the capture floors are right.",
+            "None of the captures has enough samples from a placed scanner on the same floor. "
+            "Check that the scanners have positions and the capture floors are right.",
         )
     used_points = {p.point for p in pairs}
     if fit_attenuation:
@@ -505,6 +510,11 @@ def fit(
 
     n0 = float(current_attenuation)
     warnings: list[str] = []
+    if selection.other_floor:
+        warnings.append(
+            f"{selection.other_floor} pair(s) of a spot and a scanner on different floors were not used: "
+            "scanner positions have no height, so their distance (and the floor's loss) is unknown."
+        )
     n, offsets, iterations, converged = _irls(
         pairs, prior, n0, fit_n=fit_attenuation, regularization=regularization, huber_k=huber_k
     )
@@ -663,7 +673,6 @@ def calibrate(
     current_attenuation: float,
     current_offsets: Mapping[str, float] | None = None,
     fit_attenuation: bool = True,
-    same_floor_only: bool = True,
     min_samples: int = DEFAULT_MIN_SAMPLES,
     regularization: float = DEFAULT_REGULARIZATION,
     huber_k: float = HUBER_K,
@@ -686,7 +695,6 @@ def calibrate(
         "current_attenuation": current_attenuation,
         "current_offsets": current_offsets,
         "fit_attenuation": fit_attenuation,
-        "same_floor_only": same_floor_only,
         "min_samples": min_samples,
         "regularization": regularization,
         "huber_k": huber_k,

@@ -160,11 +160,6 @@ calibration_solve:
       default: false
       selector:
         boolean:
-    same_floor_only:
-      required: false
-      default: true
-      selector:
-        boolean:
     fit_attenuation:
       required: false
       default: true

@@ -204,13 +204,19 @@ well it works in practice.
 
 ### Options
 
-- `same_floor_only` (default on): only use scanners on the same floor as each
-  spot. Floors and ceilings weaken the signal far more than the same distance
-  of open air, and the distance model has no idea about floors; mixing them in
-  would make Bermuda think the signal fades faster everywhere. Bermuda's
-  position estimate only uses scanners on the device's own floor anyway.
 - `fit_attenuation` (default on): turn off to keep the current attenuation and
   only fit the offsets. One spot is then enough.
+
+Only scanners on the same floor as each spot are used, always. Scanner
+positions have no height, so Bermuda cannot tell how far a spot upstairs is
+from a scanner downstairs (one right below it would count as half a metre),
+and floors and ceilings weaken the signal far more than the same distance of
+open air. Such a pair would push that floor's loss into the scanner's offset,
+which then skews its same-floor distances too, and make Bermuda think the
+signal fades faster everywhere. Bermuda's position estimate only uses scanners
+on the device's own floor anyway. The result counts the pairs left out this
+way under `excluded_pairs.other_floor`, with a warning. (Earlier builds had a
+`same_floor_only` option to turn this off; it is gone.)
 
 ### Starting over
 

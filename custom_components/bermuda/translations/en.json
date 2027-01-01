@@ -319,15 +319,11 @@
     },
     "calibration_solve": {
       "name": "Calibration: solve",
-      "description": "Fits the attenuation and the per-scanner RSSI offsets to the stored spots, and returns them with per-scanner statistics and the predicted position error before and after. With Apply, saves them to Bermuda's options (which reloads Bermuda). Needs an administrator (or an automation or script).",
+      "description": "Fits the attenuation and the per-scanner RSSI offsets to the stored spots (using only scanners on each spot's floor), and returns them with per-scanner statistics and the predicted position error before and after. With Apply, saves them to Bermuda's options (which reloads Bermuda). Needs an administrator (or an automation or script).",
       "fields": {
         "apply": {
           "name": "Apply",
           "description": "Save the proposed attenuation and offsets. Scanners without data keep their current offsets."
-        },
-        "same_floor_only": {
-          "name": "Same floor only",
-          "description": "Use only scanners on the same floor as each spot. Recommended: floors and ceilings weaken the signal in a way the model does not describe."
         },
         "fit_attenuation": {
           "name": "Fit attenuation",

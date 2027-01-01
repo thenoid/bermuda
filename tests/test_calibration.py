@@ -177,7 +177,8 @@ def test_scanners_without_data_keep_their_offsets_and_are_reported():
     assert report.fit.without_data == (silent,)
 
 
-def test_same_floor_only_keeps_floor_loss_out_of_the_attenuation():
+def test_cross_floor_pairs_are_never_used():
+    """Without heights the distance across floors is unknown, so cross-floor pairs are always left out."""
     rng = random.Random(13)
     ground = _layout(rng, count=8, floor="ground")
     upstairs = _layout(rng, count=8, floor="upstairs", prefix="ab")
@@ -187,17 +188,34 @@ def test_same_floor_only_keeps_floor_loss_out_of_the_attenuation():
     points = _spots(rng, placements, truth, count=8, floor="ground", floor_loss=15.0)
     points += _spots(rng, placements, truth, count=8, floor="upstairs", floor_loss=15.0)
 
-    same = cal.fit(points, placements, current_attenuation=3.0)
-    mixed = cal.fit(points, placements, current_attenuation=3.0, same_floor_only=False)
+    result = cal.fit(points, placements, current_attenuation=3.0)
+    assert result.attenuation == pytest.approx(TRUE_N, abs=0.2)
+    assert result.excluded_other_floor == 16 * 8
+    assert result.pairs == 16 * 8
+    assert any("different floors were not used" in w and "128" in w for w in result.warnings)
+    # Exactly the fit of the same-floor data alone: the cross-floor samples change nothing.
+    same_only = [
+        cal.CapturePoint(
+            p.x, p.y, p.floor_id, p.ref_power, {a: v for a, v in p.rssi.items() if placements[a].floor_id == p.floor_id}
+        )
+        for p in points
+    ]
+    alone = cal.fit(same_only, placements, current_attenuation=3.0)
+    assert alone.excluded_other_floor == 0
+    assert not any("different floors" in w for w in alone.warnings)
+    assert (result.attenuation, result.offsets) == (alone.attenuation, alone.offsets)
+    # The option to mix floors in is gone.
+    with pytest.raises(TypeError):
+        cal.fit(points, placements, current_attenuation=3.0, same_floor_only=False)  # type: ignore[call-arg]
 
-    assert same.attenuation == pytest.approx(TRUE_N, abs=0.2)
-    assert same.excluded_other_floor == 16 * 8
-    assert same.pairs == 16 * 8
-    assert mixed.excluded_other_floor == 0
-    # The floor loss, which the model does not have, is partly read as a steeper fall-off.
-    assert mixed.attenuation > TRUE_N + 0.2
-    assert mixed.attenuation - TRUE_N > 2 * abs(same.attenuation - TRUE_N)
-    assert mixed.residual_rms_db > same.residual_rms_db
+
+def test_a_spot_right_above_a_scanner_is_not_a_half_metre_pair():
+    """The review's probe: a spot directly above a basement scanner used to count as 0.5 m away."""
+    placements = {"aa:01": cal.Placement(5.0, 5.0, "basement"), "aa:02": cal.Placement(1.0, 5.0, "first")}
+    point = cal.CapturePoint(5.0, 5.0, "first", REF_POWER, {"aa:01": [-80.0] * 5, "aa:02": [-65.0] * 5})
+    selection = cal.select_pairs([point], placements)
+    assert [p.scanner for p in selection.pairs] == ["aa:02"]
+    assert selection.other_floor == 1
 
 
 def test_floorless_homes_match_none_to_none():

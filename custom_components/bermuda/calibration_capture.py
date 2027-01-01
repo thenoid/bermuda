@@ -106,7 +106,6 @@ ATTR_DURATION = "duration_s"
 ATTR_LABEL = "label"
 ATTR_WAIT = "wait"
 ATTR_APPLY = "apply"
-ATTR_SAME_FLOOR_ONLY = "same_floor_only"
 ATTR_FIT_ATTENUATION = "fit_attenuation"
 ATTR_CAPTURE_ID = "capture_id"
 
@@ -174,7 +173,6 @@ CAPTURE_SCHEMA = vol.Schema(
 SOLVE_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_APPLY, default=False): cv.boolean,
-        vol.Optional(ATTR_SAME_FLOOR_ONLY, default=True): cv.boolean,
         vol.Optional(ATTR_FIT_ATTENUATION, default=True): cv.boolean,
     }
 )
@@ -680,7 +678,6 @@ class CalibrationManager:
             "current_attenuation": current_attenuation,
             "current_offsets": current_offsets,
             "fit_attenuation": call.data[ATTR_FIT_ATTENUATION],
-            "same_floor_only": call.data[ATTR_SAME_FLOOR_ONLY],
             "max_radius": float(options.get(CONF_MAX_RADIUS, DEFAULT_MAX_RADIUS)),
             "v_max": float(options.get(CONF_MAX_VELOCITY, DEFAULT_MAX_VELOCITY)),
         }
