@@ -26,6 +26,7 @@ from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
 from custom_components.bermuda.const import (
     CONF_GEO_ENABLED,
     CONF_GEO_LATITUDE,
+    CONF_ROOM_POLYGONS,
     CONF_GEO_LONGITUDE,
     CONF_GEO_ROTATION,
     CONF_GEO_SCALE,
@@ -238,10 +239,11 @@ async def test_diagnostics_and_redacted_dump_never_show_the_anchor(hass: HomeAss
         CONF_GEO_LATITUDE: lat,
         CONF_GEO_LONGITUDE: lon,
         CONF_SCANNER_POSITIONS: {"aa:bb:cc:dd:ee:ff": {"x": scanner_x, "y": 6.789}},
+        CONF_ROOM_POLYGONS: {"kitchen": {"floor_id": "ground", "points": [[0, 0], [4.321, 0], [4.321, 3.5]]}},
     }
     coordinator = await _setup_coordinator(hass, options)
     coordinator._get_or_create_device("11:22:33:44:55:66").create_sensor = True
-    secrets = (str(lat), str(lon), str(scanner_x))
+    secrets = (str(lat), str(lon), str(scanner_x), "4.321")
 
     diagnostics = await async_get_config_entry_diagnostics(hass, hass.config_entries.async_get_entry("test"))
     text = json.dumps(diagnostics, default=str)
@@ -257,6 +259,7 @@ async def test_diagnostics_and_redacted_dump_never_show_the_anchor(hass: HomeAss
     redacted_options = next(iter(redacted.values()))["options"]
     assert redacted_options[CONF_GEO_LATITUDE] == history_wiring.MASKED
     assert redacted_options[CONF_SCANNER_POSITIONS] == history_wiring.MASKED
+    assert redacted_options[CONF_ROOM_POLYGONS] == history_wiring.MASKED
     assert redacted_options[CONF_GEO_ENABLED] is True  # the rest of the options stay
     assert not [secret for secret in secrets if secret in json.dumps(redacted, default=str)]
     # The shared options themselves are untouched, and an unredacted (admin) dump still has them.
