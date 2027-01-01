@@ -54,17 +54,33 @@ after a big change (new scanners, moved scanners, new calibration).
 
 ## Step 2: turn on position history
 
-In Bermuda's options, set **Position history** to **SQLite file**. Bermuda
-then writes the position of every tracked device, plus the raw distance to
-each scanner, to:
+In Bermuda's options, set **Position history** to **SQLite file**, and
+choose **only the devices you will test** (your phone, your watch). Bermuda
+then writes the position of those devices, plus the raw distance to each
+scanner, to:
 
 ```
 <your HA config folder>/bermuda/position_history.sqlite
 ```
 
-Old rows are deleted automatically after 14 days. The file can grow to a few
-hundred MB with many tracked devices, so turn history off again when you are
-done if you don't need it.
+**How big it gets.** Each device adds roughly:
+
+| The device...                  | 12 scanners in range | 36 scanners in range |
+|--------------------------------|----------------------|----------------------|
+| sits still (one row per 30 s)  | about 2 MB per day   | about 6 MB per day   |
+| keeps moving (one row per 2 s) | about 30 MB per day  | about 90 MB per day  |
+
+A couple of test devices for a week is well under 1 GB. Recording **every**
+device is a different story: 200 devices can add several GB per day, so
+don't do that.
+
+Two safety limits keep the file in check:
+
+- rows older than **7 days** are deleted automatically;
+- if the file reaches **1 GB**, the oldest rows are deleted to make room (you
+  will see a warning in the HA log). Your markers are never deleted.
+
+Turn history off again when you are done if you don't need it.
 
 ## Step 3: walk the spots
 
@@ -94,8 +110,15 @@ For each spot:
 
 Between spots you can record a marker with just a label, such as
 `label: walking`, and no position or area. That tells the script "I was
-moving here, don't score this". If you forget, it is fine: a marker without
-a duration simply lasts until you record the next one.
+moving here, don't score this".
+
+A marker without a `duration` lasts until you record the next one, but
+**never longer than 5 minutes** (so one forgotten marker can't count hours
+of you being elsewhere). Two habits keep the results clean:
+
+- give every spot a `duration`; or
+- when you finish the last spot, record one more `label: walking` (or
+  `label: done`) marker with no position.
 
 **Tip:** make a Home Assistant script for each spot (one tap each in the app),
 so you don't have to type numbers while walking around.
@@ -158,6 +181,10 @@ Useful options:
 - `--csv summary.csv` saves the table; `--samples-csv samples.csv` saves
   every scored update (handy for a spreadsheet).
 - `--settle 20` ignores the first 20 s at each spot instead of 10 s.
+- `--max-open 600` lets a marker without a duration last up to 10 minutes
+  instead of 5 (`--max-open 0` removes the limit). If the script prints
+  "cut off after 300 s", a marker had no duration and no next marker close
+  behind it; check that this is what you meant.
 - `--quiet-markers` shows only the per-method and overall rows.
 
 **What good looks like** (a rough guide for a home with 3 or more scanners
@@ -182,12 +209,19 @@ This adds two sets of rows:
   can't be used (fewer than 4 scanners, or no improvement) it falls back to
   the centroid, which shows up as `method: centroid` rows inside `replay-lsq`.
 
+Replayed rows show `-` under "room ok" and "floor ok". A replay only
+recalculates the dot; it does not recalculate Bermuda's Area, so room
+correctness is only meaningful for the `recorded` rows.
+
 Replay options:
 
 - `--n-att 2.5` tries a different attenuation (how fast signal fades with
   distance; Bermuda's default is 3).
 - `--sigma0`, `--min-anchors`, `--v-max` tune the solver further.
 - `--no-floor-gate` also uses scanners on other floors.
+- `--range hist` (or `--range both`) recalculates from a second, smoother
+  distance estimate per scanner, if your Bermuda version records it. The
+  rows are named `replay-centroid-hist` and `replay-lsq-hist`.
 - `--smooth` applies the same display smoothing Bermuda uses.
 - `--layout scanners.json` uses different scanner positions than the ones
   stored in the file, e.g. to test whether a scanner was entered in the
