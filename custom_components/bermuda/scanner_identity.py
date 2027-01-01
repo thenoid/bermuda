@@ -250,7 +250,11 @@ def remap_to_current_scanners(
 
 
 def _claimed_by(
-    key: Any, value: Any, cur: _Current, current: list[_Current], unique_ids: Mapping[str, Any] | None
+    key: Any,
+    value: Any,
+    cur: _Current,
+    current: list[_Current],
+    unique_ids: Mapping[str, Any] | None,
 ) -> bool:
     """
     Whether a stored entry could belong to ``cur``, now or once better entries are gone.
@@ -268,6 +272,57 @@ def _claimed_by(
         if other[0] != cur[0] and (m := _match_method(identity, other)) is not None and _MATCH_RANK[m] < rank:
             return False
     return True
+
+
+def _owned_by_others(
+    stored: Mapping[str, Any],
+    scanners: list[Any],
+    cur: _Current,
+    unique_ids: Mapping[str, Any] | None,
+) -> dict[str, ScannerMatch]:
+    """
+    The entries ``cur`` matches that resolve to another scanner, and that editing ``cur`` must leave alone.
+
+    That is every such entry unless ``cur`` matches it by a strictly better
+    rule (then it is ``cur``'s stale entry, which the other scanner only got
+    because ``cur`` had a better one). Two scanners can match one entry by the
+    same rule, so ``_claimed_by`` alone would take a tied entry from the
+    scanner it resolves to. Entries ``cur`` does not match are never touched.
+    """
+    owned = {}
+    for key, match in resolve_scanner_entries(stored, scanners, unique_ids=unique_ids).items():
+        if match.address == cur[0] or (identity := _entry_identity(key, stored[key], unique_ids)) is None:
+            continue
+        if (method := _match_method(identity, cur)) is not None and _MATCH_RANK[method] >= _MATCH_RANK[match.method]:
+            owned[key] = match
+    return owned
+
+
+def _drop_entries_of(
+    stored: dict[str, Any],
+    merged_ids: dict[str, str],
+    cur: _Current,
+    *,
+    current: list[_Current],
+    scanners: list[Any],
+    unique_ids: Mapping[str, Any] | None,
+    keep: set[str],
+) -> None:
+    """Remove, in place, every entry ``cur`` could claim or that resolves to it, except those in ``keep``."""
+    # Repeat until nothing resolves to this scanner: removing its best entry
+    # can let the resolver hand it an entry it could only claim because a
+    # better-matching scanner already had one.
+    while True:
+        resolved = resolve_scanner_entries(stored, scanners, unique_ids=unique_ids)
+        doomed = {
+            *(key for key, val in stored.items() if _claimed_by(key, val, cur, current, unique_ids)),
+            *(key for key, match in resolved.items() if match.address == cur[0]),
+        } - keep
+        if not doomed:
+            return
+        for key in doomed:
+            stored.pop(key)
+            merged_ids.pop(key, None)
 
 
 def merge_scanner_values(
@@ -298,9 +353,18 @@ def merge_scanner_values(
           it by any rule (current address in any spelling, stored unique_id,
           BLE/WiFi MAC, or stored address as identity) is removed, unless
           another current scanner matches that entry by a strictly better
-          rule. Resolution picks only one entry per scanner, so a stale
-          entry under an old address would otherwise be left behind, and
-          come back as the scanner's value once the newer entry is deleted;
+          rule, or the entry resolved to another scanner before the edit
+          (two scanners can match one entry by the same rule) and the edited
+          scanner does not match it by a strictly better rule. Resolution
+          picks only one entry per scanner, so a stale entry under an old
+          address would otherwise be left behind, and come back as the
+          scanner's value once the newer entry is deleted;
+        - an entry kept that way normally keeps its key too. If the edit
+          would make it resolve elsewhere (the resolver is greedy, so once
+          the edited scanner's own entries are gone it can be handed a tied
+          entry), it is re-keyed under the current address of the scanner
+          it resolved to, with that scanner's value unchanged, so every
+          other current scanner resolves to the same value as before;
         - an updated scanner's value is then stored under its current
           address, so the setting is re-keyed rather than duplicated;
         - ``merged_unique_ids`` is ``unique_ids`` (or empty) with the same
@@ -323,23 +387,37 @@ def merge_scanner_values(
         address = normalise_address(raw_address)
         if address is None or (cur := by_address.get(address)) is None:
             continue
-        # Repeat until nothing resolves to this scanner: removing its best
-        # entry can let the resolver hand it an entry it could only claim
-        # because a better-matching scanner already had one.
-        while doomed := {
-            *(key for key, val in stored.items() if _claimed_by(key, val, cur, current, lookup_ids)),
-            *(
-                key
-                for key, match in resolve_scanner_entries(stored, scanners, unique_ids=lookup_ids).items()
-                if match.address == address
-            ),
-        }:
-            for key in doomed:
-                stored.pop(key)
-                merged_ids.pop(key, None)
-        if value is None:
-            continue
-        stored[address] = value
-        if (uid := scanner_unique_id(cur[1])) is not None:
-            merged_ids[address] = uid
+        others = _owned_by_others(stored, scanners, cur, lookup_ids)
+        keep_own = False
+        while True:
+            # On a second pass, this scanner's new value is already in place.
+            keep = set(others) | ({address} if keep_own else set())
+            _drop_entries_of(
+                stored, merged_ids, cur, current=current, scanners=scanners, unique_ids=lookup_ids, keep=keep
+            )
+            if value is not None:
+                stored[address] = value
+                if (uid := scanner_unique_id(cur[1])) is not None:
+                    merged_ids[address] = uid
+            # The greedy resolver can hand another scanner's entry to this one
+            # once this one's own entries are gone (say, after a delete, an
+            # entry both match by the same rule). Re-key such an entry under
+            # its owner's address, where nothing else can take it, and check
+            # again.
+            resolved = resolve_scanner_entries(stored, scanners, unique_ids=lookup_ids)
+            moved = False
+            for key, match in list(others.items()):
+                if ((now := resolved.get(key)) is not None and now.address == match.address) or (
+                    match.address in stored
+                ):
+                    continue
+                stored[match.address] = stored.pop(key)
+                uid = merged_ids.pop(key, None) or scanner_unique_id(match.scanner)
+                if uid is not None:
+                    merged_ids[match.address] = uid
+                del others[key]
+                moved = True
+            if not moved:
+                break
+            keep_own = value is not None
     return stored, merged_ids

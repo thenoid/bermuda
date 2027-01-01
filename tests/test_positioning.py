@@ -145,6 +145,28 @@ def test_rotated_address_prefers_smoothed_advert_and_downweights_otherwise():
     assert ranges[scanners[1].address].weight_mult == positioning.WEIGHT_SHORT_HISTORY
 
 
+@pytest.mark.parametrize("per_scanner_cap", [False, True])
+def test_rotation_guard_filters_by_radius_before_choosing(per_scanner_cap):
+    """
+    A settled advert beyond max_radius used to win the rotation guard and then be
+    dropped, losing the scanner although a fresh in-radius advert was there.
+    """
+    scanners, anchors = _corner_setup()
+    options = OPTIONS
+    if per_scanner_cap:
+        scanners[0].max_radius = 6.0
+        settled_distance = 7.0
+    else:
+        settled_distance = OPTIONS[CONF_MAX_RADIUS] + 5.0
+    settled = _advert(scanners[0], settled_distance, stamp=NOW - 2, history=5, source="old_mac")
+    rotated = _advert(scanners[0], 4.0, stamp=NOW - 0.5, history=1, source="new_mac")
+    others = [_advert(s, 5.0) for s in scanners[1:]]
+    ranges = positioning.collect_ranges(_device([settled, rotated, *others], scanners[0]), anchors, NOW, options)
+    assert set(ranges) == set(CORNERS)
+    assert ranges[scanners[0].address].d == 4.0
+    assert ranges[scanners[0].address].weight_mult == positioning.WEIGHT_SHORT_HISTORY
+
+
 def test_other_floor_anchors_are_excluded():
     scanners, anchors = _corner_setup()
     upstairs = _scanner("aa:00:00:00:00:05", floor_id="upstairs")

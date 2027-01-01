@@ -716,7 +716,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             self._refresh_areas_by_min_distance()
 
             # Estimated positions read the area result (for the floor gate), never the reverse.
-            if self.options.get(CONF_TRILAT_ENABLED) and self._trilat_anchors:
+            if self.options.get(CONF_TRILAT_ENABLED):
                 self._refresh_positions(nowstamp)
 
             # We might need to freshen deliberately on first start if no new scanners
@@ -1431,11 +1431,13 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         """
         Estimate x/y for tracked devices from their ranges to placed scanners.
 
-        Runs after area selection, and only when trilateration is enabled and at
-        least one scanner is placed. A device is solved only if it has an advert
+        Runs after area selection, whenever trilateration is enabled. A device
+        is solved only if at least one scanner is placed and it has an advert
         newer than at its last solve; otherwise its previous fix ages, and after
-        TRILAT_STALE_AFTER seconds its status becomes "stale". The step is timed,
-        with a (rate-limited) warning if it overruns TRILAT_STEP_WARN.
+        TRILAT_STALE_AFTER seconds its status becomes "stale" (so fixes also go
+        stale when every placed scanner disappears). A device that stops being
+        tracked has its position cleared. The step is timed, with a
+        (rate-limited) warning if it overruns TRILAT_STEP_WARN.
         """
         started = time.perf_counter()
         anchors = self._trilat_anchors
@@ -1448,8 +1450,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             state = state_by_device.get(address)
             if state is None:
                 state = state_by_device[address] = positioning.TrilatState()
-            newest = positioning.newest_advert_stamp(device)
-            if newest > state.advert_stamp:
+            if anchors and (newest := positioning.newest_advert_stamp(device)) > state.advert_stamp:
                 state.advert_stamp = newest
                 positioning.solve_device(device, anchors, nowstamp, self.options, state)
                 solved += 1
@@ -1460,10 +1461,14 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             ):
                 device.position_status = positioning.STATUS_STALE
         if len(state_by_device) > tracked:
-            # Forget devices that were pruned or are no longer tracked.
+            # Forget devices that were pruned, and clear those no longer tracked, so
+            # status_histogram and dump_devices do not show a frozen fix.
             for address in list(state_by_device):
-                if (device := self.devices.get(address)) is None or not device.create_sensor:
+                device = self.devices.get(address)
+                if device is None or not device.create_sensor:
                     del state_by_device[address]
+                    if device is not None:
+                        positioning.clear_fix(device)
         elapsed = time.perf_counter() - started
         self.trilat_last_step_duration = elapsed
         if elapsed > TRILAT_STEP_WARN:

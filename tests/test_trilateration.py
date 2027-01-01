@@ -393,7 +393,8 @@ def test_not_converged_falls_back_to_centroid(monkeypatch):
     monkeypatch.setattr(tri, "LM_MAX_ITER", 1)
     fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
     cen = tri.solve(obs, n_att=N_ATT, v_max=V_MAX)
-    assert (fix.method, fix.status, fix.iterations) == (tri.METHOD_CENTROID, tri.STATUS_NOT_CONVERGED, 1)
+    # One capped run from the centroid, then one capped retry from the ring.
+    assert (fix.method, fix.status, fix.iterations) == (tri.METHOD_CENTROID, tri.STATUS_NOT_CONVERGED, 2)
     assert (fix.x, fix.y, fix.accuracy) == (cen.x, cen.y, cen.accuracy)
 
 
@@ -473,6 +474,237 @@ def test_solve_never_raises(monkeypatch):
     monkeypatch.setattr(tri, "weighted_centroid", boom)
     fix = tri.solve(_obs(CORNERS, 3.0, 3.0), n_att=N_ATT, v_max=V_MAX, use_lsq=True)
     assert fix == Fix(None, None, None, 4, tri.METHOD_NONE, tri.STATUS_INSUFFICIENT)
+
+
+@pytest.mark.parametrize(
+    "prev",
+    [
+        (None, None),
+        (1.0, None),
+        ("a", "b"),
+        (1.0,),
+        (1.0, 2.0, 3.0),
+        (True, False),
+        object(),
+        5.0,
+        Fix(math.inf, 1.0, None, 0, tri.METHOD_NONE, tri.STATUS_INSUFFICIENT),
+    ],
+)
+def test_bad_warm_start_is_ignored(prev):
+    """A malformed prev used to raise TypeError, or throw the fix away; it is just no warm start."""
+    obs = _obs(CORNERS, 5.0, 6.0)
+    cold = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert tri._prev_xy(prev) is None
+    assert tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True, prev=prev) == cold
+
+
+def test_prev_xy_accepts_numbers():
+    assert tri._prev_xy((1, 2)) == (1.0, 2.0)
+    assert tri._prev_xy([1.5, "2.5"]) == (1.5, 2.5)
+    assert tri._prev_xy(Fix(3.0, 4.0, 1.0, 4, tri.METHOD_LSQ, tri.STATUS_OK)) == (3.0, 4.0)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        Obs(None, 0.0, 1.0, 0.0),  # type: ignore[arg-type]
+        Obs(0.0, None, 1.0, 0.0),  # type: ignore[arg-type]
+        Obs(0.0, 0.0, None, 0.0),  # type: ignore[arg-type]
+        Obs(0.0, 0.0, 1.0, None),  # type: ignore[arg-type]
+        Obs(0.0, 0.0, 1.0, 0.0, None),  # type: ignore[arg-type]
+        Obs("1", 0.0, 1.0, 0.0),  # type: ignore[arg-type]
+        Obs(10**400, 0.0, 1.0, 0.0),
+        None,
+        (1.0, 2.0, 3.0, 0.0),
+    ],
+)
+def test_malformed_observations_are_dropped(bad):
+    """An Obs holding None (or not an Obs at all) used to raise TypeError from the up-front filter."""
+    good = _obs(CORNERS, 4.0, 4.0)
+    for use_lsq in (False, True):
+        assert tri.solve([*good, bad], n_att=N_ATT, v_max=V_MAX, use_lsq=use_lsq) == tri.solve(
+            good, n_att=N_ATT, v_max=V_MAX, use_lsq=use_lsq
+        )
+    assert tri.solve([*good[:2], bad], n_att=N_ATT, v_max=V_MAX).status == tri.STATUS_INSUFFICIENT
+
+
+@pytest.mark.parametrize("obs", [None, 5, iter([])])
+def test_observations_that_are_not_a_list(obs):
+    assert tri.solve(obs, n_att=N_ATT, v_max=V_MAX) == Fix(
+        None, None, None, 0, tri.METHOD_NONE, tri.STATUS_INSUFFICIENT
+    )
+
+
+@pytest.mark.parametrize("error", [OverflowError, ValueError, TypeError, ZeroDivisionError])
+def test_lm_stage_error_keeps_the_centroid(monkeypatch, error):
+    """An error while refining used to throw the valid centroid away as insufficient_anchors."""
+    obs = _obs(CORNERS, 3.0, 4.0)
+    cen = tri.solve(obs, n_att=N_ATT, v_max=V_MAX)
+
+    def boom(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(tri, "_lm_run", boom)
+    fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert fix == Fix(cen.x, cen.y, cen.accuracy, 4, tri.METHOD_CENTROID, tri.STATUS_NOT_CONVERGED)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"n_att": None},
+        {"n_att": "3"},
+        {"sigma0": None},
+    ],
+)
+def test_bad_lm_parameters_keep_the_centroid(kwargs):
+    obs = _obs(CORNERS, 3.0, 4.0)
+    cen = tri.solve(obs, n_att=N_ATT, v_max=V_MAX)
+    fix = tri.solve(obs, **({"n_att": N_ATT, "v_max": V_MAX, "use_lsq": True} | kwargs))
+    assert (fix.x, fix.y, fix.accuracy, fix.method) == (cen.x, cen.y, cen.accuracy, tri.METHOD_CENTROID)
+    assert fix.status == tri.STATUS_NOT_CONVERGED
+
+
+@pytest.mark.parametrize("kwargs", [{"v_max": None}, {"min_anchors": None}])
+def test_bad_centroid_parameters_give_no_fix(kwargs):
+    fix = tri.solve(_obs(CORNERS, 3.0, 4.0), **({"n_att": N_ATT, "v_max": V_MAX, "use_lsq": True} | kwargs))
+    assert fix == Fix(None, None, None, 4, tri.METHOD_NONE, tri.STATUS_INSUFFICIENT)
+
+
+# --- LM starts ------------------------------------------------------------------------------
+
+
+def _spy_lm_runs(monkeypatch):
+    runs = []
+    real = tri._lm_run
+
+    def spy(model, x0, max_iter):
+        res = real(model, x0, max_iter)
+        runs.append((x0, res))
+        return res
+
+    monkeypatch.setattr(tri, "_lm_run", spy)
+    return runs
+
+
+def test_no_ring_start_when_the_first_run_converges(monkeypatch):
+    """Ring starts slightly worsened noisy accuracy; they are only a retry."""
+    runs = _spy_lm_runs(monkeypatch)
+    truth = (11.6, 9.5)  # near an anchor, where a ring start would have cost less than the centroid
+    obs = _obs(CORNERS, *truth)
+    fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    cx, cy, _ = tri.weighted_centroid(obs, V_MAX)
+    assert [x0 for x0, _res in runs] == [(cx, cy)]
+    assert fix.iterations == runs[0][1].iterations
+    assert math.hypot(fix.x - truth[0], fix.y - truth[1]) < 0.05
+
+
+def test_grid_noise_regression_bars():
+    """
+    sigma = 6 dB on the 12-anchor grid, seeds 0-5. Starting every solve from the
+    cheapest ring point (rather than only retrying from it) measured mean 1.526 m,
+    p90 2.883 m here; starting from the centroid gives 1.490 m and 2.768 m.
+    """
+    errors = []
+    for seed in range(6):
+        rng = random.Random(seed)
+        for _ in range(300):
+            px, py = rng.uniform(0, 18), rng.uniform(0, 10)
+            fix = tri.solve(_noisy_obs(rng, GRID_12, px, py), n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+            errors.append(math.hypot(fix.x - px, fix.y - py))
+    assert statistics.mean(errors) <= 1.51
+    assert _p(errors, 0.9) <= 2.83
+
+
+def test_ring_start_is_the_retry_when_the_first_run_does_not_converge(monkeypatch):
+    """Just outside a corner, LM from the centroid crawls round the near anchor's ring; the ring start gets there."""
+    runs = _spy_lm_runs(monkeypatch)
+    truth = (12.37, 10.21)
+    fix = tri.solve(_obs(CORNERS, *truth), n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert len(runs) == 2
+    (_, first), (ring_x0, retry) = runs
+    assert not first.converged
+    assert retry.converged
+    assert math.hypot(ring_x0[0] - 12.0, ring_x0[1] - 10.0) == pytest.approx(math.hypot(0.37, 0.21))
+    assert (fix.method, fix.status, fix.iterations) == (
+        tri.METHOD_LSQ,
+        tri.STATUS_OK,
+        first.iterations + retry.iterations,
+    )
+    assert math.hypot(fix.x - truth[0], fix.y - truth[1]) < 0.05
+
+
+def test_a_converged_run_is_never_at_a_saddle(monkeypatch):
+    """
+    LM reports convergence only where the true Hessian has no negative
+    curvature, so a converged run needs no saddle check and no ring retry.
+    """
+    anchors = [*CORNERS, (6.0, 0.0), (6.0, 10.0)]
+    obs = _obs(anchors, 6.0, 5.0, scale=[2.5, 0.4, 2.5, 0.4, 1.0, 1.0])
+    model = tri._LogModel(obs, N_ATT, tri.SIGMA0_DB, V_MAX)
+    assert tri._sym2_eig(*model.hessian(6.0, 5.0))[0] < 0  # (6, 5) is a saddle
+    runs = _spy_lm_runs(monkeypatch)
+    fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert len(runs) == 1  # started at the saddle (the centroid), and not retried
+    assert runs[0][0] == pytest.approx((6.0, 5.0))
+    res = runs[0][1]
+    assert res.converged
+    assert tri._sym2_eig(*model.hessian(res.x, res.y))[0] >= 0
+    assert (fix.method, fix.iterations) == (tri.METHOD_LSQ, res.iterations)
+
+    # The same holds for every converged run over noisy solves.
+    real = tri._lm_run
+    curvature = []
+
+    def spy(model, x0, max_iter):
+        res = real(model, x0, max_iter)
+        if res.converged:
+            curvature.append(tri._sym2_eig(*model.hessian(res.x, res.y))[0])
+        return res
+
+    monkeypatch.setattr(tri, "_lm_run", spy)
+    rng = random.Random(0)
+    for layout in (CORNERS, GRID_12):
+        for _ in range(100):
+            noisy = _noisy_obs(rng, layout, rng.uniform(0, 18), rng.uniform(0, 10))
+            tri.solve(noisy, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert len(curvature) > 150
+    assert all(lo >= 0 for lo in curvature)
+
+
+# --- saddle escape directions ---------------------------------------------------------------
+
+
+def test_escape_saddle_along_either_axis():
+    """
+    The symmetric saddle and its mirror image (x and y swapped) take the two
+    eigenvector formulas; each escape is the other's mirror image.
+    """
+    anchors = [*CORNERS, (6.0, 0.0), (6.0, 10.0)]
+    scale = [2.5, 0.4, 2.5, 0.4, 1.0, 1.0]
+    model = tri._LogModel(_obs(anchors, 6.0, 5.0, scale=scale), N_ATT, tri.SIGMA0_DB, V_MAX)
+    mirrored = tri._LogModel(_obs([(y, x) for x, y in anchors], 5.0, 6.0, scale=scale), N_ATT, tri.SIGMA0_DB, V_MAX)
+    ha, _hb, hc = model.hessian(6.0, 5.0)
+    assert ha < hc  # so the two layouts take different branches
+    escape = model.escape_saddle(6.0, 5.0, model.cost(6.0, 5.0))
+    escape_mirrored = mirrored.escape_saddle(5.0, 6.0, mirrored.cost(5.0, 6.0))
+    assert escape is not None
+    assert escape_mirrored is not None
+    assert escape_mirrored == pytest.approx((escape[1], escape[0]))
+    assert model.cost(*escape) < model.cost(6.0, 5.0)
+
+
+def test_escape_saddle_with_isotropic_negative_curvature(monkeypatch):
+    """With H = lo I every direction is equally negative: the escape probes along x."""
+    model = tri._LogModel(_obs(CORNERS, 3.0, 5.0), N_ATT, tri.SIGMA0_DB, V_MAX)
+    monkeypatch.setattr(tri._LogModel, "hessian", lambda _self, _px, _py: (-1.0, 0.0, -1.0))
+    escape = model.escape_saddle(6.0, 5.0, model.cost(6.0, 5.0))
+    assert escape is not None
+    assert escape[1] == 5.0
+    assert escape[0] < 6.0  # toward the truth at x = 3
+    # At a true minimum there is nothing to escape.
+    monkeypatch.setattr(tri._LogModel, "hessian", lambda _self, _px, _py: (1.0, 0.0, 1.0))
+    assert model.escape_saddle(6.0, 5.0, model.cost(6.0, 5.0)) is None
 
 
 def test_results_are_frozen():

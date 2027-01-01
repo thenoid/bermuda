@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import statistics
 import time
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -12,14 +13,18 @@ from unittest.mock import MagicMock, patch
 import pytest
 from bluetooth_data_tools import monotonic_time_coarse
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import floor_registry as fr
 from homeassistant.helpers.json import json_dumps
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bermuda import positioning
+from custom_components.bermuda.bermuda_advert import BermudaAdvert
 from custom_components.bermuda.bermuda_device import BermudaDevice
 from custom_components.bermuda.const import (
     CONF_ATTENUATION,
+    CONF_FLOOR_VOTE,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_SCANNER_POSITIONS,
@@ -27,6 +32,7 @@ from custom_components.bermuda.const import (
     DOMAIN,
     NAME,
     TRILAT_STALE_AFTER,
+    TRILAT_STEP_WARN,
 )
 from custom_components.bermuda.coordinator import BermudaDataUpdateCoordinator
 from custom_components.bermuda.diagnostics import async_get_config_entry_diagnostics
@@ -97,11 +103,12 @@ async def test_update_cycle_skips_positions_when_disabled(hass: HomeAssistant):
     calls.positions.assert_not_called()
 
 
-async def test_update_cycle_skips_positions_without_placed_scanners(hass: HomeAssistant):
+async def test_update_cycle_runs_positions_without_placed_scanners(hass: HomeAssistant):
+    """The step still runs with no placed scanners (it only ages old fixes then), see below."""
     coordinator = await _setup(hass, {CONF_TRILAT_ENABLED: True})
     calls = await _run_update_cycle(coordinator)
     assert coordinator._trilat_anchors == {}
-    calls.positions.assert_not_called()
+    assert [name for name, _args, _kwargs in calls.mock_calls] == ["areas", "positions"]
 
 
 async def test_update_cycle_runs_positions_after_area_selection(hass: HomeAssistant):
@@ -208,6 +215,61 @@ def test_refresh_positions_solves_only_tracked_devices_with_new_adverts():
     assert tracked.position_status == "ok"
 
 
+def test_fixes_go_stale_when_every_anchor_disappears():
+    """With no placed scanners left, nothing is solved, but the last fix still ages to stale."""
+    now = 1000.0
+    scanners = _corner_scanners()
+    tracked = _stand_in_device(TRACKED, _adverts_for((3, 3), scanners, now - 1), scanners[0])
+    coordinator = _stand_in_coordinator({TRACKED: tracked}, scanners, POSITIONS)
+    BermudaDataUpdateCoordinator._refresh_positions(coordinator, now)
+    assert tracked.position_status == "ok"
+
+    coordinator._trilat_anchors = {}  # eg every placed scanner went away in a rebuild
+    with patch.object(positioning, "solve_device") as solve_device:
+        for later in (5.0, TRILAT_STALE_AFTER + 1):
+            for advert in tracked.adverts.values():
+                advert.stamp = now + later - 0.5  # the device is still heard
+            BermudaDataUpdateCoordinator._refresh_positions(coordinator, now + later)
+            assert tracked.position_status == ("ok" if later < TRILAT_STALE_AFTER else positioning.STATUS_STALE)
+    solve_device.assert_not_called()
+
+    # Once the scanners are placed again, the next advert is solved.
+    coordinator._trilat_anchors = positioning.build_anchors(coordinator)
+    BermudaDataUpdateCoordinator._refresh_positions(coordinator, now + TRILAT_STALE_AFTER + 2)
+    assert tracked.position_status == "ok"
+    assert tracked.position_stamp == now + TRILAT_STALE_AFTER + 2
+
+
+def test_untracked_device_has_its_position_cleared():
+    """A device that stops being tracked must not keep showing a frozen fix in diagnostics and dumps."""
+    now = 1000.0
+    scanners = _corner_scanners()
+    device = BermudaDevice(TRACKED, MagicMock())
+    device.create_sensor = True
+    for advert in _adverts_for((3, 3), scanners, now - 1):
+        device.adverts[(advert.device_address, advert.scanner_address)] = advert
+    device.area_advert = SimpleNamespace(scanner_device=scanners[0])
+    coordinator = _stand_in_coordinator({TRACKED: device}, scanners, POSITIONS)
+    BermudaDataUpdateCoordinator._refresh_positions(coordinator, now)
+    assert device.position_status == "ok"
+    assert positioning.status_histogram(coordinator.devices.values()) == {"ok": 1}
+
+    device.create_sensor = False
+    BermudaDataUpdateCoordinator._refresh_positions(coordinator, now + 1)
+    assert coordinator._trilat_state == {}
+    fresh = BermudaDevice("22:22:22:22:22:22", MagicMock())
+    position = {key: value for key, value in vars(device).items() if key.startswith("position_")}
+    assert position == {key: value for key, value in vars(fresh).items() if key.startswith("position_")}
+    assert device.position_status is None
+    assert device.position_ranges == ()
+    assert positioning.status_histogram(coordinator.devices.values()) == {}
+
+    # Tracked again: solved from scratch.
+    device.create_sensor = True
+    BermudaDataUpdateCoordinator._refresh_positions(coordinator, now + 2)
+    assert device.position_status == "ok"
+
+
 def test_refresh_positions_forgets_pruned_devices():
     now = 1000.0
     scanners = _corner_scanners()
@@ -232,7 +294,7 @@ def test_refresh_positions_warns_when_slow():
 
 
 def test_refresh_positions_performance_50_devices_10_scanners():
-    """A loose budget (5x the 50 ms warning) for 50 devices each hearing 10 same-floor scanners."""
+    """The plan's 50 ms step budget, for 50 devices each hearing 10 same-floor scanners (about 3 ms here)."""
     rng = random.Random(42)
     now = 1000.0
     coords = {f"aa:00:00:00:01:{i:02x}": (rng.uniform(0, 20), rng.uniform(0, 15)) for i in range(10)}
@@ -250,15 +312,19 @@ def test_refresh_positions_performance_50_devices_10_scanners():
     coordinator = _stand_in_coordinator(devices, scanners, positions)
     coordinator.options[CONF_MAX_RADIUS] = 100.0  # keep every range, so each device uses all 10 scanners
 
-    cpu_started = time.thread_time()
-    BermudaDataUpdateCoordinator._refresh_positions(coordinator, now)
-    cpu_elapsed = time.thread_time() - cpu_started
+    cpu_times = []
+    for _ in range(7):
+        coordinator._trilat_state = {}  # so every device is solved again
+        cpu_started = time.thread_time()
+        BermudaDataUpdateCoordinator._refresh_positions(coordinator, now)
+        cpu_times.append(time.thread_time() - cpu_started)
+        assert coordinator.trilat_last_step_duration is not None
 
     assert {device.position_status for device in devices.values()} <= {"ok", "not_converged"}
     assert all(device.position_anchors == 10 for device in devices.values())
-    assert coordinator.trilat_last_step_duration is not None
-    # CPU time rather than the recorded wall time, so a busy CI host does not make this flaky.
-    assert cpu_elapsed < 0.25
+    # The median CPU time of several full steps, so neither a busy CI host nor one
+    # slow run makes this flaky, against the TRILAT_STEP_WARN budget.
+    assert statistics.median(cpu_times) < TRILAT_STEP_WARN
 
 
 # --- dump_devices and diagnostics -------------------------------------------------
@@ -383,3 +449,172 @@ async def test_disabled_trilateration_leaves_devices_untouched(hass: HomeAssista
     assert device.position_status is None
     assert device.position_ranges == ()
     assert coordinator._trilat_state == {}
+
+
+# --- the real step inside a real update cycle -----------------------------------------
+
+
+class _FixedAdvert(BermudaAdvert):
+    """
+    A real BermudaAdvert (so calculate_data and area selection accept it) holding a
+    fixed, already-smoothed reading: its own calculate_data is a no-op.
+    """
+
+    def __init__(self, device_address, scanner, distance, stamp):
+        self.device_address = device_address
+        self.scanner_address = scanner.address
+        self.scanner_device = scanner
+        self.scanner_sends_stamps = True
+        self.stamp = stamp
+        self.rssi = -60.0
+        self.rssi_distance = distance
+        self.hist_distance_by_interval = [distance] * 5
+
+    def calculate_data(self):
+        """Keep the fixed reading."""
+
+
+def _run_real_cycle(coordinator):
+    """Run _async_update_data_internal for real, keeping the test's own scanners (no HA scanners exist)."""
+    coordinator._waitingfor_load_manufacturer_ids = False
+    coordinator._scanner_init_pending = False
+    with patch.object(coordinator, "_refresh_scanners"):
+        assert coordinator._async_update_data_internal() is True
+
+
+def _tracked(coordinator, address=TRACKED):
+    device = coordinator._get_or_create_device(address)
+    device.create_sensor = True
+    device.create_all_done = True  # no entity creation in these tests
+    return device
+
+
+async def test_real_refresh_positions_runs_in_the_update_cycle(hass: HomeAssistant):
+    """With the option on, the real update cycle solves a tracked device and times the step."""
+    coordinator = await _setup(hass, {CONF_TRILAT_ENABLED: True, CONF_SCANNER_POSITIONS: POSITIONS})
+    scanners = [_add_scanner(coordinator, address, "ground") for address in CORNERS]
+    coordinator._refresh_trilat_anchors()
+    device = _tracked(coordinator)
+    truth = (4.0, 3.0)
+    now = monotonic_time_coarse()
+    for scanner in scanners:
+        device.adverts[(TRACKED, scanner.address)] = _FixedAdvert(
+            TRACKED, scanner, math.dist(truth, CORNERS[scanner.address]), now - 0.5
+        )
+    device.area_advert = device.adverts[(TRACKED, scanners[0].address)]
+
+    with (
+        patch.object(coordinator, "_refresh_areas_by_min_distance"),
+        patch.object(coordinator, "_refresh_positions", wraps=coordinator._refresh_positions) as refresh,
+    ):
+        _run_real_cycle(coordinator)
+    refresh.assert_called_once()
+    assert device.position_status == "ok"
+    assert device.position_anchors == 4
+    assert device.position_floor_id == "ground"
+    assert math.dist((device.position_x, device.position_y), truth) < 3.0
+    assert coordinator.trilat_last_step_duration is not None
+    assert set(coordinator._trilat_state) == {TRACKED}
+
+
+async def test_update_cycle_ages_fixes_to_stale_without_placed_scanners(hass: HomeAssistant):
+    """The loop used to skip the step when no scanner was placed, so an old fix stayed "ok" for ever."""
+    coordinator = await _setup(hass, {CONF_TRILAT_ENABLED: True})
+    assert coordinator._trilat_anchors == {}
+    device = _tracked(coordinator)
+    device.position_status = "ok"
+    device.position_stamp = monotonic_time_coarse() - TRILAT_STALE_AFTER - 1
+    with patch.object(coordinator, "_refresh_areas_by_min_distance"):
+        _run_real_cycle(coordinator)
+    assert device.position_status == positioning.STATUS_STALE
+
+
+# --- floor vote and trilateration together ---------------------------------------------
+
+# The floor vote's motivating house (tests/test_floor_vote.py): a device in the First
+# Floor Living Room, with a Basement Theater proxy 3 m straight below it.
+# name: (floor, area, x, y, current distance to the device)
+HOUSE = {
+    "living 1": ("first", "Living Room", 2.0, 2.0, 4.0),
+    "living 2": ("first", "Living Room", 7.0, 2.0, 5.0),
+    "living 3": ("first", "Living Room", 4.0, 7.0, 6.0),
+    "kitchen": ("first", "Kitchen", 12.0, 4.0, 9.0),
+    "dining": ("first", "Dining", 12.0, 10.0, 11.0),
+    "office": ("first", "Office", 2.0, 14.0, 14.0),
+    "theater 1": ("basement", "Theater", 4.0, 3.0, 3.0),
+    "theater 2": ("basement", "Theater", 8.0, 3.0, 7.0),
+    "gym": ("basement", "Gym", 12.0, 10.0, 9.5),
+    "rec room": ("basement", "Rec Room", 2.0, 10.0, 10.0),
+}
+
+
+async def _house(hass: HomeAssistant, options: dict):
+    """A real coordinator with the house's floors, areas and placed scanners, and a device in it."""
+    floor_reg = fr.async_get(hass)
+    area_reg = ar.async_get(hass)
+    floors = {
+        "first": floor_reg.async_create("First Floor", level=1),
+        "basement": floor_reg.async_create("Basement", level=0),
+    }
+    areas = {}
+    for floor, area_name, _x, _y, _d in HOUSE.values():
+        if area_name not in areas:
+            areas[area_name] = area_reg.async_create(area_name, floor_id=floors[floor].floor_id)
+
+    addresses = {name: f"aa:00:00:00:01:{i:02x}" for i, name in enumerate(HOUSE)}
+    positions = {
+        addresses[name]: {"x": x, "y": y, "unique_id": addresses[name]} for name, (_f, _a, x, y, _d) in HOUSE.items()
+    }
+    coordinator = await _setup(hass, options | {CONF_SCANNER_POSITIONS: positions})
+    now = monotonic_time_coarse()
+    device = _tracked(coordinator)
+    scanners = {}
+    for name, (floor, area_name, _x, _y, distance) in HOUSE.items():
+        scanner = _add_scanner(coordinator, addresses[name], floors[floor].floor_id)
+        scanner.name = name
+        scanner.area_id = areas[area_name].id
+        scanner.area_name = area_name
+        scanner.floor_name = floors[floor].name
+        scanner.last_seen = now
+        scanners[name] = scanner
+        device.adverts[(TRACKED, scanner.address)] = _FixedAdvert(TRACKED, scanner, distance, now - 0.5)
+    coordinator._refresh_trilat_anchors()
+    assert len(coordinator._trilat_anchors) == len(HOUSE)
+    return coordinator, device, scanners, floors
+
+
+async def test_floor_vote_and_trilateration_together(hass: HomeAssistant):
+    """
+    The living-room-above-theater case through a real update cycle with both options on.
+
+    The floor vote puts the device in the Living Room, and the position floor gate
+    follows the voted floor (via area_advert): only First Floor anchors are used.
+    """
+    coordinator, device, scanners, floors = await _house(
+        hass, {CONF_MAX_RADIUS: 20.0, CONF_FLOOR_VOTE: True, CONF_TRILAT_ENABLED: True}
+    )
+    _run_real_cycle(coordinator)
+
+    assert device.area_name == "Living Room"
+    assert device.floor_id == floors["first"].floor_id
+    assert device.area_advert.scanner_device is scanners["living 1"]
+    assert device.position_status == "ok"
+    assert device.position_floor_id == floors["first"].floor_id
+    first_floor = {s.address for name, s in scanners.items() if HOUSE[name][0] == "first"}
+    assert {address for address, _d, _age in device.position_ranges} == first_floor
+    assert device.position_anchors == len(first_floor)
+    # Inside the First Floor anchors' hull, near the Living Room proxies.
+    assert 2.0 <= device.position_x <= 12.0
+    assert 2.0 <= device.position_y <= 14.0
+
+
+async def test_without_the_floor_vote_the_position_follows_the_theater(hass: HomeAssistant):
+    """The contrast: the old race picks the Theater, and the position is solved from Basement anchors."""
+    coordinator, device, scanners, floors = await _house(hass, {CONF_MAX_RADIUS: 20.0, CONF_TRILAT_ENABLED: True})
+    _run_real_cycle(coordinator)
+
+    assert device.area_name == "Theater"
+    assert device.area_advert.scanner_device is scanners["theater 1"]
+    assert device.position_floor_id == floors["basement"].floor_id
+    basement = {s.address for name, s in scanners.items() if HOUSE[name][0] == "basement"}
+    assert {address for address, _d, _age in device.position_ranges} == basement

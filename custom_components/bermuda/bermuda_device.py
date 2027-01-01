@@ -55,6 +55,8 @@ from .const import (
 from .util import mac_math_offset, mac_norm
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from bleak.backends.scanner import AdvertisementData
 
     from .coordinator import BermudaDataUpdateCoordinator
@@ -736,19 +738,26 @@ class BermudaDevice:
         return _found_scanner
 
     def freshest_adverts_by_scanner(
-        self, max_age: float, nowstamp: float, min_history: int = 3
+        self,
+        max_age: float,
+        nowstamp: float,
+        min_history: int = 3,
+        accept: Callable[[BermudaAdvert], bool] | None = None,
     ) -> dict[str, BermudaAdvert]:
         """
         Return one advert per scanner address: the best recent one, in a single pass.
 
         A device can have several adverts per scanner (a metadevice gathers its
         source addresses, and rotating MACs leave old adverts behind). Adverts
-        older than ``max_age`` seconds (by ``stamp``) or without a distance are
-        skipped. Among the rest, an advert with at least ``min_history`` entries
-        in ``hist_distance_by_interval`` beats a fresher one that has not been
-        smoothed yet, so a just-rotated address does not replace a settled
-        reading. Otherwise the freshest wins. Callers can check the winner's
-        history length to tell whether any smoothed advert was available.
+        older than ``max_age`` seconds (by ``stamp``), without a distance, or
+        rejected by ``accept`` (eg beyond the scanner's max_radius) are skipped
+        *before* choosing, so a settled advert that fails a filter never hides
+        a fresher one that passes. Among the rest, an advert with at least
+        ``min_history`` entries in ``hist_distance_by_interval`` beats a fresher
+        one that has not been smoothed yet, so a just-rotated address does not
+        replace a settled reading. Otherwise the freshest wins. Callers can
+        check the winner's history length to tell whether any smoothed advert
+        was available.
         """
         oldest = nowstamp - max_age
         best: dict[str, BermudaAdvert] = {}
@@ -756,6 +765,8 @@ class BermudaDevice:
         for advert in self.adverts.values():
             stamp = advert.stamp
             if stamp is None or stamp < oldest or advert.rssi_distance is None:
+                continue
+            if accept is not None and not accept(advert):
                 continue
             key = (len(advert.hist_distance_by_interval) >= min_history, stamp)
             scanner = advert.scanner_address

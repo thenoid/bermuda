@@ -348,6 +348,18 @@ def test_freshest_adverts_by_scanner_prefers_a_smoothed_advert(bermuda_device):
     assert bermuda_device.freshest_adverts_by_scanner(6.0, now, min_history=1) == {"scanner_a": rotated}
 
 
+def test_freshest_adverts_by_scanner_filters_before_choosing(bermuda_device):
+    """An advert ``accept`` rejects is skipped before the choice, so it never hides one that passes."""
+    now = 1000.0
+    settled = _range_advert("scanner_a", "old_mac", now - 2, history=5, distance=30.0)
+    rotated = _range_advert("scanner_a", "new_mac", now - 1, history=1, distance=4.0)
+    _with_adverts(bermuda_device, settled, rotated)
+    assert bermuda_device.freshest_adverts_by_scanner(6.0, now) == {"scanner_a": settled}
+    near = bermuda_device.freshest_adverts_by_scanner(6.0, now, accept=lambda advert: advert.rssi_distance <= 20)
+    assert near == {"scanner_a": rotated}
+    assert bermuda_device.freshest_adverts_by_scanner(6.0, now, accept=lambda _advert: False) == {}
+
+
 def test_freshest_adverts_by_scanner_applies_the_age_limit(bermuda_device):
     now = 1000.0
     stale = _range_advert("scanner_a", "source_1", now - 7)
