@@ -8,6 +8,13 @@ where you really were.
 It takes about an hour per floor. You only need to do it once, then again
 after a big change (new scanners, moved scanners, new calibration).
 
+**Calibrate first.** Before this walkthrough, run the calibration helper
+([calibration.md](calibration.md)): it tunes the attenuation and every
+scanner's RSSI offset from a few measured spots, and in simulations it made
+more difference to accuracy than any solver setting. This walkthrough then tells
+you how good the calibrated positions are. You can reuse the same spots for
+both.
+
 > **Before you start:** this needs a Bermuda version with the **Position
 > history** option and the **bermuda.record_marker** action. If you don't see
 > "Position history" in Bermuda's options, update Bermuda first.
@@ -18,6 +25,7 @@ after a big change (new scanners, moved scanners, new calibration).
 
 - Bermuda with trilateration set up: every scanner has an x/y position (in
   metres) in the trilateration options.
+- Calibration done ([calibration.md](calibration.md)).
 - The phone, watch or tag you want to test. Bermuda must be tracking it.
 - A tape measure or laser measure, and your floor plan.
 - Something to call a Home Assistant service from while you walk around. The

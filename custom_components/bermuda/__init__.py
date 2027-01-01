@@ -20,6 +20,7 @@ from homeassistant.helpers.entity_registry import async_migrate_entries
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.loader import BASE_PRELOAD_PLATFORMS
 
+from .calibration_capture import async_remove_store
 from .const import _LOGGER, CONF_DEVICES, DOMAIN, PLATFORMS, STARTUP_MESSAGE
 from .coordinator import BermudaDataUpdateCoordinator
 from .util import mac_math_offset, mac_norm
@@ -239,6 +240,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> 
         # Flush the position history before the entry goes (an options change reloads the entry).
         await entry.runtime_data.coordinator.async_stop_history()
     return unload_result
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> None:
+    """The entry is deleted: remove its stored calibration captures too."""
+    await async_remove_store(hass, entry.entry_id)
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> None:

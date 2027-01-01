@@ -210,6 +210,72 @@
           "description": "Any note, for example `phone in pocket`."
         }
       }
+    },
+    "calibration_capture": {
+      "name": "Calibration: capture a spot",
+      "description": "Stand with a tracked device at a spot whose position you know. For the given time Bermuda records the raw signal strength every scanner reports for that device, then stores the spot for bermuda.calibration_solve. Stored spots survive restarts.",
+      "fields": {
+        "device": {
+          "name": "Device",
+          "description": "The tracked device you are holding (a phone, watch or tag). A Bermuda device address also works."
+        },
+        "x": {
+          "name": "X",
+          "description": "The spot's x position in metres, in the same frame as the scanner positions."
+        },
+        "y": {
+          "name": "Y",
+          "description": "The spot's y position in metres, in the same frame as the scanner positions."
+        },
+        "floor": {
+          "name": "Floor",
+          "description": "The floor the spot is on. Required when all your placed scanners are in areas with a floor; leave it empty for a spot among scanners whose areas have no floor."
+        },
+        "duration_s": {
+          "name": "Duration",
+          "description": "How long to record, in seconds. Stay still for the whole time."
+        },
+        "label": {
+          "name": "Label",
+          "description": "An optional name for the spot, shown in the status and solve results."
+        },
+        "wait": {
+          "name": "Wait",
+          "description": "Wait until the capture is done and return its summary. Turn off to return straight away."
+        }
+      }
+    },
+    "calibration_status": {
+      "name": "Calibration: status",
+      "description": "Lists the stored calibration spots and any capture in progress."
+    },
+    "calibration_solve": {
+      "name": "Calibration: solve",
+      "description": "Fits the attenuation and the per-scanner RSSI offsets to the stored spots, and returns them with per-scanner statistics and the predicted position error before and after. With Apply, saves them to Bermuda's options (which reloads Bermuda).",
+      "fields": {
+        "apply": {
+          "name": "Apply",
+          "description": "Save the proposed attenuation and offsets. Scanners without data keep their current offsets."
+        },
+        "same_floor_only": {
+          "name": "Same floor only",
+          "description": "Use only scanners on the same floor as each spot. Recommended: floors and ceilings weaken the signal in a way the model does not describe."
+        },
+        "fit_attenuation": {
+          "name": "Fit attenuation",
+          "description": "Fit the attenuation as well as the offsets. Turn off to keep the current attenuation and fit only the offsets (needs only one spot)."
+        }
+      }
+    },
+    "calibration_clear": {
+      "name": "Calibration: clear",
+      "description": "Deletes stored calibration spots: the one with the given id, or all of them.",
+      "fields": {
+        "capture_id": {
+          "name": "Capture id",
+          "description": "The id of the spot to delete (from Calibration: status). Leave empty to delete all spots."
+        }
+      }
     }
   },
   "issues": {
@@ -248,6 +314,39 @@
     },
     "marker_not_saved": {
       "message": "The marker could not be saved to the position history. Check the Home Assistant log."
+    },
+    "calibration_device_not_found": {
+      "message": "Bermuda does not know the device {device}. Pick a device Bermuda tracks, or give its address."
+    },
+    "calibration_device_busy": {
+      "message": "A calibration capture for {name} is already running."
+    },
+    "calibration_floor_required": {
+      "message": "All your placed scanners are in areas with a floor, so give the floor the spot is on."
+    },
+    "calibration_floor_not_found": {
+      "message": "There is no floor {floor}."
+    },
+    "calibration_no_positions": {
+      "message": "No scanner has a position yet. Place your scanners first, in Bermuda's options under Trilateration: scanner positions."
+    },
+    "calibration_no_positions_on_floor": {
+      "message": "No scanner on floor {floor} has a position. Place the scanners on that floor first, in Bermuda's options under Trilateration: scanner positions."
+    },
+    "calibration_interrupted": {
+      "message": "The capture was interrupted because Bermuda reloaded. Nothing was stored; please capture the spot again."
+    },
+    "calibration_no_samples": {
+      "message": "No scanner heard {name} during the capture, so nothing was stored."
+    },
+    "calibration_no_captures": {
+      "message": "There are no calibration spots yet. Capture some with Calibration: capture a spot first."
+    },
+    "calibration_capture_not_found": {
+      "message": "There is no calibration spot with id {capture_id}."
+    },
+    "calibration_fit_failed": {
+      "message": "Calibration failed: {message}"
     }
   }
 }

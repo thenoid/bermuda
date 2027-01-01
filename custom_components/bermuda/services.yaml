@@ -81,3 +81,82 @@ record_marker:
       example: "phone in pocket"
       selector:
         text:
+
+calibration_capture:
+  fields:
+    device:
+      required: true
+      selector:
+        device:
+          integration: bermuda
+    x:
+      required: true
+      example: 3.2
+      selector:
+        number:
+          min: -1000
+          max: 1000
+          step: 0.01
+          unit_of_measurement: m
+          mode: box
+    y:
+      required: true
+      example: 4.5
+      selector:
+        number:
+          min: -1000
+          max: 1000
+          step: 0.01
+          unit_of_measurement: m
+          mode: box
+    floor:
+      required: false
+      selector:
+        floor:
+    duration_s:
+      required: false
+      default: 60
+      selector:
+        number:
+          min: 5
+          max: 600
+          step: 1
+          unit_of_measurement: s
+          mode: box
+    label:
+      required: false
+      example: "sofa"
+      selector:
+        text:
+    wait:
+      required: false
+      default: true
+      selector:
+        boolean:
+
+calibration_status:
+
+calibration_solve:
+  fields:
+    apply:
+      required: false
+      default: false
+      selector:
+        boolean:
+    same_floor_only:
+      required: false
+      default: true
+      selector:
+        boolean:
+    fit_attenuation:
+      required: false
+      default: true
+      selector:
+        boolean:
+
+calibration_clear:
+  fields:
+    capture_id:
+      required: false
+      selector:
+        text:
