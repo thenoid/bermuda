@@ -16,6 +16,7 @@ from homeassistant.const import (
     UnitOfLength,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import floor_registry as fr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
@@ -31,8 +32,7 @@ from .const import (
     TRILAT_STALE_AFTER,
 )
 from .entity import BermudaEntity, BermudaGlobalEntity, async_remove_suffixed_entities
-from .positioning import STATUS_STALE
-from .trilateration import STATUS_COLLINEAR, STATUS_OK
+from .positioning import PUBLISHED_STATUSES, STATUS_STALE, area_floors, has_rooms
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -44,18 +44,22 @@ if TYPE_CHECKING:
 
 POSITION_UNIQUE_ID_SUFFIX = "_position"
 """unique_id suffix of the (experimental) Position sensor, see BermudaSensorPosition."""
+POSITION_AREA_UNIQUE_ID_SUFFIX = "_position_area"
+"""unique_id suffix of the Position area sensor (room from room shapes), see BermudaSensorPositionArea."""
 
 
 @callback
-def _remove_position_entities(hass: HomeAssistant, entry: BermudaConfigEntry) -> None:
+def _remove_position_entities(
+    hass: HomeAssistant, entry: BermudaConfigEntry, suffix: str = POSITION_UNIQUE_ID_SUFFIX
+) -> None:
     """
-    Remove this entry's Position sensors from the entity registry.
+    Remove this entry's Position (or, by ``suffix``, Position area) sensors from the entity registry.
 
-    Called at setup when trilateration is off, so that turning it off (which
+    Called at setup when the feature is off, so that turning it off (which
     reloads the entry) does not leave every device with an orphaned,
-    "unavailable" Position entity.
+    "unavailable" entity.
     """
-    async_remove_suffixed_entities(hass, entry, "sensor", POSITION_UNIQUE_ID_SUFFIX, "Trilateration is off")
+    async_remove_suffixed_entities(hass, entry, "sensor", suffix, "Feature is off")
 
 
 async def async_setup_entry(
@@ -72,6 +76,10 @@ async def async_setup_entry(
     trilat_enabled = bool(coordinator.options.get(CONF_TRILAT_ENABLED, DEFAULT_TRILAT_ENABLED))
     if not trilat_enabled:
         _remove_position_entities(hass, entry)
+    # The Position area sensor needs trilateration and at least one room shape.
+    rooms_enabled = trilat_enabled and has_rooms(coordinator.options, area_floors(ar.async_get(hass)))
+    if not rooms_enabled:
+        _remove_position_entities(hass, entry, POSITION_AREA_UNIQUE_ID_SUFFIX)
 
     @callback
     def device_new(address: str) -> None:
@@ -109,6 +117,8 @@ async def async_setup_entry(
             entities.append(BermudaSensorAreaSwitchReason(coordinator, entry, address))
             if trilat_enabled:
                 entities.append(BermudaSensorPosition(coordinator, entry, address))
+            if rooms_enabled:
+                entities.append(BermudaSensorPositionArea(coordinator, entry, address))
 
             # _LOGGER.debug("Sensor received new_device signal for %s", address)
             # We set update before add to False because we are being
@@ -533,7 +543,7 @@ class BermudaSensorAreaLastSeen(BermudaSensor, RestoreSensor):
 ATTR_X = "x"
 ATTR_Y = "y"
 ATTR_ANCHORS = "anchors"
-POSITION_PUBLISHED_STATUSES = frozenset({STATUS_OK, STATUS_COLLINEAR})
+POSITION_PUBLISHED_STATUSES = PUBLISHED_STATUSES
 """Statuses whose fix is published (collinear with its inflated accuracy)."""
 
 
@@ -720,6 +730,112 @@ class BermudaSensorPosition(BermudaPositionEntity, SensorEntity):
             "method": view.method,
             "status": view.status,
         }
+
+
+ATTR_CONFIDENCE = "confidence"
+
+
+@dataclass(frozen=True, slots=True)
+class PositionAreaView:
+    """What the Position area sensor shows."""
+
+    area_id: str | None
+    floor_id: str | None
+    confidence: float | None
+
+
+class BermudaSensorPositionArea(BermudaEntity, SensorEntity):
+    """
+    The drawn room (room shapes) that a device's estimated position is in.
+
+    A separate result from the Area sensor, which it never changes: it lets
+    rooms without a scanner be reported. Only created when trilateration is on
+    and at least one room shape is saved; disabled by default. The state is
+    the area's name, or None without a current fix or outside every drawn
+    room. The room changes are already damped by the hysteresis in rooms.py;
+    the confidence attribute alone is published at most once per update
+    interval.
+    """
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "position_area"
+    _attr_entity_registry_enabled_default = False
+    _attr_icon = "mdi:floor-plan"
+
+    def __init__(
+        self,
+        coordinator: BermudaDataUpdateCoordinator,
+        config_entry: BermudaConfigEntry,
+        address: str,
+    ) -> None:
+        super().__init__(coordinator, config_entry, address)
+        self.ar = ar.async_get(coordinator.hass)
+        self._area_published: PositionAreaView | None = None
+        self._area_published_stamp: float = 0.0
+
+    @property
+    def unique_id(self):
+        """Return unique id for the entity."""
+        return f"{self._device.unique_id}{POSITION_AREA_UNIQUE_ID_SUFFIX}"
+
+    def _area_view(self, nowstamp: float) -> PositionAreaView:
+        device = self._device
+        stamp = getattr(device, "position_stamp", None)
+        area_id = getattr(device, "position_area_id", None)
+        if (
+            area_id is None
+            or stamp is None
+            or nowstamp - stamp > TRILAT_STALE_AFTER
+            or device.position_status not in PUBLISHED_STATUSES
+        ):
+            return PositionAreaView(None, None, None)
+        confidence = getattr(device, "position_area_confidence", None)
+        return PositionAreaView(
+            area_id=area_id,
+            floor_id=device.position_floor_id,
+            confidence=None if confidence is None else round(confidence, 2),
+        )
+
+    def _area_ratelimit(self) -> PositionAreaView:
+        """Publish a room or floor change at once; a confidence change at most once per update interval."""
+        nowstamp = monotonic_time_coarse()
+        new = self._area_view(nowstamp)
+        last = self._area_published
+        if (
+            last is None
+            or (new.area_id, new.floor_id) != (last.area_id, last.floor_id)
+            or (new != last and nowstamp - self._area_published_stamp >= self.bermuda_update_interval)
+        ):
+            self._area_published = new
+            self._area_published_stamp = nowstamp
+            return new
+        return last
+
+    def _area_current(self) -> PositionAreaView:
+        if self._area_published is None:
+            return self._area_ratelimit()
+        return self._area_published
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Rate-limit once per coordinator update, so state and attributes always agree."""
+        self._area_ratelimit()
+        super()._handle_coordinator_update()
+
+    @property
+    def native_value(self) -> str | None:
+        """The name of the room the position is in, or None."""
+        area_id = self._area_current().area_id
+        if area_id is None:
+            return None
+        area = self.ar.async_get_area(area_id)
+        return area.name if area is not None else area_id
+
+    @property
+    def extra_state_attributes(self) -> Mapping[str, Any] | None:
+        """The area id, the floor whose scanners gave the fix and the confidence (0-1)."""
+        view = self._area_current()
+        return {"area_id": view.area_id, "floor_id": view.floor_id, ATTR_CONFIDENCE: view.confidence}
 
 
 class BermudaGlobalSensor(BermudaGlobalEntity, SensorEntity):

@@ -20,6 +20,12 @@ turns Bermuda's state into solver input and writes the result back:
     strings onto the device (never objects: ``BermudaDevice.to_dict`` serialises
     ``vars()``).
 
+``build_rooms(options, areas)`` / ``update_position_area(...)``
+    The saved room outlines (``CONF_ROOM_POLYGONS``) grouped by floor, and the
+    room a device's published fix is in (rooms.py), written onto the device as
+    ``position_area_id`` and ``position_area_confidence``. This never touches
+    the device's Area.
+
 Per-device solver state (the warm start and the display smoothing) is kept in a
 ``TrilatState`` held by the coordinator, never on the device.
 """
@@ -29,13 +35,14 @@ from __future__ import annotations
 import math
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from .const import (
     CONF_ATTENUATION,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
+    CONF_ROOM_POLYGONS,
     CONF_SCANNER_POSITIONS,
     DEFAULT_ATTENUATION,
     DEFAULT_MAX_RADIUS,
@@ -47,9 +54,11 @@ from .const import (
     TRILAT_MIN_ANCHORS,
     TRILAT_MIN_HISTORY,
     TRILAT_SIGMA0_DB,
+    TRILAT_STALE_AFTER,
 )
+from .rooms import Room, RoomTracker, rooms_by_floor, rooms_from_mapping
 from .scanner_identity import resolve_scanner_entries
-from .trilateration import Fix, Obs, SmoothState, smooth, solve
+from .trilateration import STATUS_COLLINEAR, STATUS_OK, Fix, Obs, SmoothState, smooth, solve
 
 if TYPE_CHECKING:
     from .bermuda_device import BermudaDevice
@@ -64,6 +73,8 @@ WEIGHT_LOCAL_SCANNER = 0.5
 """Weight multiplier for USB/BlueZ scanners, whose stamps are synthetic and lag by about 3 s."""
 WEIGHT_SHORT_HISTORY = 0.5
 """Weight multiplier for an advert with too little history to be smoothed yet (eg just after a MAC rotation)."""
+PUBLISHED_STATUSES = frozenset({STATUS_OK, STATUS_COLLINEAR})
+"""Statuses whose fix is published (collinear with its inflated accuracy), and so placed in a room."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,6 +309,7 @@ def apply_fix(
 
 def clear_fix(device: Any) -> None:
     """Reset a device's position attributes to their never-solved values (status None), eg once it is untracked."""
+    clear_position_area(device)
     device.position_x = None
     device.position_y = None
     device.position_accuracy = None
@@ -319,3 +331,115 @@ def status_histogram(devices: Iterable[Any]) -> dict[str, int]:
     """Return ``{position_status: count}`` over devices that have been solved at least once."""
     counts = Counter(status for device in devices if (status := getattr(device, "position_status", None)) is not None)
     return dict(sorted(counts.items()))
+
+
+# --- room shapes -------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class RoomState:
+    """Per-device room state, kept by the coordinator: the hysteresis and the fix it last placed."""
+
+    tracker: RoomTracker = field(default_factory=RoomTracker)
+    stamp: float | None = None  # position_stamp of the fix last classified
+
+
+def saved_rooms(options: Mapping[str, Any], areas: Mapping[str, str | None] | None = None) -> dict[str, Room]:
+    """
+    The valid saved room outlines, ``{area_id: Room}``. Invalid entries are skipped.
+
+    ``areas`` is ``{area_id: the area's floor_id}`` for the areas that exist
+    now. When given, shapes of areas that no longer exist are skipped (they
+    would otherwise report a bare area_id), and a room saved without a floor
+    of its own takes its area's current floor, so moving an area to another
+    floor moves its shape too. A floor saved on the room overrides the area's.
+    """
+    rooms = rooms_from_mapping(options.get(CONF_ROOM_POLYGONS))
+    if areas is None:
+        return rooms
+    out: dict[str, Room] = {}
+    for area_id, room in rooms.items():
+        if area_id not in areas:
+            continue
+        area_floor = areas[area_id]
+        out[area_id] = replace(room, floor_id=area_floor) if room.floor_id is None and area_floor else room
+    return out
+
+
+def build_rooms(
+    options: Mapping[str, Any], areas: Mapping[str, str | None] | None = None
+) -> dict[str | None, tuple[Room, ...]]:
+    """The valid saved room outlines, ``{floor_id: rooms on that floor}`` (see :func:`saved_rooms`)."""
+    return rooms_by_floor(saved_rooms(options, areas).values())
+
+
+def has_rooms(options: Mapping[str, Any], areas: Mapping[str, str | None] | None = None) -> bool:
+    """True if at least one valid room outline is saved (for an area that exists, when ``areas`` is given)."""
+    return bool(saved_rooms(options, areas))
+
+
+def area_floors(area_registry: Any) -> dict[str, str | None]:
+    """``{area_id: floor_id}`` for every area in Home Assistant's area registry."""
+    return {area.id: area.floor_id for area in area_registry.async_list_areas()}
+
+
+def clear_position_area(device: Any) -> None:
+    """The device is in no drawn room (no fix, stale fix, untracked)."""
+    device.position_area_id = None
+    device.position_area_confidence = None
+
+
+def update_position_area(
+    device: Any,
+    rooms: Mapping[str | None, tuple[Room, ...]],
+    state: RoomState,
+    nowstamp: float,
+) -> None:
+    """
+    Place the device's published fix in a drawn room on its floor, with hysteresis (rooms.RoomTracker).
+
+    Only a published fix (status ok or collinear, with x/y) that is not older
+    than TRILAT_STALE_AFTER is placed; anything else clears the room and the
+    hysteresis. A fix is classified once: later cycles without a new solve
+    leave the result alone. Uses the display-smoothed x/y, which the Position
+    sensor also shows, and only rooms on the floor whose scanners gave the fix.
+    """
+    stamp = getattr(device, "position_stamp", None)
+    usable = (
+        stamp is not None
+        and nowstamp - stamp <= TRILAT_STALE_AFTER
+        and getattr(device, "position_status", None) in PUBLISHED_STATUSES
+        and device.position_x is not None
+        and device.position_y is not None
+    )
+    if not usable:
+        if state.stamp is not None or getattr(device, "position_area_id", None) is not None:
+            state.tracker.reset()
+            state.stamp = None
+            clear_position_area(device)
+        return
+    if stamp == state.stamp:
+        return
+    state.stamp = stamp
+    floor_id = device.position_floor_id
+    guess = state.tracker.update(
+        rooms.get(floor_id, ()), device.position_x, device.position_y, device.position_accuracy, floor_id
+    )
+    device.position_area_id = guess.area_id
+    device.position_area_confidence = round(float(guess.confidence), 3)
+
+
+def room_layout(rooms: Mapping[str | None, Iterable[Room]], scanner_area_ids: Iterable[str | None]) -> dict:
+    """
+    The rooms in the shape ``PositionHistoryRecorder.record_rooms`` takes.
+
+    ``{area_id: (floor_id, points, has_scanner)}``, where ``has_scanner`` says
+    whether any scanner is in that area, so the evaluation script can score
+    rooms with and without a scanner separately.
+    """
+    with_scanner = {area_id for area_id in scanner_area_ids if area_id}
+    return {
+        room.area_id: (room.floor_id, room.points, room.area_id in with_scanner)
+        for floor_rooms in rooms.values()
+        for room in floor_rooms
+    }

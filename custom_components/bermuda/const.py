@@ -215,6 +215,12 @@ CONF_SCANNER_POSITIONS = "scanner_positions"
 # the scanner's address changes, see scanner_identity.py.
 DOCS[CONF_SCANNER_POSITIONS] = "Per-scanner x/y coordinates in metres, keyed by scanner address."
 
+CONF_ROOM_POLYGONS = "room_polygons"
+# {area_id: {"floor_id": floor id or None, "points": [[x, y], ...]}}: each room's outline in
+# metres, in the same frame as CONF_SCANNER_POSITIONS. Drives the (separate, disabled by
+# default) Position area sensor; it never changes the Area sensor. See rooms.py.
+DOCS[CONF_ROOM_POLYGONS] = "Per-area room outlines (metres), for the Position area sensor."
+
 # Trilateration tuning. Module constants rather than options, to keep the support surface small.
 TRILAT_MAX_AD_AGE: Final = 6.0  # s. Must stay above the ~3 s synthetic age of USB/BlueZ stamps.
 TRILAT_MIN_ANCHORS: Final = 3  # fewer same-floor ranges than this gives no fix

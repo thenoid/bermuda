@@ -10,11 +10,15 @@ from bluetooth_data_tools import monotonic_time_coarse
 from homeassistant import config_entries
 from homeassistant.config_entries import OptionsFlowWithConfigEntry
 from homeassistant.core import callback
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import floor_registry as fr
 from homeassistant.helpers.selector import (
     BooleanSelector,
     DeviceSelector,
     DeviceSelectorConfig,
+    FloorSelector,
+    FloorSelectorConfig,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -55,6 +59,7 @@ from .const import (
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
+    CONF_ROOM_POLYGONS,
     CONF_RSSI_OFFSETS,
     CONF_SAVE_AND_CLOSE,
     CONF_SCANNER_IDENTITIES,
@@ -103,6 +108,7 @@ from .geo import (
 from .history import default_sqlite_path
 from .history_influx import ERROR_INVALID_URL, async_validate_influx, is_valid_url
 from .positioning import finite_float, resolve_positions
+from .rooms import PolygonError, format_points, make_room, overlapping, parse_points
 from .scanner_identity import (
     merge_scanner_values,
     normalise_address,
@@ -141,6 +147,11 @@ def finite_position(value) -> tuple[float, float] | None:
         return None
     return xy["x"], xy["y"]
 
+
+# Fields of the room_shapes / room_shape_edit steps (not options themselves).
+ROOM_AREA = "room_area"
+ROOM_POINTS = "room_points"
+ROOM_FLOOR = "room_floor"
 
 # from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
@@ -216,6 +227,10 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
         self._last_scanner = None
         self._last_attenuation = None
         self._last_scanner_info = None
+        # Room shapes staged in this flow (CONF_ROOM_POLYGONS), saved together by room_shapes.
+        self._room_pending: dict[str, dict] | None = None
+        self._room_editing: str | None = None
+        self._room_notice = ""
 
     async def async_step_init(self, user_input=None):  # pylint: disable=unused-argument
         """Manage the options."""
@@ -273,6 +288,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 "calibration1_global": "Calibration 1: Global",
                 "calibration2_scanners": "Calibration 2: Scanner RSSI Offsets",
                 "trilat_positions": "Trilateration: scanner positions",
+                "room_shapes": "Room shapes (Position area)",
                 "position_history": "Position history",
                 "map_output": "Map output (latitude/longitude)",
             },
@@ -1041,6 +1057,198 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 )
             summary += "\n"
         return table + summary
+
+    async def async_step_room_shapes(self, user_input=None):
+        """
+        Draw rooms (areas) as outlines, for the Position area sensor (experimental).
+
+        Pick an area to edit its outline in the next step (room_shape_edit),
+        which returns here; edits are staged in the flow and listed in the
+        preview (areas with and without a shape per floor, whether each has a
+        scanner, and overlaps) until "Save and Close" saves them all at once.
+        Saving merges: only edited rooms change, and an empty outline deletes
+        a room's shape. The Area sensor is never affected.
+        """
+        if self._room_pending is None:
+            saved = self.options.get(CONF_ROOM_POLYGONS) or {}
+            self._room_pending = {
+                str(area_id): dict(entry) for area_id, entry in saved.items() if isinstance(entry, dict)
+            }
+        if user_input is not None:
+            if user_input.get(CONF_SAVE_AND_CLOSE):
+                self.options[CONF_ROOM_POLYGONS] = self._room_pending
+                return await self._update_options()
+            if area_id := user_input.get(ROOM_AREA):
+                self._room_editing = str(area_id)
+                return await self.async_step_room_shape_edit()
+        areas = self._room_areas()
+        # Shapes whose area was deleted are listed too, so they can be removed.
+        choices = {area_id: label for area_id, (label, _area) in areas.items()}
+        choices.update((area_id, f"{area_id} (deleted area): shape") for area_id in self._orphan_rooms())
+        notice, self._room_notice = self._room_notice, ""
+        data_schema = {
+            vol.Optional(ROOM_AREA): SelectSelector(
+                SelectSelectorConfig(
+                    options=[SelectOptionDict(value=area_id, label=label) for area_id, label in choices.items()],
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Optional(CONF_SAVE_AND_CLOSE, default=False): vol.Coerce(bool),
+        }
+        return self.async_show_form(
+            step_id="room_shapes",
+            data_schema=vol.Schema(data_schema),
+            description_placeholders={"suffix": notice + self._rooms_preview()},
+        )
+
+    async def async_step_room_shape_edit(self, user_input=None):
+        """
+        Enter one room's outline as ``x,y; x,y; ...`` corners in metres, or leave it empty to delete it.
+
+        The floor defaults to the area's floor and is saved on the room only
+        when it differs (an override); otherwise the room follows its area if
+        the area is later moved to another floor. The outline must have at
+        least 3 corners, finite numbers, a real area and no crossing edges;
+        overlaps with other rooms on the floor are allowed but warned about.
+        """
+        if self._room_pending is None or self._room_editing is None:
+            return await self.async_step_room_shapes()
+        area_id = self._room_editing
+        area = ar.async_get(self.hass).async_get_area(area_id)
+        area_name = area.name if area is not None else area_id
+        default_floor = area.floor_id if area is not None else None
+        current = self._room_pending.get(area_id) or {}
+        errors: dict[str, str] = {}
+        text = format_points(current.get("points") or ())
+        floor_id = current.get("floor_id") or default_floor
+        detail = ""
+
+        if user_input is not None:
+            text = str(user_input.get(ROOM_POINTS) or "").strip()
+            floor_id = user_input.get(ROOM_FLOOR) or default_floor
+            if not text:
+                if self._room_pending.pop(area_id, None) is not None:
+                    self._room_notice = f"Removed the shape of **{area_name}** (not saved yet).\n\n"
+                self._room_editing = None
+                return await self.async_step_room_shapes()
+            try:
+                room = make_room(area_id, floor_id, parse_points(text))
+            except PolygonError as err:
+                errors[ROOM_POINTS] = err.code
+                detail = f"Problem: `{err.detail}`\n\n" if err.detail and err.detail != err.code else ""
+            else:
+                if floor_id is None and fr.async_get(self.hass).async_list_floors():
+                    errors[ROOM_FLOOR] = "room_floor_required"
+                else:
+                    self._room_pending[area_id] = {
+                        "floor_id": None if floor_id == default_floor else floor_id,
+                        "points": [[x, y] for x, y in room.points],
+                    }
+                    self._room_notice = (
+                        f"Staged **{area_name}**: {len(room.points)} corners, {room.area:.1f} m² (not saved yet).\n\n"
+                    )
+                    self._room_editing = None
+                    return await self.async_step_room_shapes()
+
+        data_schema = {
+            vol.Optional(ROOM_POINTS, description={"suggested_value": text}): TextSelector(
+                TextSelectorConfig(multiline=True)
+            ),
+            vol.Optional(ROOM_FLOOR, description={"suggested_value": floor_id}): FloorSelector(FloorSelectorConfig()),
+        }
+        return self.async_show_form(
+            step_id="room_shape_edit",
+            data_schema=vol.Schema(data_schema),
+            errors=errors,
+            description_placeholders={"area": area_name, "suffix": detail},
+        )
+
+    def _room_areas(self) -> dict[str, tuple[str, object]]:
+        """``{area_id: (dropdown label, area)}`` for every HA area, by floor then name."""
+        floors = fr.async_get(self.hass)
+        pending = self._room_pending or {}
+        with_scanner = self._scanner_area_ids()
+        out: dict[str, tuple[str, object]] = {}
+        for area in sorted(
+            ar.async_get(self.hass).async_list_areas(),
+            key=lambda a: (self._floor_label(floors, a.floor_id), a.name.casefold()),
+        ):
+            tags = ["shape" if area.id in pending else "no shape"]
+            if area.id not in with_scanner:
+                tags.append("no scanner")
+            out[area.id] = (f"{area.name} ({self._floor_label(floors, area.floor_id)}): {', '.join(tags)}", area)
+        return out
+
+    def _orphan_rooms(self) -> list[str]:
+        """Area ids with a (staged) shape whose area no longer exists, sorted."""
+        existing = {area.id for area in ar.async_get(self.hass).async_list_areas()}
+        return sorted(area_id for area_id in (self._room_pending or {}) if area_id not in existing)
+
+    @staticmethod
+    def _floor_label(floors, floor_id: str | None) -> str:
+        if floor_id is None:
+            return "no floor"
+        floor = floors.async_get_floor(floor_id)
+        return floor.name if floor is not None else floor_id
+
+    def _scanner_area_ids(self) -> set[str]:
+        return {area_id for scanner in self._current_scanners() if (area_id := getattr(scanner, "area_id", None))}
+
+    def _rooms_preview(self) -> str:
+        """
+        Markdown: per floor, the areas with and without a shape and whether each has a scanner, then warnings.
+
+        Warnings: rooms overlapping another room on the same floor, shapes of
+        areas that no longer exist, and trilateration being off.
+        """
+        pending = self._room_pending or {}
+        areas = {area_id: area for area_id, (_label, area) in self._room_areas().items()}
+        floors = fr.async_get(self.hass)
+        with_scanner = self._scanner_area_ids()
+        rooms = {}
+        for area_id, entry in pending.items():
+            area = areas.get(area_id)
+            floor_id = entry.get("floor_id") or (area.floor_id if area is not None else None)
+            try:
+                rooms[area_id] = make_room(area_id, floor_id, entry.get("points") or ())
+            except (PolygonError, TypeError):
+                continue
+        by_floor: dict[str, list[str]] = {}
+        for area_id, area in areas.items():
+            floor_id = pending.get(area_id, {}).get("floor_id") or area.floor_id
+            by_floor.setdefault(self._floor_label(floors, floor_id), []).append(area_id)
+        lines = []
+        for floor_label, area_ids in sorted(by_floor.items()):
+            drawn = [a for a in area_ids if a in rooms]
+            lines.append(f"**{floor_label}**: {len(drawn)} of {len(area_ids)} areas have a shape.\n")
+            lines.append("|Area|Shape|Scanner|\n|---|---|---|")
+            for area_id in sorted(area_ids, key=lambda a: areas[a].name.casefold()):
+                room = rooms.get(area_id)
+                shape = f"{len(room.points)} corners, {room.area:.1f} m²" if room is not None else "none"
+                if room is not None and room.floor_id != areas[area_id].floor_id:
+                    area_floor = self._floor_label(floors, areas[area_id].floor_id)
+                    shape += f" (floor set on the shape; the area is on {area_floor})"
+                scanner = "yes" if area_id in with_scanner else "no"
+                lines.append(f"|{areas[area_id].name}|{shape}|{scanner}|")
+            lines.append("")
+        warnings = []
+        for area_id, room in sorted(rooms.items()):
+            name = areas[area_id].name if area_id in areas else area_id
+            for other_id, shared in sorted(overlapping(room, rooms.values()).items()):
+                if other_id > area_id:
+                    other = areas[other_id].name if other_id in areas else other_id
+                    warnings.append(f"**{name}** overlaps **{other}** by about {shared:.1f} m².")
+            if area_id not in areas:
+                warnings.append(
+                    f"The shape for area `{area_id}` belongs to an area that no longer exists, so it is not used."
+                    " Pick it in the list and clear its outline to remove it."
+                )
+        if rooms and not self.options.get(CONF_TRILAT_ENABLED, DEFAULT_TRILAT_ENABLED):
+            warnings.append("Trilateration is off, so the Position area sensors are not created.")
+        if warnings:
+            lines.append("")
+            lines.extend(f'- <ha-icon icon="mdi:alert-outline"></ha-icon> {warning}' for warning in warnings)
+        return "\n".join(lines) + "\n"
 
     def _current_scanners(self) -> list:
         """Return the current scanner devices (those in the coordinator's scanner list)."""

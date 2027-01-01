@@ -324,6 +324,21 @@ You get one row per spot, one per solver method, and an overall row:
 | in radius   | how often the real spot was inside the accuracy circle Bermuda reported. About 68% means the circle is honest; much less means Bermuda is over-confident |
 | room ok     | how often Bermuda's Area sensor named the right room |
 | floor ok    | how often Bermuda had the right floor |
+| pos room ok | only with room shapes: how often the *position* was in the right room (what the Position area sensor would say) |
+
+If you have drawn room shapes (Bermuda's options, **Room shapes (Position
+area)**), they are recorded in the history file too, and the table gains a
+"pos room ok" column plus two rows, `rooms with a scanner` and `rooms without
+a scanner`, so you can see whether the position helps in rooms the Area
+sensor can never name. The room is worked out again from the recorded dots,
+with the same rules as the sensor. The file keeps fewer dots than the sensor
+saw (it skips near-duplicates), so "pos room ok" is a close estimate of what
+the sensor showed, not an exact copy. To try shapes you have not saved, pass
+them in a file with `--rooms rooms.json`:
+
+```json
+{"rooms": {"master_closet": {"floor_id": "first_floor", "points": "4,0; 5.5,0; 5.5,2; 4,2"}}}
+```
 
 Useful options:
 
@@ -360,7 +375,8 @@ This adds two sets of rows:
 
 Replayed rows show `-` under "room ok" and "floor ok". A replay only
 recalculates the dot; it does not recalculate Bermuda's Area, so room
-correctness is only meaningful for the `recorded` rows.
+correctness is only meaningful for the `recorded` rows. "pos room ok" is
+scored for replayed rows too, because it comes from the dot.
 
 Replay options:
 

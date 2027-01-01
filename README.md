@@ -211,6 +211,54 @@ rules:
           cy: "${ entity.attributes.y == null ? -1000 : entity.attributes.y * 100 }"
 ```
 
+### Room shapes and the Position area sensor
+
+The Area sensor can only ever name a room that has a scanner in it. If you
+draw your rooms' outlines, Bermuda can also say which room the *position* is
+in, so rooms **without** a scanner (a foyer, a closet, a bathroom, the porch)
+become reachable. This is a **separate Position area sensor** per device
+(disabled by default, and only created while trilateration is on and at least
+one room has a shape). It never changes the Area or Floor sensors.
+
+**Measuring.** Use the same coordinates (metres, same origin, same x and y
+directions) as your scanner positions. Walk around each room and write down
+its corners in order, clockwise or anticlockwise. Measuring inside the walls
+is fine: a position within 30 cm of a room still counts as in it. Rooms may
+touch but should not overlap. L-shaped and other non-rectangular rooms are
+fine; rooms with holes are not supported (draw the parts as separate rooms).
+
+**Entering.** In Bermuda's options choose **Room shapes (Position area)**,
+pick an area (the list shows which have a shape and which have no scanner),
+and type its corners as `x,y` pairs separated by `;`, for example:
+
+```text
+0,0; 4.2,0; 4.2,3.5; 0,3.5
+```
+
+The floor is the area's floor unless you choose another; if you later move
+the area to another floor in Home Assistant, its shape moves with it (a floor
+you chose yourself stays). You can edit several rooms before ticking **Save
+and Close**; only the rooms you edit change, and saving a room with no corners
+deletes its shape. The preview lists every floor's areas with and without
+shapes, and warns about overlapping rooms. A shape whose area you have since
+deleted is not used; it stays in the list, marked "deleted area", so you can
+clear it.
+
+**What the sensor shows.** The **state** is the area's name, or `unknown`
+when there is no current position or it is outside every drawn room. The
+attributes are `area_id`, `floor_id` and `confidence` (0-1): the share of the
+position's accuracy circle that falls inside that room. Because the whole
+accuracy circle is used, a small room such as a closet is only chosen once the
+position is accurate enough to tell it from the room next door. The room only
+changes when the new room clearly wins, or keeps winning for three updates,
+so it does not flicker at a doorway. Draw the rooms around a scannerless room
+too: otherwise anything near it can only be "in it" or "nowhere".
+
+To see how well it works in your home, record marked spots with an `area` (see
+[the marked-spot walkthrough](docs/trilateration-walkthrough.md)); the
+evaluation script then reports the position's room against the Area sensor,
+separately for rooms with and without a scanner.
+
 ### Privacy and history
 
 The HA recorder **never stores the coordinates**: `x`, `y` and `anchors` are

@@ -39,7 +39,14 @@
       "geo_invalid_longitude": "Enter a longitude between -180 and 180 degrees, or leave it empty.",
       "geo_anchor_incomplete": "Enter both the anchor latitude and longitude, or leave both empty to use Home Assistant's home location.",
       "geo_invalid_rotation": "Enter the rotation as a number of degrees.",
-      "geo_invalid_scale": "Enter a scale between 0.01 and 100."
+      "geo_invalid_scale": "Enter a scale between 0.01 and 100.",
+      "room_points_format": "Enter the corners as `x,y` pairs in metres separated by `;`, for example `0,0; 4.2,0; 4.2,3.5; 0,3.5`.",
+      "room_too_few_points": "A room needs at least 3 different corners.",
+      "room_too_many_points": "A room can have at most 100 corners.",
+      "room_points_not_finite": "Every corner must be a finite number of metres.",
+      "room_degenerate": "The outline has (almost) no area. Check that the corners are not all on one line.",
+      "room_self_intersecting": "The outline crosses itself. List the corners in order around the room, clockwise or anticlockwise.",
+      "room_floor_required": "Choose the floor this room is on (its area has no floor)."
     },
     "step": {
       "init": {
@@ -116,6 +123,30 @@
           "save_and_close": "Leave unticked to preview your changes; tick and Submit to save them."
         }
       },
+      "room_shapes": {
+        "title": "Room shapes (Position area)",
+        "description": "Experimental. Draw the outline of each room so Bermuda can tell which room a device's estimated position is in, including rooms without a scanner. The result is a separate, disabled-by-default **Position area** sensor per device; the Area sensor is never changed. Needs trilateration to be on, with scanner positions entered.\n\nUse the same coordinates in metres as your scanner positions. Pick an area and Submit to enter or change its outline. Changes are collected here; tick Save and Close and Submit to save them all (this reloads Bermuda).\n\n{suffix}",
+        "data": {
+          "room_area": "Area to edit",
+          "save_and_close": "Save and Close"
+        },
+        "data_description": {
+          "room_area": "Areas are listed with their floor, whether they have a shape yet and whether they have a scanner.",
+          "save_and_close": "Leave unticked to keep editing; tick and Submit to save every change."
+        }
+      },
+      "room_shape_edit": {
+        "title": "Room shape: {area}",
+        "description": "Enter the corners of **{area}** in order around the room, as `x,y` pairs in metres separated by `;` (or one per line), for example `0,0; 4.2,0; 4.2,3.5; 0,3.5`. Measure inside the walls; rooms may touch but should not overlap. Rooms with holes are not supported: draw an L-shaped or other outline instead. Leave the corners empty to delete this room's shape.\n\n{suffix}",
+        "data": {
+          "room_points": "Corners (x,y in metres)",
+          "room_floor": "Floor"
+        },
+        "data_description": {
+          "room_points": "At least 3 corners. The outline closes itself: do not repeat the first corner.",
+          "room_floor": "Defaults to the area's floor. Only positions on this floor are placed in this room."
+        }
+      },
       "position_history": {
         "title": "Position history",
         "description": "Record the estimated positions of chosen devices, with the raw distance to each scanner, so you can check how accurate they are (see the marked-spot walkthrough in Bermuda's docs) or chart them. Home Assistant's own history never stores positions. Needs trilateration to be set up.\n\n- **SQLite file** writes to `{path}`. Old rows are deleted after the retention time, and the oldest rows once the file reaches its size limit.\n- **InfluxDB** writes to an InfluxDB 2.x or 3.x server. The settings are checked when you submit by writing one `bermuda_check` point.\n\nNothing is recorded until you choose devices. Each device adds about 2-90 MB per day, so only choose the few you want to test. The InfluxDB token is {token_state}; leave the token field empty to keep it. Choosing Off removes the saved token.",
@@ -176,6 +207,9 @@
       },
       "position": {
         "name": "Position"
+      },
+      "position_area": {
+        "name": "Position area"
       }
     },
     "device_tracker": {
