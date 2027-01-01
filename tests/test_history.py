@@ -380,6 +380,112 @@ async def test_markers_still_queued_at_stop_are_dropped_with_a_warning(hass: Hom
     assert rec.pending_markers == 0
 
 
+async def test_stop_waits_for_a_marker_write_in_flight(hass: HomeAssistant):
+    """A marker answered "queued" (still being written) is waited for at stop, not lost."""
+    backend = FakeBackend()
+    backend.marker_gate = asyncio.Event()
+    rec, _ = await _recorder(hass, backend, marker_timeout=0.01)
+    slow = Marker(T0, None, "slow", None, 1.0, 1.0)
+    assert await rec.async_record_marker(slow) == MARKER_QUEUED
+    hass.loop.call_later(0.05, backend.marker_gate.set)
+    await rec.async_stop()
+    assert backend.markers == [slow]
+    assert rec.stats["markers_written"] == 1
+    assert rec.stats["markers_dropped"] == 0
+    assert backend.stopped
+
+
+async def test_stop_writes_a_marker_whose_slow_write_failed(hass: HomeAssistant):
+    """A write in flight that fails transiently during stop is queued and goes out with the final flush."""
+    backend = FakeBackend()
+    backend.marker_gate = asyncio.Event()
+    backend.marker_fail_next = 1
+    rec, _ = await _recorder(hass, backend, marker_timeout=0.01)
+    slow = Marker(T0, None, "slow", None, 1.0, 1.0)
+    assert await rec.async_record_marker(slow) == MARKER_QUEUED
+
+    async def release():
+        await asyncio.sleep(0.02)
+        backend.marker_gate.set()
+        await asyncio.sleep(0)
+        backend.marker_gate = None  # the retry is not held up
+
+    hass.async_create_task(release())
+    await rec.async_stop()
+    assert backend.markers == [slow]
+    assert backend.marker_calls == 2
+    assert rec.stats["markers_written"] == 1
+
+
+async def test_stop_gives_up_on_a_stuck_marker_write_once(hass: HomeAssistant, caplog):
+    backend = FakeBackend()
+    backend.marker_gate = asyncio.Event()
+    rec, _ = await _recorder(hass, backend, marker_timeout=0.01, stop_timeout=0.05)
+    assert await rec.async_record_marker(Marker(T0, None, "stuck", None, 1.0, 1.0)) == MARKER_QUEUED
+    with caplog.at_level(logging.INFO):
+        await rec.async_stop()
+        assert "1 markers were not written within 0 s of shutdown and are dropped: 'stuck'" in caplog.text
+        assert rec.stats["markers_dropped"] == 1
+        # The write ends later (here: it fails): it is not counted or logged a second time.
+        backend.marker_fail_next = 1
+        backend.marker_gate.set()
+        await hass.async_block_till_done()
+    assert rec.stats["markers_dropped"] == 1
+    assert rec.stats["markers_written"] == 0
+    assert "cannot be queued" not in caplog.text
+    assert caplog.text.count("'stuck'") == 1
+
+
+async def test_sqlite_slow_marker_is_written_at_stop(hass: HomeAssistant, tmp_path, caplog, monkeypatch):
+    """With SQLite a marker still being written at stop is written, with no error about a closed database."""
+    path = tmp_path / "hist.sqlite"
+    backend = SqliteHistoryBackend(hass, path)
+    rec, _ = await _recorder(hass, backend, marker_timeout=0.01)
+    release = threading.Event()
+    insert_marker = backend._store.insert_marker
+
+    def slow_insert(marker):
+        release.wait(2)
+        insert_marker(marker)
+
+    monkeypatch.setattr(backend._store, "insert_marker", slow_insert)
+    assert await rec.async_record_marker(Marker(T0, None, "slow", None, 1.0, 1.0)) == MARKER_QUEUED
+    hass.loop.call_later(0.05, release.set)
+    with caplog.at_level(logging.DEBUG):
+        await rec.async_stop()
+        await hass.async_block_till_done()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert _rows(path, "SELECT label FROM markers") == [("slow",)]
+    assert rec.stats["markers_written"] == 1
+
+
+async def test_sqlite_marker_past_the_stop_budget_is_dropped_quietly(
+    hass: HomeAssistant, tmp_path, caplog, monkeypatch
+):
+    """A marker write that fails only because stop closed the file is logged as dropped, not as a broken file."""
+    path = tmp_path / "hist.sqlite"
+    backend = SqliteHistoryBackend(hass, path)
+    rec, _ = await _recorder(hass, backend, marker_timeout=0.01, stop_timeout=0.02)
+    release = threading.Event()
+    insert_marker = backend._store.insert_marker
+
+    def slow_insert(marker):
+        release.wait(2)
+        insert_marker(marker)
+
+    monkeypatch.setattr(backend._store, "insert_marker", slow_insert)
+    assert await rec.async_record_marker(Marker(T0, None, "late", None, 1.0, 1.0)) == MARKER_QUEUED
+    with caplog.at_level(logging.DEBUG):
+        await rec.async_stop()
+        release.set()
+        await hass.async_block_till_done()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert "are dropped: 'late'" in caplog.text
+    assert "Position history disabled" not in caplog.text
+    assert rec.stats["markers_dropped"] == 1
+    assert _rows(path, "SELECT COUNT(*) FROM markers") == [(0,)]
+
+
 async def test_rejected_samples_count_as_dropped_not_written(hass: HomeAssistant):
     class Rejecting(FakeBackend):
         rejected = 0

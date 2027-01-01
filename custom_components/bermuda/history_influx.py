@@ -67,7 +67,15 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from yarl import URL
 
 from .const import _LOGGER, _LOGGER_SPAM_LESS
-from .history import HistoryBackend, HistoryDataError, LayoutEntry, Marker, PositionSample, RangeObs
+from .history import (
+    SHUTDOWN_BUDGET,
+    HistoryBackend,
+    HistoryDataError,
+    LayoutEntry,
+    Marker,
+    PositionSample,
+    RangeObs,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -82,7 +90,7 @@ MEASUREMENT_LAYOUT = "bermuda_scanner"
 WRITE_PATH = "/api/v2/write"
 DEFAULT_TIMEOUT = 10.0  # s per request
 SHUTDOWN_TIMEOUT = 5.0  # s per request once Home Assistant is stopping (no retries then)
-SHUTDOWN_BUDGET = 5.0  # s all writes together may take once Home Assistant is stopping
+# SHUTDOWN_BUDGET (from history.py): s all writes together may take once Home Assistant is stopping.
 MARKER_TIMEOUT = 3.0  # s for a marker's single request
 DEFAULT_RETRY_DELAYS: tuple[float, ...] = (1.0, 4.0)  # s to wait before the 2nd and 3rd attempt
 DEFAULT_MAX_LINES = 5000  # lines per request, as InfluxDB recommends
