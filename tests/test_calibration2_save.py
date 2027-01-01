@@ -106,7 +106,20 @@ async def test_save_without_scanner_info_keeps_everything(hass: HomeAssistant):
     assert result["data"][CONF_RSSI_OFFSETS] == {SCANNER_A: -20}
 
 
-@pytest.mark.parametrize("bad", ["abc", None, [1], True, float("nan"), float("inf")])
+# 10**400 is a finite int that float() cannot convert (OverflowError, not ValueError).
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "abc",
+        None,
+        [1],
+        True,
+        float("nan"),
+        float("inf"),
+        pytest.param(10**400, id="huge-int"),
+        pytest.param(-(10**400), id="huge-negative-int"),
+    ],
+)
 @pytest.mark.parametrize("save", [True, False])
 async def test_invalid_offset_is_a_form_error(hass: HomeAssistant, bad, save):
     options = {CONF_RSSI_OFFSETS: {SCANNER_A: -20}}

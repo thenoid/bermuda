@@ -96,7 +96,7 @@ from .const import (
     SIGNAL_SCANNERS_CHANGED,
     UPDATE_INTERVAL,
 )
-from .scanner_identity import remap_to_current_scanners
+from .scanner_identity import MATCH_ADDRESS, resolve_scanner_entries
 from .util import mac_explode_formats, mac_norm
 
 if TYPE_CHECKING:
@@ -233,6 +233,10 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         # First time around we freshen the restored scanner info by
         # forcing a scan of the captured info.
         self._scanner_init_pending = True
+
+        # Scanners whose rssi offset we have announced as found by a fallback
+        # (non-address) match, so the INFO log appears once per scanner.
+        self._rssi_offset_fallback_logged: set[str] = set()
 
         self._seed_configured_devices_done = False
 
@@ -1327,21 +1331,45 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
         Runs only when the scanner list was rebuilt (options changes reload the
         whole entry), so the per-advert read is a plain attribute lookup.
+
+        An offset found by a fallback rule rather than by exact address is
+        logged once per scanner at INFO: after upgrading, an offset that had
+        been silently ignored since the scanner's address changed becomes
+        active again, and the user should be able to see why.
         """
         offsets = self.options.get(CONF_RSSI_OFFSETS) or {}
         identities = self.options.get(CONF_SCANNER_IDENTITIES) or {}
-        resolved = remap_to_current_scanners(offsets, self._scanners, unique_ids=identities)
+        matches = {
+            match.address: match
+            for match in resolve_scanner_entries(offsets, self._scanners, unique_ids=identities).values()
+        }
         for scanner in self._scanners:
-            value = resolved.get(scanner.address, 0)
+            match = matches.get(scanner.address)
+            value = offsets[match.key] if match is not None else 0
             try:
                 offset = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 _LOGGER.warning("Ignoring invalid rssi offset %r for scanner %s", value, scanner.name)
                 offset = 0
             if not math.isfinite(offset):
                 offset = 0
-            if scanner.address not in offsets and offset:
-                _LOGGER.debug("Applying rssi offset %s to %s, matched by unique_id", offset, scanner.name)
+            if (
+                match is not None
+                and match.method != MATCH_ADDRESS
+                and offset
+                and scanner.address not in self._rssi_offset_fallback_logged
+            ):
+                self._rssi_offset_fallback_logged.add(scanner.address)
+                _LOGGER.info(
+                    "Applying rssi offset %s to scanner %s (%s): it was saved under address %s and "
+                    "is matched by %s. Re-save the scanner offsets in Bermuda's calibration options "
+                    "to store it under the current address",
+                    offset,
+                    scanner.name,
+                    scanner.address,
+                    match.key,
+                    match.method,
+                )
             scanner.rssi_offset = offset
 
     def _rebuild_scanner_list(self, force=False) -> bool:

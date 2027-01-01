@@ -147,6 +147,39 @@ def _stored_unique_id(key: str, value: Any, unique_ids: Mapping[str, Any] | None
     return None
 
 
+_Current = tuple[str, Any, str | None, set[str]]
+"""A current scanner, prepared: (normalised address, scanner, normalised unique_id, identifiers)."""
+
+
+def _prepare_scanners(scanners: Iterable[Any]) -> list[_Current]:
+    current = []
+    for scanner in scanners:
+        if (address := normalise_address(getattr(scanner, "address", None))) is not None:
+            scanner_uid = normalise_address(getattr(scanner, "unique_id", None))
+            current.append((address, scanner, scanner_uid, scanner_identifiers(scanner)))
+    return current
+
+
+def _entry_identity(key: Any, value: Any, unique_ids: Mapping[str, Any] | None) -> tuple[str, str | None] | None:
+    """Return ``(normalised key, normalised stored unique_id)`` for a stored entry, or None for a junk key."""
+    if (key_norm := normalise_address(key)) is None:
+        return None
+    return key_norm, _stored_unique_id(key, value, unique_ids)
+
+
+def _match_method(identity: tuple[str, str | None], current: _Current) -> str | None:
+    """How a stored entry matches a current scanner (MATCH_*), or None if it does not."""
+    key_norm, uid = identity
+    address, _scanner, scanner_uid, scanner_ids = current
+    if key_norm == address:
+        return MATCH_ADDRESS
+    if uid is not None and uid == scanner_uid:
+        return MATCH_UNIQUE_ID
+    if key_norm in scanner_ids or (uid is not None and uid in scanner_ids):
+        return MATCH_IDENTIFIER
+    return None
+
+
 def resolve_scanner_entries(
     stored: Mapping[str, Any] | None,
     scanners: Iterable[Any],
@@ -173,28 +206,17 @@ def resolve_scanner_entries(
     if not isinstance(unique_ids, Mapping):
         unique_ids = None
 
-    current = []
-    for scanner in scanners:
-        if (address := normalise_address(getattr(scanner, "address", None))) is not None:
-            scanner_uid = normalise_address(getattr(scanner, "unique_id", None))
-            current.append((address, scanner, scanner_uid, scanner_identifiers(scanner)))
+    current = _prepare_scanners(scanners)
 
     candidates: list[tuple[int, str, str, str, str, Any]] = []
     for key, value in stored.items():
-        if (key_norm := normalise_address(key)) is None:
+        if (identity := _entry_identity(key, value, unique_ids)) is None:
             continue
-        uid = _stored_unique_id(key, value, unique_ids)
-        entry_ids = {key_norm} if uid is None else {key_norm, uid}
-        for address, scanner, scanner_uid, scanner_ids in current:
-            if key_norm == address:
-                method = MATCH_ADDRESS
-            elif uid is not None and uid == scanner_uid:
-                method = MATCH_UNIQUE_ID
-            elif entry_ids & scanner_ids:
-                method = MATCH_IDENTIFIER
-            else:
-                continue
-            candidates.append((_MATCH_RANK[method], key_norm, address, key, method, scanner))
+        candidates.extend(
+            (_MATCH_RANK[method], identity[0], cur[0], key, method, cur[1])
+            for cur in current
+            if (method := _match_method(identity, cur)) is not None
+        )
 
     # Best rule first, then deterministic by normalised stored key and scanner address.
     candidates.sort(key=lambda item: item[:4])
@@ -227,6 +249,27 @@ def remap_to_current_scanners(
     }
 
 
+def _claimed_by(
+    key: Any, value: Any, cur: _Current, current: list[_Current], unique_ids: Mapping[str, Any] | None
+) -> bool:
+    """
+    Whether a stored entry could belong to ``cur``, now or once better entries are gone.
+
+    True if the entry matches ``cur`` by any rule and no other current scanner
+    matches it by a strictly better rule (an entry saved under another current
+    scanner's exact address stays that scanner's).
+    """
+    if (identity := _entry_identity(key, value, unique_ids)) is None:
+        return False
+    if (method := _match_method(identity, cur)) is None:
+        return False
+    rank = _MATCH_RANK[method]
+    for other in current:
+        if other[0] != cur[0] and (m := _match_method(identity, other)) is not None and _MATCH_RANK[m] < rank:
+            return False
+    return True
+
+
 def merge_scanner_values(
     stored: Mapping[str, Any] | None,
     updates: Mapping[str, Any],
@@ -251,39 +294,52 @@ def merge_scanner_values(
 
         - entries for scanners not in ``updates`` (including offline and
           unknown scanners) are kept verbatim;
-        - an updated scanner's value is stored under its current address,
-          and any entry that resolved to it under an older address is
-          removed, so the setting is re-keyed rather than duplicated;
+        - for an updated or deleted scanner, *every* stored entry that matches
+          it by any rule (current address in any spelling, stored unique_id,
+          BLE/WiFi MAC, or stored address as identity) is removed, unless
+          another current scanner matches that entry by a strictly better
+          rule. Resolution picks only one entry per scanner, so a stale
+          entry under an old address would otherwise be left behind, and
+          come back as the scanner's value once the newer entry is deleted;
+        - an updated scanner's value is then stored under its current
+          address, so the setting is re-keyed rather than duplicated;
         - ``merged_unique_ids`` is ``unique_ids`` (or empty) with the same
-          removals, plus ``{current address: scanner_unique_id(scanner)}``
+          keys removed, plus ``{current address: scanner_unique_id(scanner)}``
           for every updated scanner that was not deleted. Callers that store
           the unique_id inside the value can ignore it.
+
+        After a deletion, no remaining entry resolves to the deleted scanner.
 
     """
     stored = dict(stored or {})
     merged_ids: dict[str, str] = dict(unique_ids) if isinstance(unique_ids, Mapping) else {}
+    # Look identities up in the mapping as it is being edited, or in the values.
+    lookup_ids = merged_ids if isinstance(unique_ids, Mapping) else None
     scanners = list(scanners)
-    by_address = {
-        address: scanner
-        for scanner in scanners
-        if (address := normalise_address(getattr(scanner, "address", None))) is not None
-    }
-    matches = resolve_scanner_entries(stored, scanners, unique_ids=unique_ids)
-    keys_by_address: dict[str, list[str]] = {}
-    for key, match in matches.items():
-        keys_by_address.setdefault(match.address, []).append(key)
+    current = _prepare_scanners(scanners)
+    by_address = {cur[0]: cur for cur in current}
 
     for raw_address, value in updates.items():
         address = normalise_address(raw_address)
-        if address is None or (scanner := by_address.get(address)) is None:
+        if address is None or (cur := by_address.get(address)) is None:
             continue
-        # Also drop any un-normalised spelling of the current address.
-        for key in [*keys_by_address.get(address, []), *(k for k in stored if normalise_address(k) == address)]:
-            stored.pop(key, None)
-            merged_ids.pop(key, None)
+        # Repeat until nothing resolves to this scanner: removing its best
+        # entry can let the resolver hand it an entry it could only claim
+        # because a better-matching scanner already had one.
+        while doomed := {
+            *(key for key, val in stored.items() if _claimed_by(key, val, cur, current, lookup_ids)),
+            *(
+                key
+                for key, match in resolve_scanner_entries(stored, scanners, unique_ids=lookup_ids).items()
+                if match.address == address
+            ),
+        }:
+            for key in doomed:
+                stored.pop(key)
+                merged_ids.pop(key, None)
         if value is None:
             continue
         stored[address] = value
-        if (uid := scanner_unique_id(scanner)) is not None:
+        if (uid := scanner_unique_id(cur[1])) is not None:
             merged_ids[address] = uid
     return stored, merged_ids

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -183,6 +184,89 @@ def test_merge_none_deletes_and_unknown_addresses_are_ignored():
     assert ids == {}
 
 
+@pytest.mark.parametrize(
+    ("stored", "unique_ids"),
+    [
+        # Current entry plus a legacy one under the pre-2025.3 WiFi MAC (no identities stored).
+        pytest.param({BLE: 8, WIFI: 3, OFFLINE: 2}, {}, id="legacy-wifi-key"),
+        # Current entry plus one under some older address, found by its stored unique_id.
+        pytest.param(
+            {BLE: 8, "de:ad:be:ef:00:01": 3, OFFLINE: 2},
+            {BLE: WIFI, "de:ad:be:ef:00:01": WIFI, OFFLINE: OFFLINE},
+            id="stored-unique-id",
+        ),
+        # Both, plus an un-normalised spelling of the current address.
+        pytest.param(
+            {BLE.upper(): 9, BLE: 8, WIFI: 3, "de:ad:be:ef:00:01": 1, OFFLINE: 2},
+            {"de:ad:be:ef:00:01": WIFI, OFFLINE: OFFLINE},
+            id="several-orphans",
+        ),
+    ],
+)
+def test_merge_delete_removes_orphans_so_nothing_resurrects(stored, unique_ids):
+    """Resolution picks one entry per scanner, so deleting only that one used to bring an orphan back."""
+    proxy = _proxy_after_esphome_2025_3()
+    merged, ids = merge_scanner_values(stored, {BLE: None}, [proxy], unique_ids=unique_ids)
+    assert merged == {OFFLINE: 2}
+    assert set(ids) <= {OFFLINE}
+    assert remap_to_current_scanners(merged, [proxy], unique_ids=ids) == {}
+
+
+def test_merge_delete_removes_orphans_in_the_positions_shape():
+    """Positions keep the unique_id in the value; an orphan found that way is removed too."""
+    proxy = _proxy_after_esphome_2025_3()
+    stored = {
+        BLE: {"x": 1.0, "y": 2.0, "unique_id": WIFI},
+        "de:ad:be:ef:00:01": {"x": 5.0, "y": 6.0, "unique_id": WIFI},
+        OFFLINE: {"x": 0.0, "y": 0.0, "unique_id": OFFLINE},
+    }
+    merged, _ids = merge_scanner_values(stored, {BLE: None}, [proxy])
+    assert merged == {OFFLINE: stored[OFFLINE]}
+    assert remap_to_current_scanners(merged, [proxy]) == {}
+
+
+def test_merge_update_removes_orphans():
+    proxy = _proxy_after_esphome_2025_3()
+    stored = {BLE: 8, WIFI: 3, "de:ad:be:ef:00:01": 1, OFFLINE: 2}
+    unique_ids = {BLE: WIFI, "de:ad:be:ef:00:01": WIFI, OFFLINE: OFFLINE}
+    merged, ids = merge_scanner_values(stored, {BLE: 5}, [proxy], unique_ids=unique_ids)
+    assert merged == {BLE: 5, OFFLINE: 2}
+    assert ids == {BLE: WIFI, OFFLINE: OFFLINE}
+    # ...so deleting it afterwards leaves nothing behind either.
+    merged, ids = merge_scanner_values(merged, {BLE: None}, [proxy], unique_ids=ids)
+    assert merged == {OFFLINE: 2}
+    assert ids == {OFFLINE: OFFLINE}
+
+
+def test_merge_keeps_an_entry_another_scanner_owns_by_address():
+    """An entry under another current scanner's address stays, even if it matches the edited one loosely."""
+    owner = _scanner(WIFI)
+    other = _scanner(OTHER, unique_id=OTHER, wifi=WIFI)  # lists WIFI as one of its identifiers
+    stored = {WIFI: 4, OTHER: 1}
+    merged, _ids = merge_scanner_values(stored, {OTHER: None}, [other, owner], unique_ids={})
+    assert merged == {WIFI: 4}
+    merged, _ids = merge_scanner_values(stored, {OTHER: 7}, [other, owner], unique_ids={})
+    assert merged == {WIFI: 4, OTHER: 7}
+    assert remap_to_current_scanners(merged, [other, owner], unique_ids={}) == {WIFI: 4, OTHER: 7}
+
+
+def test_merge_delete_leaves_nothing_the_resolver_could_hand_back():
+    """
+    An entry a better-matching scanner does not need can still resolve to the deleted scanner.
+
+    ``shared`` matches ``owner`` by unique_id and ``proxy`` only by identifier, but
+    ``owner`` already has an exact entry, so the resolver gives ``shared`` to the
+    proxy once the proxy's own entry is gone.
+    """
+    proxy = _proxy_after_esphome_2025_3()
+    owner = _scanner(OTHER, unique_id="0a:0a:0a:0a:0a:0a")
+    stored = {BLE: 8, OTHER: 1, WIFI: 3}
+    unique_ids = {WIFI: "0a:0a:0a:0a:0a:0a"}
+    merged, ids = merge_scanner_values(stored, {BLE: None}, [proxy, owner], unique_ids=unique_ids)
+    assert remap_to_current_scanners(merged, [proxy, owner], unique_ids=ids) == {OTHER: 1}
+    assert merged == {OTHER: 1}
+
+
 # --- coordinator and advert ---------------------------------------------------------------------
 
 
@@ -200,6 +284,7 @@ def _coordinator_with_proxy(options):
     coordinator._manager.async_current_scanners.return_value = {hascanner}
     coordinator._hascanners = set()
     coordinator._scanner_init_pending = True
+    coordinator._rssi_offset_fallback_logged = set()
     coordinator.devices = {}
     coordinator._scanners = set()
     coordinator.scanner_list_add = coordinator._scanners.add
@@ -283,6 +368,52 @@ def test_offset_exact_address_still_applies_and_unknown_is_zero():
     BermudaDataUpdateCoordinator._refresh_scanners(coordinator)
     (proxy,) = coordinator._scanners
     assert proxy.rssi_offset == 0
+
+
+@pytest.mark.parametrize("huge", [pytest.param(10**400, id="huge"), pytest.param(-(10**400), id="huge-negative")])
+def test_offset_too_large_for_a_float_is_ignored(huge):
+    """float() of a huge int raises OverflowError, which must not escape the scanner refresh."""
+    coordinator = _coordinator_with_proxy({CONF_RSSI_OFFSETS: {BLE: huge}})
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator)
+    (proxy,) = coordinator._scanners
+    assert proxy.rssi_offset == 0
+
+
+def _fallback_logs(caplog):
+    return [r for r in caplog.records if r.levelno == logging.INFO and "is matched by" in r.getMessage()]
+
+
+def test_fallback_matched_offset_is_logged_once_at_info(caplog):
+    """An offset that becomes active through a fallback match is announced, once per scanner."""
+    caplog.set_level(logging.INFO, logger="custom_components.bermuda")
+    coordinator = _coordinator_with_proxy({CONF_RSSI_OFFSETS: {WIFI: 7}})
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator)
+    (proxy,) = coordinator._scanners
+    assert proxy.rssi_offset == 7
+    (record,) = _fallback_logs(caplog)
+    assert WIFI in record.getMessage()
+    assert BLE in record.getMessage()
+    assert MATCH_IDENTIFIER in record.getMessage()
+
+    # Later rebuilds apply it again, quietly.
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator, force=True)
+    BermudaDataUpdateCoordinator._refresh_scanner_rssi_offsets(coordinator)
+    assert proxy.rssi_offset == 7
+    assert len(_fallback_logs(caplog)) == 1
+
+
+@pytest.mark.parametrize(
+    "offsets",
+    [
+        pytest.param({BLE: 7, WIFI: 3}, id="exact-address"),
+        pytest.param({WIFI: 0}, id="fallback-but-zero"),
+    ],
+)
+def test_exact_or_zero_offsets_are_not_announced(caplog, offsets):
+    caplog.set_level(logging.INFO, logger="custom_components.bermuda")
+    coordinator = _coordinator_with_proxy({CONF_RSSI_OFFSETS: offsets})
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator)
+    assert _fallback_logs(caplog) == []
 
 
 def test_offsets_are_only_resolved_when_the_scanner_list_is_rebuilt():

@@ -603,7 +603,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 return None
             try:
                 val = float(raw)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return None
             if not math.isfinite(val):
                 return None
