@@ -195,6 +195,7 @@ def layout_from_anchors(anchors: Mapping[str, Any]) -> dict[str, tuple]:
     }
 
 
-def mask_secrets(options: Mapping[str, Any]) -> dict[str, Any]:
-    """A copy of ``options`` with every secret value (the InfluxDB token) masked."""
-    return {key: (MASKED if key in HISTORY_SECRET_KEYS and value else value) for key, value in options.items()}
+def mask_secrets(options: Mapping[str, Any], keys: Iterable[str] = HISTORY_SECRET_KEYS) -> dict[str, Any]:
+    """A copy of ``options`` with the value of every key in ``keys`` that is set masked (default: the secrets)."""
+    keys = frozenset(keys)
+    return {key: (MASKED if key in keys and value else value) for key, value in options.items()}

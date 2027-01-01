@@ -8,9 +8,11 @@ from bluetooth_data_tools import monotonic_time_coarse
 from homeassistant.core import callback
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
+    _LOGGER,
     ADDR_TYPE_IBEACON,
     ADDR_TYPE_PRIVATE_BLE_DEVICE,
     ATTRIBUTION,
@@ -21,9 +23,33 @@ from .const import (
 )
 
 if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
+
     from . import BermudaConfigEntry
     from .coordinator import BermudaDataUpdateCoordinator
     # from . import BermudaDevice
+
+
+@callback
+def async_remove_suffixed_entities(
+    hass: HomeAssistant, entry: BermudaConfigEntry, domain: str, suffix: str, reason: str
+) -> None:
+    """
+    Remove this entry's ``domain`` entities whose unique_id ends in ``suffix`` from the entity registry.
+
+    Called at platform setup when an opt-in entity is turned off, so that
+    turning it off (which reloads the entry) does not leave every device with
+    an orphaned, "unavailable" entity.
+    """
+    registry = er.async_get(hass)
+    for entity_entry in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if (
+            entity_entry.domain == domain
+            and entity_entry.platform == DOMAIN
+            and entity_entry.unique_id.endswith(suffix)
+        ):
+            _LOGGER.debug("%s, removing %s", reason, entity_entry.entity_id)
+            registry.async_remove(entity_entry.entity_id)
 
 
 class BermudaEntity(CoordinatorEntity):

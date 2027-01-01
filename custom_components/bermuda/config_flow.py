@@ -36,6 +36,12 @@ from .const import (
     CONF_DEVICES,
     CONF_DEVTRACK_TIMEOUT,
     CONF_FLOOR_VOTE,
+    CONF_GEO_ENABLED,
+    CONF_GEO_LATITUDE,
+    CONF_GEO_LONGITUDE,
+    CONF_GEO_ROTATION,
+    CONF_GEO_SCALE,
+    CONF_GEO_Y_DOWN,
     CONF_HISTORY_BACKEND,
     CONF_HISTORY_DEVICES,
     CONF_HISTORY_INFLUX_BUCKET,
@@ -61,6 +67,10 @@ from .const import (
     DEFAULT_ATTENUATION,
     DEFAULT_DEVTRACK_TIMEOUT,
     DEFAULT_FLOOR_VOTE,
+    DEFAULT_GEO_ENABLED,
+    DEFAULT_GEO_ROTATION,
+    DEFAULT_GEO_SCALE,
+    DEFAULT_GEO_Y_DOWN,
     DEFAULT_HISTORY_BACKEND,
     DEFAULT_HISTORY_INFLUX_VERIFY_SSL,
     DEFAULT_HISTORY_MAX_SIZE_MB,
@@ -80,6 +90,15 @@ from .const import (
     NAME,
     PROJECT_URL,
     TRILAT_MIN_ANCHORS,
+)
+from .geo import (
+    GEO_MAX_ABS_LATITUDE,
+    GEO_MAX_SCALE,
+    GEO_MIN_SCALE,
+    valid_latitude,
+    valid_longitude,
+    valid_rotation,
+    valid_scale,
 )
 from .history import default_sqlite_path
 from .history_influx import ERROR_INVALID_URL, async_validate_influx, is_valid_url
@@ -255,6 +274,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 "calibration2_scanners": "Calibration 2: Scanner RSSI Offsets",
                 "trilat_positions": "Trilateration: scanner positions",
                 "position_history": "Position history",
+                "map_output": "Map output (latitude/longitude)",
             },
             description_placeholders=messages,
         )
@@ -544,6 +564,85 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 "path": default_sqlite_path(self.hass),
                 "token_state": "saved" if saved_token else "not set",
                 "influx_message": influx_message,
+            },
+        )
+
+    async def async_step_map_output(self, user_input=None):
+        """
+        Opt-in map output: a latitude/longitude tracker per device, and where the home's x/y frame sits on the globe.
+
+        The anchor latitude/longitude are optional: leave both empty to use
+        HA's home location. Rotation is normalised to [0, 360).
+        """
+        # The selectors below already bound latitude, longitude and scale in the UI, so
+        # the geo_invalid_* errors are a backstop for input that skips the form schema.
+        errors: dict[str, str] = {}
+        values = {
+            CONF_GEO_ENABLED: bool(self.options.get(CONF_GEO_ENABLED, DEFAULT_GEO_ENABLED)),
+            CONF_GEO_LATITUDE: self.options.get(CONF_GEO_LATITUDE),
+            CONF_GEO_LONGITUDE: self.options.get(CONF_GEO_LONGITUDE),
+            CONF_GEO_ROTATION: self.options.get(CONF_GEO_ROTATION, DEFAULT_GEO_ROTATION),
+            CONF_GEO_Y_DOWN: bool(self.options.get(CONF_GEO_Y_DOWN, DEFAULT_GEO_Y_DOWN)),
+            CONF_GEO_SCALE: self.options.get(CONF_GEO_SCALE, DEFAULT_GEO_SCALE),
+        }
+
+        if user_input is not None:
+            values[CONF_GEO_ENABLED] = bool(user_input.get(CONF_GEO_ENABLED, values[CONF_GEO_ENABLED]))
+            values[CONF_GEO_Y_DOWN] = bool(user_input.get(CONF_GEO_Y_DOWN, values[CONF_GEO_Y_DOWN]))
+            # An empty optional field is absent from user_input: that clears the anchor.
+            raw_lat = user_input.get(CONF_GEO_LATITUDE)
+            raw_lon = user_input.get(CONF_GEO_LONGITUDE)
+            lat, lon = valid_latitude(raw_lat), valid_longitude(raw_lon)
+            if raw_lat is not None and lat is None:
+                errors[CONF_GEO_LATITUDE] = "geo_invalid_latitude"
+            if raw_lon is not None and lon is None:
+                errors[CONF_GEO_LONGITUDE] = "geo_invalid_longitude"
+            if not errors and (raw_lat is None) != (raw_lon is None):
+                errors["base"] = "geo_anchor_incomplete"
+            rotation = valid_rotation(user_input.get(CONF_GEO_ROTATION, values[CONF_GEO_ROTATION]))
+            if rotation is None:
+                errors[CONF_GEO_ROTATION] = "geo_invalid_rotation"
+            scale = valid_scale(user_input.get(CONF_GEO_SCALE, values[CONF_GEO_SCALE]))
+            if scale is None:
+                errors[CONF_GEO_SCALE] = "geo_invalid_scale"
+            values[CONF_GEO_LATITUDE], values[CONF_GEO_LONGITUDE] = lat, lon
+            values[CONF_GEO_ROTATION] = values[CONF_GEO_ROTATION] if rotation is None else rotation
+            values[CONF_GEO_SCALE] = values[CONF_GEO_SCALE] if scale is None else scale
+            if not errors:
+                self.options.update(values)
+                return await self._update_options()
+
+        def suggested(key):
+            return {} if values[key] is None else {"suggested_value": values[key]}
+
+        data_schema = {
+            vol.Required(CONF_GEO_ENABLED, default=values[CONF_GEO_ENABLED]): BooleanSelector(),
+            vol.Optional(CONF_GEO_LATITUDE, description=suggested(CONF_GEO_LATITUDE)): NumberSelector(
+                NumberSelectorConfig(
+                    min=-GEO_MAX_ABS_LATITUDE, max=GEO_MAX_ABS_LATITUDE, step="any", mode=NumberSelectorMode.BOX
+                )
+            ),
+            vol.Optional(CONF_GEO_LONGITUDE, description=suggested(CONF_GEO_LONGITUDE)): NumberSelector(
+                NumberSelectorConfig(min=-180, max=180, step="any", mode=NumberSelectorMode.BOX)
+            ),
+            # No min/max on rotation: any finite angle is accepted and normalised to [0, 360).
+            vol.Required(CONF_GEO_ROTATION, default=values[CONF_GEO_ROTATION]): NumberSelector(
+                NumberSelectorConfig(step="any", mode=NumberSelectorMode.BOX, unit_of_measurement="°")
+            ),
+            vol.Required(CONF_GEO_Y_DOWN, default=values[CONF_GEO_Y_DOWN]): BooleanSelector(),
+            vol.Required(CONF_GEO_SCALE, default=values[CONF_GEO_SCALE]): NumberSelector(
+                NumberSelectorConfig(min=GEO_MIN_SCALE, max=GEO_MAX_SCALE, step="any", mode=NumberSelectorMode.BOX)
+            ),
+        }
+        return self.async_show_form(
+            step_id="map_output",
+            data_schema=vol.Schema(data_schema),
+            errors=errors,
+            description_placeholders={
+                "home_latitude": f"{self.hass.config.latitude}",
+                "home_longitude": f"{self.hass.config.longitude}",
+                # A neutral value: the sentence around it is worded in en.json.
+                "trilat_state": "on" if self.options.get(CONF_TRILAT_ENABLED, DEFAULT_TRILAT_ENABLED) else "off",
             },
         )
 

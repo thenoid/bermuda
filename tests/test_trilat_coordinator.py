@@ -358,6 +358,8 @@ def test_trilat_diagnostics_has_counts_and_no_coordinates_when_redacted():
     assert data == {
         "enabled": True,
         "saved_positions": 5,
+        "geo_enabled": False,
+        "geo_anchor_saved": False,
         "placed_scanners": 4,
         "placed_scanners_per_floor": {"ground": 3, "upstairs": 1},
         "last_step_ms": 1.2,

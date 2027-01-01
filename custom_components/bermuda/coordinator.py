@@ -69,6 +69,12 @@ from .const import (
     CONF_DEVICES,
     CONF_DEVTRACK_TIMEOUT,
     CONF_FLOOR_VOTE,
+    CONF_GEO_ENABLED,
+    CONF_GEO_LATITUDE,
+    CONF_GEO_LONGITUDE,
+    CONF_GEO_ROTATION,
+    CONF_GEO_SCALE,
+    CONF_GEO_Y_DOWN,
     CONF_HISTORY_BACKEND,
     CONF_HISTORY_DEVICES,
     CONF_HISTORY_INFLUX_BUCKET,
@@ -90,6 +96,10 @@ from .const import (
     DEFAULT_ATTENUATION,
     DEFAULT_DEVTRACK_TIMEOUT,
     DEFAULT_FLOOR_VOTE,
+    DEFAULT_GEO_ENABLED,
+    DEFAULT_GEO_ROTATION,
+    DEFAULT_GEO_SCALE,
+    DEFAULT_GEO_Y_DOWN,
     DEFAULT_HISTORY_BACKEND,
     DEFAULT_HISTORY_INFLUX_VERIFY_SSL,
     DEFAULT_HISTORY_MAX_SIZE_MB,
@@ -104,6 +114,7 @@ from .const import (
     DOMAIN_PRIVATE_BLE_DEVICE,
     HISTORY_BACKEND_OFF,
     HISTORY_SECRET_KEYS,
+    LOCATION_OPTION_KEYS,
     METADEVICE_IBEACON_DEVICE,
     METADEVICE_TYPE_IBEACON_SOURCE,
     METADEVICE_TYPE_PRIVATE_BLE_SOURCE,
@@ -316,6 +327,12 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self.options[CONF_HISTORY_INFLUX_BUCKET] = ""
         self.options[CONF_HISTORY_INFLUX_TOKEN] = ""
         self.options[CONF_HISTORY_INFLUX_VERIFY_SSL] = DEFAULT_HISTORY_INFLUX_VERIFY_SSL
+        self.options[CONF_GEO_ENABLED] = DEFAULT_GEO_ENABLED
+        self.options[CONF_GEO_LATITUDE] = None  # None: use HA's home location
+        self.options[CONF_GEO_LONGITUDE] = None
+        self.options[CONF_GEO_ROTATION] = DEFAULT_GEO_ROTATION
+        self.options[CONF_GEO_Y_DOWN] = DEFAULT_GEO_Y_DOWN
+        self.options[CONF_GEO_SCALE] = DEFAULT_GEO_SCALE
 
         if hasattr(entry, "options"):
             # Firstly, on some calls (specifically during reload after settings changes)
@@ -345,6 +362,12 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     CONF_HISTORY_INFLUX_BUCKET,
                     CONF_HISTORY_INFLUX_TOKEN,
                     CONF_HISTORY_INFLUX_VERIFY_SSL,
+                    CONF_GEO_ENABLED,
+                    CONF_GEO_LATITUDE,
+                    CONF_GEO_LONGITUDE,
+                    CONF_GEO_ROTATION,
+                    CONF_GEO_Y_DOWN,
+                    CONF_GEO_SCALE,
                 ):
                     self.options[key] = val
 
@@ -1586,6 +1609,10 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         data: dict = {
             "enabled": bool(self.options.get(CONF_TRILAT_ENABLED)),
             "saved_positions": len(self.options.get(CONF_SCANNER_POSITIONS) or {}),
+            # Booleans only: the anchor itself is the home's GPS position.
+            "geo_enabled": bool(self.options.get(CONF_GEO_ENABLED)),
+            "geo_anchor_saved": self.options.get(CONF_GEO_LATITUDE) is not None
+            and self.options.get(CONF_GEO_LONGITUDE) is not None,
             "placed_scanners": len(self._trilat_anchors),
             "placed_scanners_per_floor": positioning.placed_per_floor(self._trilat_anchors),
             "last_step_ms": None
@@ -1970,10 +1997,18 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
         if redact:
             # Positions describe the layout of the home, and redact_data() only
-            # rewrites address-like strings, so drop them outright.
+            # rewrites address-like strings, so drop them outright. For the same
+            # reason mask the options that locate the home (the map anchor is its
+            # GPS position) or lay it out (the scanner positions).
+            located_options = None
             for device_out in out.values():
                 for key in [k for k in device_out if k.startswith("position_")]:
                     del device_out[key]
+                device_options = device_out.get("options") if isinstance(device_out, dict) else None
+                if isinstance(device_options, dict) and any(device_options.get(k) for k in LOCATION_OPTION_KEYS):
+                    if located_options is None:
+                        located_options = history_wiring.mask_secrets(device_options, LOCATION_OPTION_KEYS)
+                    device_out["options"] = located_options
             _stamp_redact = monotonic_time_coarse()
             out = cast("ServiceResponse", self.redact_data(out))
             _stamp_redact_elapsed = monotonic_time_coarse() - _stamp_redact

@@ -232,6 +232,61 @@ you choose, and writes to its own SQLite file or to an InfluxDB server, never
 to the HA recorder. To measure how accurate the estimates are in your home,
 see [the marked-spot walkthrough](docs/trilateration-walkthrough.md).
 
+### On HA's map (latitude/longitude, experimental)
+
+If you'd rather see the dot on Home Assistant's own map than on a floorplan,
+open Bermuda's options, choose **Map output (latitude/longitude)** and tick
+**Enable map output** (trilateration must be on too). Each tracked device then
+gets a separate **Map position** tracker (`device_tracker.<device>_map_position`),
+**disabled by default**: enable it on the devices you want on the map. The
+usual Bermuda tracker is not changed and still has no coordinates.
+
+Tell Bermuda where your floorplan sits on the globe:
+
+- **Anchor latitude/longitude**: where your scanner positions' origin (0, 0)
+  is, for example the house corner you measured from. In most map apps you can
+  right-click or long-press a spot to copy its coordinates. Leave both empty to
+  use Home Assistant's home location (fine if that is close to your origin).
+- **Rotation**: the compass direction the *top* of your floorplan faces, in
+  degrees clockwise from north (0 north, 90 east, 180 south, 270 west). Lay a
+  satellite view beside your plan and turn it until the walls line up, or read
+  the compass direction of one long wall off the map.
+- **y grows down the floorplan**: ticked (the default) if y increases towards
+  the bottom of the plan, like the image-style frame suggested above; unticked
+  if y increases upwards.
+- **Scale**: metres per unit of your scanner positions (leave at 1 for metres).
+
+A quick check: stand at the origin, then walk a few metres along your x axis,
+and see that the dot moves the same way on the map.
+
+The tracker's state is `home`, another zone's name, or `not_home`, worked out
+by HA from the coordinates. With no usable fix (too few scanners, or no fresh
+fix for 30 seconds) it has no coordinates and its state is `unknown`: it does
+*not* keep showing the last position, because a device that has left the house
+simply stops being heard. As for the Position sensor, the recorder never stores
+its `latitude`, `longitude` or `gps_accuracy`, so the map card cannot draw a
+trail of past positions for it.
+The anchor is your home's GPS position, so Bermuda's diagnostics download and
+redacted `dump_devices` output mask it (and the scanner positions).
+
+> [!WARNING]
+> **Do not attach a Map position tracker to a Person** unless you understand
+> the zone implications. A GPS-style tracker that reports coordinates inside
+> the home zone changes how HA works out the person's state and the zone's
+> person count; Bermuda's own tracker avoids this on purpose (see
+> [#761](https://github.com/agittins/bermuda/issues/761)). Keep using the usual
+> Bermuda tracker for presence, and use Map position only for display.
+
+Show it with a [map card](https://www.home-assistant.io/dashboards/map/) that
+lists the entities explicitly, so only the devices you chose appear:
+
+```yaml
+type: map
+entities:
+  - device_tracker.my_phone_map_position
+default_zoom: 20
+```
+
 ## FAQ
 
 See [The FAQ](https://github.com/agittins/bermuda/wiki/FAQ) in the Wiki!

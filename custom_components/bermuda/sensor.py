@@ -16,7 +16,6 @@ from homeassistant.const import (
     UnitOfLength,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import floor_registry as fr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
@@ -26,13 +25,12 @@ from .const import (
     ADDR_TYPE_PRIVATE_BLE_DEVICE,
     CONF_TRILAT_ENABLED,
     DEFAULT_TRILAT_ENABLED,
-    DOMAIN,
     SIGNAL_DEVICE_NEW,
     SIGNAL_SCANNERS_CHANGED,
     TRILAT_DEADBAND_M,
     TRILAT_STALE_AFTER,
 )
-from .entity import BermudaEntity, BermudaGlobalEntity
+from .entity import BermudaEntity, BermudaGlobalEntity, async_remove_suffixed_entities
 from .positioning import STATUS_STALE
 from .trilateration import STATUS_COLLINEAR, STATUS_OK
 
@@ -57,15 +55,7 @@ def _remove_position_entities(hass: HomeAssistant, entry: BermudaConfigEntry) ->
     reloads the entry) does not leave every device with an orphaned,
     "unavailable" Position entity.
     """
-    registry = er.async_get(hass)
-    for entity_entry in er.async_entries_for_config_entry(registry, entry.entry_id):
-        if (
-            entity_entry.domain == "sensor"
-            and entity_entry.platform == DOMAIN
-            and entity_entry.unique_id.endswith(POSITION_UNIQUE_ID_SUFFIX)
-        ):
-            _LOGGER.debug("Trilateration is off, removing %s", entity_entry.entity_id)
-            registry.async_remove(entity_entry.entity_id)
+    async_remove_suffixed_entities(hass, entry, "sensor", POSITION_UNIQUE_ID_SUFFIX, "Trilateration is off")
 
 
 async def async_setup_entry(
@@ -589,27 +579,14 @@ class PositionView:
         )
 
 
-class BermudaSensorPosition(BermudaEntity, SensorEntity):
+class BermudaPositionEntity(BermudaEntity):
     """
-    Estimated x/y position of a device (experimental trilateration).
-
-    The state is the estimate's accuracy in metres; the position itself is in
-    the ``x`` and ``y`` attributes (metres, in the frame the scanner positions
-    were entered in). Only created when CONF_TRILAT_ENABLED is on, and disabled
-    by default. ``x``, ``y`` and ``anchors`` are never stored by the recorder.
+    Base for entities that publish a device's trilateration fix (Position sensor, map tracker).
 
     Publishing is rate-limited by :meth:`_position_ratelimit`, which keeps its
-    own state and never touches ``_cached_ratelimit``'s.
+    own state and never touches ``_cached_ratelimit``'s. Subclasses read the
+    published view with :meth:`_position_current`.
     """
-
-    _attr_has_entity_name = True
-    _attr_translation_key = "position"
-    _attr_entity_registry_enabled_default = False
-    _attr_device_class = SensorDeviceClass.DISTANCE
-    _attr_native_unit_of_measurement = UnitOfLength.METERS
-    _attr_icon = "mdi:map-marker-radius"
-    # No state_class: this is not a measurement to graph or build statistics on.
-    _unrecorded_attributes = frozenset({ATTR_X, ATTR_Y, ATTR_ANCHORS})
 
     def __init__(
         self,
@@ -618,14 +595,8 @@ class BermudaSensorPosition(BermudaEntity, SensorEntity):
         address: str,
     ) -> None:
         super().__init__(coordinator, config_entry, address)
-        self.fr = fr.async_get(coordinator.hass)
         self._position_published: PositionView | None = None
         self._position_published_stamp: float = 0.0
-
-    @property
-    def unique_id(self):
-        """Return unique id for the entity."""
-        return f"{self._device.unique_id}{POSITION_UNIQUE_ID_SUFFIX}"
 
     def _position_view(self, nowstamp: float) -> PositionView:
         """Build the current view from the device, treating a fix older than TRILAT_STALE_AFTER as stale."""
@@ -690,6 +661,40 @@ class BermudaSensorPosition(BermudaEntity, SensorEntity):
         """Rate-limit once per coordinator update, so state and attributes always agree."""
         self._position_ratelimit()
         super()._handle_coordinator_update()
+
+
+class BermudaSensorPosition(BermudaPositionEntity, SensorEntity):
+    """
+    Estimated x/y position of a device (experimental trilateration).
+
+    The state is the estimate's accuracy in metres; the position itself is in
+    the ``x`` and ``y`` attributes (metres, in the frame the scanner positions
+    were entered in). Only created when CONF_TRILAT_ENABLED is on, and disabled
+    by default. ``x``, ``y`` and ``anchors`` are never stored by the recorder.
+    """
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "position"
+    _attr_entity_registry_enabled_default = False
+    _attr_device_class = SensorDeviceClass.DISTANCE
+    _attr_native_unit_of_measurement = UnitOfLength.METERS
+    _attr_icon = "mdi:map-marker-radius"
+    # No state_class: this is not a measurement to graph or build statistics on.
+    _unrecorded_attributes = frozenset({ATTR_X, ATTR_Y, ATTR_ANCHORS})
+
+    def __init__(
+        self,
+        coordinator: BermudaDataUpdateCoordinator,
+        config_entry: BermudaConfigEntry,
+        address: str,
+    ) -> None:
+        super().__init__(coordinator, config_entry, address)
+        self.fr = fr.async_get(coordinator.hass)
+
+    @property
+    def unique_id(self):
+        """Return unique id for the entity."""
+        return f"{self._device.unique_id}{POSITION_UNIQUE_ID_SUFFIX}"
 
     @property
     def native_value(self) -> float | None:
