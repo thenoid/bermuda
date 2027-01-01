@@ -61,6 +61,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -81,6 +82,13 @@ DEFAULT_MAX_BUFFER = 20_000  # samples held in memory at most; the oldest are dr
 DEFAULT_MIN_INTERVAL = 2.0  # s, a device is recorded at most this often
 DEFAULT_MAX_INTERVAL = 30.0  # s, ...and at least this often while it keeps reporting
 DEFAULT_DEADBAND_M = 0.5  # m, smaller moves (with no state change) are not recorded
+DEFAULT_MARKER_TIMEOUT = 5.0  # s record_marker waits for the backend before queueing the marker
+DEFAULT_MAX_PENDING_MARKERS = 200  # markers queued for the next flush at most
+
+# What PositionHistoryRecorder.async_record_marker did with a marker.
+MARKER_SAVED = "saved"  # written
+MARKER_QUEUED = "queued"  # not written yet: it goes out with the next flush
+MARKER_FAILED = "failed"  # not stored (refused, the queue is full, or history is not running)
 
 # SQLite backend defaults.
 SQLITE_DIRNAME = DOMAIN
@@ -773,6 +781,15 @@ class PositionHistoryRecorder:
     tasks when it stops) never cancels a write half-way. The next flush, or
     :meth:`async_stop`, waits for that write and puts the batch back if it
     did not succeed.
+
+    Markers: :meth:`async_record_marker` never waits for a flush in progress
+    and waits at most ``marker_timeout`` seconds for the backend; a marker
+    that is not written by then is queued (at most ``max_pending_markers``)
+    and written first by the next flush.
+
+    Samples a backend reports as rejected (its ``rejected`` counter; bad
+    content, or a chunk the server refused) are counted as dropped, not
+    written; the rest of their batch still counts as written.
     """
 
     def __init__(
@@ -787,6 +804,8 @@ class PositionHistoryRecorder:
         max_interval: float = DEFAULT_MAX_INTERVAL,
         deadband_m: float = DEFAULT_DEADBAND_M,
         devices: Iterable[str] | None = None,
+        marker_timeout: float = DEFAULT_MARKER_TIMEOUT,
+        max_pending_markers: int = DEFAULT_MAX_PENDING_MARKERS,
     ) -> None:
         self._hass = hass
         self.backend = backend
@@ -800,6 +819,9 @@ class PositionHistoryRecorder:
         self._last: dict[str, PositionSample] = {}
         self._layout: dict[str, tuple] = {}
         self._layout_pending: list[LayoutEntry] = []
+        self._markers: deque[Marker] = deque()
+        self._marker_timeout = marker_timeout
+        self._max_pending_markers = max(1, int(max_pending_markers))
         self._flush_lock = asyncio.Lock()
         self._flush_task: asyncio.Task | None = None
         # A batch write whose flush was cancelled while it ran: (write task, batch).
@@ -810,6 +832,8 @@ class PositionHistoryRecorder:
         self.set_devices(devices)
         self.written = 0
         self.dropped = 0
+        self.markers_written = 0
+        self.markers_dropped = 0
 
     @property
     def running(self) -> bool:
@@ -821,6 +845,11 @@ class PositionHistoryRecorder:
         return len(self._buffer)
 
     @property
+    def pending_markers(self) -> int:
+        """Markers waiting for the next flush."""
+        return len(self._markers)
+
+    @property
     def stats(self) -> dict[str, Any]:
         """Counters for diagnostics."""
         return {
@@ -828,6 +857,9 @@ class PositionHistoryRecorder:
             "buffered": len(self._buffer),
             "written": self.written,
             "dropped": self.dropped,
+            "markers_written": self.markers_written,
+            "markers_pending": len(self._markers),
+            "markers_dropped": self.markers_dropped,
         }
 
     @callback
@@ -874,6 +906,14 @@ class PositionHistoryRecorder:
                 _LOGGER.warning("Position history: %d samples could not be written before shutdown", len(self._buffer))
                 self.dropped += len(self._buffer)
                 self._buffer.clear()
+            if self._markers:
+                _LOGGER.warning(
+                    "Position history: %d markers could not be written before shutdown: %s",
+                    len(self._markers),
+                    ", ".join(repr(m.label) for m in self._markers),
+                )
+                self.markers_dropped += len(self._markers)
+                self._markers.clear()
         finally:
             await self.backend.async_stop()
 
@@ -953,12 +993,71 @@ class PositionHistoryRecorder:
             queued = True
         return queued
 
-    async def async_record_marker(self, marker: Marker) -> bool:
-        """Write a ground-truth marker now (not buffered). Returns True once it is stored."""
+    async def async_record_marker(self, marker: Marker) -> str:
+        """
+        Write a ground-truth marker now; returns MARKER_SAVED, MARKER_QUEUED or MARKER_FAILED.
+
+        Answers within ``marker_timeout`` seconds: it does not wait for a
+        flush in progress, and a write that fails (transiently) or is still
+        running by then leaves the marker queued for the next flush. A marker
+        the backend refuses is not queued (it would be refused again).
+        """
         if not self.running:
-            return False
-        async with self._flush_lock:
-            return bool(await self._call(self.backend.async_record_marker(marker)))
+            return MARKER_FAILED
+        # A tracked task, so HA waits for it at shutdown; it is never cancelled from here.
+        task = self._hass.async_create_task(
+            self._call(self.backend.async_record_marker(marker)), "bermuda position history marker", eager_start=True
+        )
+        try:
+            done, _pending = await asyncio.wait([task], timeout=self._marker_timeout)
+        except asyncio.CancelledError:
+            task.add_done_callback(partial(self._marker_settled, marker))
+            raise
+        if not done:
+            # Still going: queue it if it ends up not written.
+            task.add_done_callback(partial(self._marker_settled, marker))
+            return MARKER_QUEUED
+        return self._marker_settled(marker, task)
+
+    def _marker_settled(self, marker: Marker, task: asyncio.Task) -> str:
+        """Account for a finished marker write, queueing the marker if it was not written."""
+        result = None if task.cancelled() else task.result()
+        if result:
+            self.markers_written += 1
+            return MARKER_SAVED
+        if result is None and not task.cancelled():
+            # The backend refused it (logged): never retry what may be poison data.
+            self.markers_dropped += 1
+            return MARKER_FAILED
+        return self._queue_marker(marker)
+
+    def _queue_marker(self, marker: Marker) -> str:
+        if not self.backend.available or len(self._markers) >= self._max_pending_markers:
+            self.markers_dropped += 1
+            _LOGGER.warning(
+                "Position history: marker %r could not be written and cannot be queued (%s)",
+                marker.label,
+                "history is not running" if not self.backend.available else "too many markers are waiting",
+            )
+            return MARKER_FAILED
+        self._markers.append(marker)
+        _LOGGER.info(
+            "Position history: marker %r not written yet; it will be written with the next flush", marker.label
+        )
+        return MARKER_QUEUED
+
+    async def _write_markers(self) -> None:
+        """Write the queued markers in order; stop at the first one that fails transiently."""
+        while self._markers and self.backend.available:
+            marker = self._markers[0]
+            result = await self._call(self.backend.async_record_marker(marker))
+            if result is False:
+                return
+            self._markers.popleft()
+            if result:
+                self.markers_written += 1
+            else:
+                self.markers_dropped += 1
 
     @callback
     def _schedule_flush(self) -> None:
@@ -990,11 +1089,22 @@ class PositionHistoryRecorder:
             self._buffer.popleft()
             self.dropped += 1
 
+    def _backend_rejected(self) -> int:
+        rejected = getattr(self.backend, "rejected", 0)
+        return rejected if isinstance(rejected, int) else 0
+
+    async def _write_batch(self, batch: list[PositionSample]) -> tuple[bool | None, int]:
+        """Write a batch: the backend's result (see _call) and how many of its samples the backend rejected."""
+        before = self._backend_rejected()
+        result = await self._call(self.backend.async_record(batch))
+        return result, min(max(self._backend_rejected() - before, 0), len(batch))
+
     def _settle(self, task: asyncio.Task, batch: list[PositionSample]) -> bool:
         """Account for a finished batch write. Returns True if the batch was written."""
-        result = None if task.cancelled() else task.result()
+        result, rejected = (None, 0) if task.cancelled() else task.result()
         if result:
-            self.written += len(batch)
+            self.written += len(batch) - rejected
+            self.dropped += rejected
             return True
         if (result is False or task.cancelled()) and self.backend.available:
             # Transient (or cancelled inside the backend): keep the batch and retry on the next flush.
@@ -1040,17 +1150,21 @@ class PositionHistoryRecorder:
             before = self.written
             if self._inflight is not None:
                 await self._wait_write(*self._inflight)
+            if self._markers and self.backend.available:
+                await self._write_markers()
             if self._layout_pending and self.backend.available:
                 await self._write_layout()
             while self._buffer and self.backend.available:
                 batch = [self._buffer.popleft() for _ in range(min(self._batch_size, len(self._buffer)))]
                 # A tracked (not background) task: HA waits for these at shutdown instead of cancelling them.
                 task = self._hass.async_create_task(
-                    self._call(self.backend.async_record(batch)), "bermuda position history write", eager_start=True
+                    self._write_batch(batch), "bermuda position history write", eager_start=True
                 )
                 if not await self._wait_write(task, batch):
                     break
-            if not self.backend.available and self._buffer:
+            if not self.backend.available:
                 self.dropped += len(self._buffer)
                 self._buffer.clear()
+                self.markers_dropped += len(self._markers)
+                self._markers.clear()
             return self.written - before

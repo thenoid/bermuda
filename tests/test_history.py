@@ -20,6 +20,9 @@ from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.bermuda import history
 from custom_components.bermuda.history import (
+    MARKER_FAILED,
+    MARKER_QUEUED,
+    MARKER_SAVED,
     SCHEMA_VERSION,
     HistoryBackend,
     LayoutEntry,
@@ -70,6 +73,9 @@ class FakeBackend(HistoryBackend):
         self.cancel_next = False  # the backend's own await gets cancelled
         self.layout_raise_next = False
         self.gate: asyncio.Event | None = None
+        self.marker_gate: asyncio.Event | None = None
+        self.marker_fail_next = 0  # transient marker failures to report
+        self.marker_calls = 0
         self.stopped = False
 
     @property
@@ -96,6 +102,12 @@ class FakeBackend(HistoryBackend):
         return True
 
     async def async_record_marker(self, marker):
+        self.marker_calls += 1
+        if self.marker_gate is not None:
+            await self.marker_gate.wait()
+        if self.marker_fail_next:
+            self.marker_fail_next -= 1
+            return False
         self.markers.append(marker)
         return True
 
@@ -162,7 +174,7 @@ async def test_record_is_rejected_until_started(hass: HomeAssistant):
     rec = PositionHistoryRecorder(hass, FakeBackend())
     assert rec.record(_sample()) is False
     assert rec.buffered == 0
-    assert await rec.async_record_marker(Marker(T0, None, "x", None, 1.0, 1.0)) is False
+    assert await rec.async_record_marker(Marker(T0, None, "x", None, 1.0, 1.0)) == MARKER_FAILED
     assert rec.record_layout({"sc:01": (0.0, 0.0, None)}) is False
 
 
@@ -263,13 +275,21 @@ async def test_stalled_backend_drops_oldest_with_warning(hass: HomeAssistant, ca
     backend.gate.set()
     await rec.async_stop()
     assert [s.device_address for s in backend.written] == ["s0", "s1", "s4", "s5", "s6", "s7"]
-    assert rec.stats == {"running": False, "buffered": 0, "written": 6, "dropped": 2}
+    assert rec.stats == {
+        "running": False,
+        "buffered": 0,
+        "written": 6,
+        "dropped": 2,
+        "markers_written": 0,
+        "markers_pending": 0,
+        "markers_dropped": 0,
+    }
 
 
 async def test_markers_and_layout_go_through(hass: HomeAssistant):
     rec, backend = await _recorder(hass)
     marker = Marker(T0, T0 + 60, "sofa", "ground", 3.0, 4.0, note="left cushion", area_id="living_room")
-    assert await rec.async_record_marker(marker)
+    assert await rec.async_record_marker(marker) == MARKER_SAVED
     assert backend.markers == [marker]
     anchors = {"sc:01": (0.0, 0.0, "ground", "Hall"), "sc:02": (5.0, 0.0, "ground")}
     assert rec.record_layout(anchors, ts=T0)
@@ -278,6 +298,103 @@ async def test_markers_and_layout_go_through(hass: HomeAssistant):
     await rec.async_flush()
     assert [[e.scanner_address for e in batch] for batch in backend.layouts] == [["sc:01", "sc:02", "sc:02"]]
     assert backend.layouts[0][0] == LayoutEntry(T0, "sc:01", "Hall", 0.0, 0.0, "ground")
+    await rec.async_stop()
+
+
+async def test_marker_does_not_wait_for_a_stalled_flush(hass: HomeAssistant):
+    """A flush stuck in the backend (eg InfluxDB retrying) must not hold up record_marker."""
+    backend = FakeBackend()
+    backend.gate = asyncio.Event()
+    rec, _ = await _recorder(hass, backend, batch_size=1)
+    rec.record(_sample())  # a full batch: the flush starts and stalls
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert rec._flush_lock.locked()
+    marker = Marker(T0, None, "sofa", None, 1.0, 2.0)
+    assert await asyncio.wait_for(rec.async_record_marker(marker), 1) == MARKER_SAVED
+    assert backend.markers == [marker]
+    backend.gate.set()
+    await rec.async_stop()
+
+
+async def test_failed_marker_is_queued_and_written_with_the_next_flush(hass: HomeAssistant, caplog):
+    backend = FakeBackend()
+    rec, _ = await _recorder(hass, backend, max_pending_markers=2)
+    backend.marker_fail_next = 4  # the history backend is down for a while
+    first, second, third = (Marker(T0 + i, None, f"m{i}", None, 1.0, 1.0) for i in range(3))
+    assert await rec.async_record_marker(first) == MARKER_QUEUED
+    assert await rec.async_record_marker(second) == MARKER_QUEUED
+    with caplog.at_level(logging.WARNING):
+        assert await rec.async_record_marker(third) == MARKER_FAILED, "the queue is bounded"
+    assert "cannot be queued" in caplog.text
+    assert rec.pending_markers == 2
+    await rec.async_flush()  # still down: the queue is kept, in order
+    assert rec.pending_markers == 2
+    assert backend.markers == []
+    rec.record(_sample())
+    await rec.async_flush()  # back up: queued markers go first, then the samples
+    assert backend.markers == [first, second]
+    assert len(backend.written) == 1
+    assert rec.stats["markers_written"] == 2
+    assert rec.stats["markers_pending"] == 0
+    assert rec.stats["markers_dropped"] == 1
+    await rec.async_stop()
+
+
+async def test_slow_marker_write_answers_queued_in_time(hass: HomeAssistant):
+    """A backend that does not answer within marker_timeout: the caller hears "queued" at once."""
+    backend = FakeBackend()
+    backend.marker_gate = asyncio.Event()
+    rec, _ = await _recorder(hass, backend, marker_timeout=0.05)
+    slow = Marker(T0, None, "slow", None, 1.0, 1.0)
+    assert await asyncio.wait_for(rec.async_record_marker(slow), 1) == MARKER_QUEUED
+    assert rec.pending_markers == 0, "still being written: not queued twice"
+    # The write finishes but fails: now the marker waits for the next flush.
+    backend.marker_fail_next = 1
+    backend.marker_gate.set()
+    await hass.async_block_till_done()
+    assert rec.pending_markers == 1
+    await rec.async_flush()
+    assert backend.markers == [slow]
+
+    # A slow write that ends up succeeding is not queued at all.
+    backend.marker_gate = asyncio.Event()
+    late = Marker(T0 + 1, None, "late", None, 1.0, 1.0)
+    assert await rec.async_record_marker(late) == MARKER_QUEUED
+    backend.marker_gate.set()
+    await hass.async_block_till_done()
+    assert rec.pending_markers == 0
+    assert backend.markers == [slow, late]
+    await rec.async_stop()
+
+
+async def test_markers_still_queued_at_stop_are_dropped_with_a_warning(hass: HomeAssistant, caplog):
+    backend = FakeBackend()
+    rec, _ = await _recorder(hass, backend)
+    backend.marker_fail_next = 10
+    assert await rec.async_record_marker(Marker(T0, None, "kitchen", None, 1.0, 1.0)) == MARKER_QUEUED
+    with caplog.at_level(logging.WARNING):
+        await rec.async_stop()
+    assert "1 markers could not be written before shutdown: 'kitchen'" in caplog.text
+    assert rec.stats["markers_dropped"] == 1
+    assert rec.pending_markers == 0
+
+
+async def test_rejected_samples_count_as_dropped_not_written(hass: HomeAssistant):
+    class Rejecting(FakeBackend):
+        rejected = 0
+
+        async def async_record(self, samples):
+            self.rejected += 1  # one sample of the batch refused, the rest written
+            return await super().async_record(samples[1:])
+
+    backend = Rejecting()
+    rec, _ = await _recorder(hass, backend)
+    for i in range(3):
+        rec.record(_sample(addr=f"d{i}"))
+    assert await rec.async_flush() == 2
+    assert rec.stats["written"] == 2
+    assert rec.stats["dropped"] == 1
     await rec.async_stop()
 
 
@@ -321,7 +438,9 @@ async def test_stop_after_cancelled_flush_loses_nothing(hass: HomeAssistant):
     await rec.async_stop()  # must not raise CancelledError
     assert [s.device_address for s in backend.written] == ["a", "b", "c"], "written once each, in order"
     assert backend.stopped
-    assert rec.stats == {"running": False, "buffered": 0, "written": 3, "dropped": 0}
+    assert rec.stats["written"] == 3
+    assert rec.stats["dropped"] == 0
+    assert rec.stats["buffered"] == 0
 
 
 async def test_cancelled_flush_is_settled_by_the_next_flush(hass: HomeAssistant):
@@ -443,7 +562,7 @@ async def test_sqlite_schema_creation(hass: HomeAssistant, tmp_path, executor_th
     rec, _ = await _recorder(hass, SqliteHistoryBackend(hass, path))
     rec.record(_sample())
     rec.record_layout({"sc:01": (0.0, 0.0, "ground")}, ts=T0)
-    assert await rec.async_record_marker(Marker(T0, None, "m", None, 1.0, 1.0))
+    assert await rec.async_record_marker(Marker(T0, None, "m", None, 1.0, 1.0)) == MARKER_SAVED
     assert await rec.async_flush() == 1
     await rec.async_stop()
     loop_thread = threading.get_ident()
@@ -568,9 +687,10 @@ async def test_sqlite_bad_samples_are_skipped_not_fatal(hass: HomeAssistant, tmp
     assert _rows(path, "SELECT device_address FROM samples ORDER BY ts") == [("good1",), ("good2",)]
     # A bad marker is refused on its own, too.
     rec, _ = await _recorder(hass, backend)
-    assert await rec.async_record_marker(Marker(T0, None, None, None, None, None)) is False
+    assert await rec.async_record_marker(Marker(T0, None, None, None, None, None)) == MARKER_FAILED
+    assert rec.pending_markers == 0, "a refused marker is not queued"
     assert backend.available
-    assert await rec.async_record_marker(Marker(T0, None, "fine", None, None, None))
+    assert await rec.async_record_marker(Marker(T0, None, "fine", None, None, None)) == MARKER_SAVED
     await rec.async_stop()
 
 
@@ -607,7 +727,8 @@ async def test_sqlite_samples_markers_layout_roundtrip(hass: HomeAssistant, tmp_
     rec.record(_sample(T0, x=1.25, y=float("nan")))
     rec.record(_sample(T0 + 1, addr="bb", x=None, y=None, status="insufficient_anchors", anchors=1, ranges=()))
     rec.record_layout({"sc:01": (0.0, 0.5, "ground", "Hall")}, ts=T0)
-    assert await rec.async_record_marker(Marker(T0, None, "sofa", "ground", 3.0, 4.0, "n", "aa", "living_room"))
+    marker = Marker(T0, None, "sofa", "ground", 3.0, 4.0, "n", "aa", "living_room")
+    assert await rec.async_record_marker(marker) == MARKER_SAVED
     await rec.async_stop()
     rows = _rows(path, "SELECT ts, device_address, x, y, status, anchors, ranges FROM samples ORDER BY ts")
     assert rows[0][:6] == (T0, "aa:bb:cc:dd:ee:01", 1.25, None, "ok", 3)

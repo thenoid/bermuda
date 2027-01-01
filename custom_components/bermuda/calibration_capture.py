@@ -29,6 +29,12 @@ The maths is in ``calibration.py``; this module is the Home Assistant side.
     Deletes one stored spot, or all of them.
 
 All four are admin-only: they reveal the home's layout and change options.
+
+Saving: ``Store.async_save`` logs a failed write and returns normally, so the
+store used here records whether its last write reached the disk. A capture
+whose save failed is reported with ``persisted: false`` and a warning, stays
+usable in memory, and the save is retried every ``SAVE_RETRY_INTERVAL``
+seconds (and with any later save) until it succeeds.
 Captured samples are keyed by scanner address with the scanner's unique_id
 alongside, so a spot captured before a scanner changed address still counts.
 """
@@ -90,6 +96,7 @@ DEFAULT_DURATION = 60.0
 MIN_DURATION = 5.0
 MAX_DURATION = 600.0
 OFFSET_LIMIT = 127  # as the options flow clamps offsets
+SAVE_RETRY_INTERVAL = 60.0  # s between attempts to save captures after a failed save
 
 ATTR_DEVICE = "device"
 ATTR_X = "x"
@@ -115,6 +122,27 @@ ERR_NO_CAPTURES = "calibration_no_captures"
 ERR_NO_POSITIONS = "calibration_no_positions"
 ERR_NO_POSITIONS_ON_FLOOR = "calibration_no_positions_on_floor"
 ERR_NO_SAMPLES = "calibration_no_samples"
+
+
+class _CaptureStore(Store[dict[str, Any]]):
+    """
+    A Store that remembers whether its last write reached the disk.
+
+    ``Store.async_save`` logs a failed write (``WriteError``,
+    ``SerializationError``) and returns as if it had worked. ``last_write_ok``
+    is True or False after a write, and None when no write ran (eg if the
+    Store internals change, in which case a save is trusted as before).
+    """
+
+    last_write_ok: bool | None = None
+
+    async def _async_write_data(self, *args: Any, **kwargs: Any) -> None:
+        try:
+            await super()._async_write_data(*args, **kwargs)
+        except BaseException:
+            self.last_write_ok = False
+            raise
+        self.last_write_ok = True
 
 
 def storage_key(entry_id: str) -> str:
@@ -205,8 +233,10 @@ class CalibrationManager:
         self._hass = hass
         self._coordinator = coordinator
         self._entry = entry
-        self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, storage_key(entry.entry_id))
+        self._store = _CaptureStore(hass, STORAGE_VERSION, storage_key(entry.entry_id))
         self._captures: list[dict[str, Any]] | None = None
+        self._unsaved = False  # the last save failed: the stored list differs from the one in memory
+        self._unsub_save_retry: Callable[[], None] | None = None
         self._load_lock = asyncio.Lock()
         self._sessions: dict[str, CaptureSession] = {}
 
@@ -239,6 +269,13 @@ class CalibrationManager:
         """
         for service in (SERVICE_CAPTURE, SERVICE_STATUS, SERVICE_SOLVE, SERVICE_CLEAR):
             self._hass.services.async_remove(DOMAIN, service)
+        if self._unsub_save_retry is not None:
+            self._unsub_save_retry()
+            self._unsub_save_retry = None
+        if self._unsaved:
+            _LOGGER.warning(
+                "Calibration captures could not be saved; the spots captured since the last successful save are lost"
+            )
         for session in list(self._sessions.values()):
             self._stop_session(session)
             if not session.future.done():
@@ -259,8 +296,43 @@ class CalibrationManager:
                 self._captures = captures
         return self._captures
 
-    async def _async_save(self) -> None:
-        await self._store.async_save({"captures": list(self._captures or [])})
+    async def _async_save(self) -> bool:
+        """
+        Save the captures. Returns True if they reached the disk.
+
+        On failure (logged) the captures stay in memory and the save is
+        retried every SAVE_RETRY_INTERVAL seconds until it works.
+        """
+        self._store.last_write_ok = None
+        try:
+            await self._store.async_save({"captures": list(self._captures or [])})
+        except (OSError, HomeAssistantError) as err:
+            _LOGGER.debug("Calibration captures save raised %s", type(err).__name__)
+            saved = False
+        else:
+            saved = self._store.last_write_ok is not False
+        if saved:
+            if self._unsaved:
+                _LOGGER.info("Calibration captures saved after an earlier failure")
+            self._unsaved = False
+            if self._unsub_save_retry is not None:
+                self._unsub_save_retry()
+                self._unsub_save_retry = None
+            return True
+        self._unsaved = True
+        _LOGGER.warning(
+            "Could not save the calibration captures (see the error above); they are kept in memory"
+            " and saving is retried every %.0f s",
+            SAVE_RETRY_INTERVAL,
+        )
+        if self._unsub_save_retry is None:
+            self._unsub_save_retry = async_call_later(self._hass, SAVE_RETRY_INTERVAL, self._async_retry_save)
+        return False
+
+    async def _async_retry_save(self, _now: datetime) -> None:
+        self._unsub_save_retry = None
+        if self._unsaved:
+            await self._async_save()
 
     # --- capture -------------------------------------------------------------------
 
@@ -429,13 +501,8 @@ class CalibrationManager:
             }
             captures = await self.async_load()
             captures.append(capture)
-            persisted = True
-            try:
-                await self._async_save()
-            except (OSError, HomeAssistantError):
-                # Kept in memory for this run; the caller must not be left waiting.
-                _LOGGER.exception("Could not save the calibration captures")
-                persisted = False
+            # On failure the spot stays in memory for this run (and saving is retried).
+            persisted = await self._async_save()
             stored = True
             summary = self._session_summary(
                 session, stored=True, status="done", capture_id=capture["id"], persisted=persisted
@@ -499,7 +566,8 @@ class CalibrationManager:
             summary["persisted"] = persisted
         if persisted is False:
             summary["warning"] = (
-                "The spot could not be saved to disk (see the log). It can be used until Home Assistant restarts."
+                "The spot could not be saved to disk (see the log). It can be used until Home Assistant restarts"
+                " or Bermuda reloads; saving is retried every minute."
             )
         return summary
 
@@ -544,6 +612,8 @@ class CalibrationManager:
             ],
             "active": active,
             "placed_scanners": len(self._placements()),
+            # False while the last save failed (it is being retried).
+            "persisted": not self._unsaved,
         }
 
     async def async_service_clear(self, call: ServiceCall) -> ServiceResponse:
@@ -557,8 +627,8 @@ class CalibrationManager:
             keep = []
         removed = len(captures) - len(keep)
         captures[:] = keep
-        await self._async_save()
-        return {"removed": removed, "remaining": len(keep)}
+        persisted = await self._async_save()
+        return {"removed": removed, "remaining": len(keep), "persisted": persisted}
 
     # --- solve ---------------------------------------------------------------------
 

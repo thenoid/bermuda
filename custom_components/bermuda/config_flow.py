@@ -39,6 +39,7 @@ from .const import (
     CONF_HISTORY_BACKEND,
     CONF_HISTORY_DEVICES,
     CONF_HISTORY_INFLUX_BUCKET,
+    CONF_HISTORY_INFLUX_CLEAR_TOKEN,
     CONF_HISTORY_INFLUX_ORG,
     CONF_HISTORY_INFLUX_TOKEN,
     CONF_HISTORY_INFLUX_URL,
@@ -74,6 +75,7 @@ from .const import (
     DOMAIN,
     DOMAIN_PRIVATE_BLE_DEVICE,
     HISTORY_BACKEND_INFLUXDB,
+    HISTORY_BACKEND_OFF,
     HISTORY_BACKENDS,
     NAME,
     PROJECT_URL,
@@ -415,11 +417,15 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
 
         The device list is empty by default: nothing is recorded until devices
         are chosen. The InfluxDB token is never shown: leave its field empty to
-        keep the saved one. Choosing InfluxDB checks the settings with one
-        empty write before saving (see history_influx.async_validate_influx).
+        keep the saved one, or tick "remove the saved token"; choosing Off
+        removes it too. Clearing the URL, organisation or bucket field clears
+        the saved value (the form leaves an emptied field out of its input).
+        Choosing InfluxDB checks the settings by writing one ``bermuda_check``
+        point before saving (see history_influx.async_validate_influx).
         """
         self.devices = self.config_entry.runtime_data.coordinator.devices
         errors: dict[str, str] = {}
+        influx_message = ""
         saved_token = self.options.get(CONF_HISTORY_INFLUX_TOKEN) or ""
         values = {
             CONF_HISTORY_BACKEND: self.options.get(CONF_HISTORY_BACKEND, DEFAULT_HISTORY_BACKEND),
@@ -435,14 +441,22 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
         }
 
         if user_input is not None:
+            text_keys = (CONF_HISTORY_INFLUX_URL, CONF_HISTORY_INFLUX_ORG, CONF_HISTORY_INFLUX_BUCKET)
             for key in values:
                 if key in user_input:
                     values[key] = user_input[key]
-            for key in (CONF_HISTORY_INFLUX_URL, CONF_HISTORY_INFLUX_ORG, CONF_HISTORY_INFLUX_BUCKET):
+                elif key in text_keys:
+                    # These fields are only pre-filled (suggested), so an emptied field is left out.
+                    values[key] = ""
+            for key in text_keys:
                 values[key] = str(values[key] or "").strip()
             values[CONF_HISTORY_DEVICES] = [str(address) for address in values[CONF_HISTORY_DEVICES] or []]
             values[CONF_HISTORY_INFLUX_VERIFY_SSL] = bool(values[CONF_HISTORY_INFLUX_VERIFY_SSL])
-            token = str(user_input.get(CONF_HISTORY_INFLUX_TOKEN) or "").strip() or saved_token
+            token = str(user_input.get(CONF_HISTORY_INFLUX_TOKEN) or "").strip()
+            if not token and not user_input.get(CONF_HISTORY_INFLUX_CLEAR_TOKEN):
+                token = saved_token
+            if values[CONF_HISTORY_BACKEND] == HISTORY_BACKEND_OFF:
+                token = ""  # history off: do not keep a credential around
             for key, low, high in (
                 (CONF_HISTORY_RETENTION_DAYS, 1, 3650),
                 (CONF_HISTORY_MAX_SIZE_MB, 10, 1_000_000),
@@ -457,11 +471,13 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             elif values[CONF_HISTORY_BACKEND] == HISTORY_BACKEND_INFLUXDB and not errors:
                 if not is_valid_url(values[CONF_HISTORY_INFLUX_URL]):
                     errors[CONF_HISTORY_INFLUX_URL] = ERROR_INVALID_URL
+                elif not values[CONF_HISTORY_INFLUX_ORG]:
+                    errors[CONF_HISTORY_INFLUX_ORG] = "influx_org_required"
                 elif not values[CONF_HISTORY_INFLUX_BUCKET]:
                     errors[CONF_HISTORY_INFLUX_BUCKET] = "influx_bucket_required"
                 elif not token:
                     errors[CONF_HISTORY_INFLUX_TOKEN] = "influx_token_required"
-                elif error := await async_validate_influx(
+                elif check := await async_validate_influx(
                     self.hass,
                     values[CONF_HISTORY_INFLUX_URL],
                     values[CONF_HISTORY_INFLUX_ORG],
@@ -469,10 +485,14 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                     token,
                     verify_ssl=values[CONF_HISTORY_INFLUX_VERIFY_SSL],
                 ):
-                    errors["base"] = error
+                    errors["base"] = check.error
+                    influx_message = check.message
             if not errors:
                 self.options.update(values)
-                self.options[CONF_HISTORY_INFLUX_TOKEN] = token
+                if token:
+                    self.options[CONF_HISTORY_INFLUX_TOKEN] = token
+                else:
+                    self.options.pop(CONF_HISTORY_INFLUX_TOKEN, None)
                 return await self._update_options()
 
         data_schema = {
@@ -508,6 +528,10 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             ): TextSelector(),
             # Never pre-filled: the saved token stays on the server side.
             vol.Optional(CONF_HISTORY_INFLUX_TOKEN): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
+        }
+        if saved_token:
+            data_schema[vol.Optional(CONF_HISTORY_INFLUX_CLEAR_TOKEN, default=False)] = BooleanSelector()
+        data_schema |= {
             vol.Optional(
                 CONF_HISTORY_INFLUX_VERIFY_SSL, default=values[CONF_HISTORY_INFLUX_VERIFY_SSL]
             ): BooleanSelector(),
@@ -519,6 +543,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             description_placeholders={
                 "path": default_sqlite_path(self.hass),
                 "token_state": "saved" if saved_token else "not set",
+                "influx_message": influx_message,
             },
         )
 

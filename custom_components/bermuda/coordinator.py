@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import voluptuous as vol
 import yaml
@@ -51,6 +51,7 @@ from homeassistant.helpers.device_registry import (
     EventDeviceRegistryUpdatedData,
 )
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util.dt import get_age, now
 
@@ -120,7 +121,7 @@ from .const import (
     TRILAT_STEP_WARN,
     UPDATE_INTERVAL,
 )
-from .history import Marker
+from .history import MARKER_QUEUED, MARKER_SAVED, Marker
 from .scanner_identity import MATCH_ADDRESS, resolve_scanner_entries
 from .util import mac_explode_formats, mac_norm
 
@@ -137,6 +138,9 @@ if TYPE_CHECKING:
 Cancellable = Callable[[], None]
 
 MARKER_MAX_DURATION = 24 * 3600  # s, the longest duration_s record_marker accepts
+# s without placed scanners (while history has devices to record) before warning that
+# nothing is recorded: remote scanners can take a while to connect after a restart.
+HISTORY_IDLE_GRACE = 120.0
 
 
 def _finite_number(value) -> float:
@@ -356,6 +360,10 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self.history_recorder: PositionHistoryRecorder | None = None
         self._history_devices: frozenset[str] = history_wiring.history_devices(self.options)
         self._history_unsub_stop: Cancellable | None = None
+        # Since when (monotonic) history has had devices to record but no way to record
+        # them, and whether that was logged; see _warn_if_history_idle.
+        self._history_idle_since: float | None = None
+        self._history_idle_warned = False
         self._refresh_trilat_anchors()
         # self.updaters: dict[str, BermudaPBDUCoordinator] = {}
 
@@ -374,8 +382,14 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             SupportsResponse.ONLY,
         )
 
-        # Register the record_marker service (ground truth for the position history)
-        hass.services.async_register(
+        # Register the record_marker service (ground truth for the position history).
+        # Admin-only like dump_devices and the calibration services: markers go into a
+        # file or database together with the home's layout, and a non-admin user could
+        # otherwise fill it or spoil a walkthrough. The person doing the walkthrough (from
+        # the companion app) is an administrator; automations and scripts, which carry no
+        # user, are unaffected.
+        async_register_admin_service(
+            hass,
             DOMAIN,
             "record_marker",
             self.service_record_marker,
@@ -797,6 +811,8 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 self._refresh_positions(nowstamp)
                 if self.history_recorder is not None:
                     self._record_history_samples(nowstamp)
+            if self.history_recorder is not None and self._history_devices:
+                self._warn_if_history_idle(nowstamp)
 
             # We might need to freshen deliberately on first start if no new scanners
             # were discovered in the first scan update. This is likely if nothing has changed
@@ -1607,6 +1623,8 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             # The backend has logged why.
             return False
         self.history_recorder = recorder
+        self._history_idle_since = None
+        self._history_idle_warned = False
         self._history_unsub_stop = self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._async_history_on_stop)
         if not self._history_devices:
             _LOGGER.info(
@@ -1641,6 +1659,38 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 # Not known, or not solved this cycle (no new advert): nothing new to record.
                 continue
             recorder.record(history_wiring.sample_from_device(device, wall, nowstamp))
+
+    def _warn_if_history_idle(self, nowstamp: float) -> None:
+        """
+        Warn once if devices are chosen for the position history but none can be recorded.
+
+        That is when trilateration is off, or no scanner is placed (after
+        HISTORY_IDLE_GRACE seconds, since scanners appear a while after a
+        restart). Only markers are recorded then. One warning per recorder
+        run; it is logged again only after the situation was fixed and came back.
+        """
+        if not self.options.get(CONF_TRILAT_ENABLED):
+            reason, grace = "trilateration is turned off", 0.0
+        elif not self._trilat_anchors:
+            reason, grace = "no scanner has a position", HISTORY_IDLE_GRACE
+        else:
+            self._history_idle_since = None
+            self._history_idle_warned = False
+            return
+        if self._history_idle_warned:
+            return
+        if self._history_idle_since is None:
+            self._history_idle_since = nowstamp
+        if nowstamp - self._history_idle_since < grace:
+            return
+        self._history_idle_warned = True
+        _LOGGER.warning(
+            "Position history is on for %d devices, but %s, so no positions are recorded (markers still are)."
+            " Turn on trilateration and place at least three scanners per floor in Bermuda's options"
+            " (Trilateration), or turn Position history off",
+            len(self._history_devices),
+            reason,
+        )
 
     def _record_history_layout(self) -> None:
         """Offer the placed scanners to the recorder, which keeps only the ones that changed."""
@@ -1731,10 +1781,14 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             device_address=device_address,
             area_id=area_id,
         )
-        if not await recorder.async_record_marker(marker):
+        result = await recorder.async_record_marker(marker)
+        if result not in (MARKER_SAVED, MARKER_QUEUED):
             raise HomeAssistantError(translation_domain=DOMAIN, translation_key="marker_not_saved")
-        _LOGGER.debug("Recorded position history marker %r (%s s)", marker.label, duration)
-        return {
+        _LOGGER.debug("Position history marker %r (%s s): %s", marker.label, duration, result)
+        response: dict[str, Any] = {
+            # "saved": written now. "queued": the history backend did not answer in
+            # time; the marker (with the time of this call) is written with the next flush.
+            "status": result,
             "label": marker.label,
             "ts_start": ts_start,
             "ts_end": ts_end,
@@ -1744,6 +1798,12 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             "x": x,
             "y": y,
         }
+        if result == MARKER_QUEUED:
+            response["warning"] = (
+                "The position history did not answer in time. The marker is queued"
+                " and will be written with the next flush; no need to record it again."
+            )
+        return response
 
     def history_diagnostics(self) -> dict:
         """Summarise the position history for diagnostics: counts only, never the URL or token."""

@@ -247,6 +247,8 @@ CONF_HISTORY_INFLUX_ORG = "history_influx_org"
 CONF_HISTORY_INFLUX_BUCKET = "history_influx_bucket"
 CONF_HISTORY_INFLUX_TOKEN = "history_influx_token"  # noqa: S105 - the option's name, not a secret
 CONF_HISTORY_INFLUX_VERIFY_SSL, DEFAULT_HISTORY_INFLUX_VERIFY_SSL = "history_influx_verify_ssl", True
+# A checkbox of the options form only (never saved): remove the saved token.
+CONF_HISTORY_INFLUX_CLEAR_TOKEN = "history_influx_clear_token"  # noqa: S105 - a field name, not a secret
 DOCS[CONF_HISTORY_INFLUX_URL] = "InfluxDB (v2 write API) base URL, eg http://influxdb.local:8086."
 # Option keys whose values must never be logged or dumped.
 HISTORY_SECRET_KEYS: Final = (CONF_HISTORY_INFLUX_TOKEN,)
