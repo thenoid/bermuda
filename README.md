@@ -120,7 +120,7 @@ the position never changes them.
 
 The parts, in the order you would set them up:
 
-1. [Turn it on and place your scanners](#turn-it-on-and-place-your-scanners)
+1. [Turn it on and place your scanners](#turn-it-on-and-place-your-scanners), by hand or [from NeonPlan 3D](#using-a-neonplan-3d-floor-plan)
 2. [Scanner identity](#scanner-identity-addresses-that-change) (nothing to do; how saved settings follow a scanner)
 3. [The Position sensor](#the-position-sensor), and [putting it on a floorplan](#putting-it-on-a-floorplan)
 4. [Floor vote](#floor-vote-optional) (optional)
@@ -156,7 +156,9 @@ The parts, in the order you would set them up:
   has no Floor either (a garage or outdoor area, say). In a home with no
   Floors at all, every placed scanner is used.
 
-**Enter the positions.** In **Settings > Devices & services > Bermuda >
+**Enter the positions.** If you already use [NeonPlan 3D](#using-a-neonplan-3d-floor-plan),
+you can import the positions and room outlines together. To enter positions
+by hand, in **Settings > Devices & services > Bermuda >
 Configure**, choose **Trilateration: scanner positions**, tick **Enable
 trilateration**, and give each scanner an `x` and a `y` in metres, one row per
 scanner by name:
@@ -404,6 +406,51 @@ position is accurate enough to tell it from the room next door. The room only
 changes when the new room clearly wins, or keeps winning for 3 updates, so it
 does not flicker at a doorway. Draw the rooms around a scannerless room too:
 otherwise anything near it can only be "in it" or "nowhere".
+
+### Using a NeonPlan 3D floor plan
+
+If you use [NeonPlan 3D](https://github.com/Mastershort/neonplan3d) in the same
+Home Assistant installation, Bermuda can read your scanner positions and
+room shapes from one of its plans. **Manual** is the default. Bermuda only
+reads NeonPlan's files and saves the merged layout in its own options.
+
+1. In each room's settings in NeonPlan, link the room to its Home Assistant
+   area. Assign the area to a floor in Home Assistant. Named outdoor areas
+   with an area link work too.
+2. For each Bluetooth proxy, place **one entity belonging to that proxy** at
+   its location in NeonPlan. Use an entity pin or link the entity to a
+   furniture item at that spot. Use the same floor names in both apps.
+   Home Assistant determines the floor. NeonPlan's `x` and `z` become
+   Bermuda's `x` and `y` in metres, right and down, with one origin for all floors.
+3. Open **Settings > Devices & services > Bermuda > Configure > Layout source**.
+   Select **NeonPlan 3D** and the plan. Submit with **Save and Close** unticked
+   to preview how many rooms matched and how many scanners were placed. Check
+   the list for missing links, duplicate pins, floor mismatches, removals and
+   entries kept from the manual editors. Tick **Save and Close** and submit to apply.
+4. To estimate positions, turn on **Enable trilateration** under
+   **Trilateration: scanner positions**. The layout source doesn't turn it on
+   for you. Enable the Position or Position area sensors you want to use.
+
+**Which edits stick?** Bermuda remembers which scanner positions and room
+shapes NeonPlan supplies. Edit those in NeonPlan. Sync leaves your other
+manual positions and shapes alone.
+
+- If you delete a room or unlink its area, the next sync removes its shape.
+  Relinking a room to another area removes the old area's shape and adds
+  the new one. If a linked outline is invalid or its Home Assistant area
+  is missing or has no floor, Bermuda keeps the last usable shape.
+- Removing a pin removes that scanner's position on the next sync. An
+  offline proxy keeps its position until Bermuda sees it again and can
+  check whether it's still pinned.
+- Switching back to **Manual** stops syncing and keeps the current layout
+  as manual rows.
+
+Bermuda reads the plan at startup and checks for changes every minute.
+Changes take effect without reloading Bermuda. If the plan is missing or
+unreadable, the last saved layout stays in use. To refresh immediately,
+run **Bermuda: Sync layout** (`bermuda.sync_layout`) as an administrator in
+**Developer tools > Actions**. The response lists counts and problems
+without coordinates.
 
 ### Map position tracker (latitude/longitude)
 
