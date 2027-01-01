@@ -182,6 +182,10 @@ DOCS[CONF_REF_POWER] = "Default RSSI for signal at 1 metre."
 CONF_SAVE_AND_CLOSE = "save_and_close"
 CONF_SCANNER_INFO = "scanner_info"
 CONF_RSSI_OFFSETS = "rssi_offsets"
+# {scanner address: scanner unique_id}, saved alongside CONF_RSSI_OFFSETS so an
+# offset still finds its scanner after the scanner's address changes (eg ESPHome
+# 2025.3 switching from the WiFi MAC to the BLE MAC). See scanner_identity.py.
+CONF_SCANNER_IDENTITIES = "scanner_identities"
 
 CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL = "update_interval", 10
 DOCS[CONF_UPDATE_INTERVAL] = (

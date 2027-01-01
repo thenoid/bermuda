@@ -1,0 +1,316 @@
+"""Tests for per-scanner settings surviving a scanner address change (scanner_identity.py)."""
+
+from __future__ import annotations
+
+from types import MethodType, SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from bleak.backends.scanner import AdvertisementData
+from homeassistant.core import HomeAssistant
+from homeassistant.setup import async_setup_component
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.bermuda.bermuda_advert import BermudaAdvert
+from custom_components.bermuda.bermuda_device import BermudaDevice
+from custom_components.bermuda.const import CONF_ATTENUATION
+from custom_components.bermuda.const import CONF_REF_POWER
+from custom_components.bermuda.const import CONF_RSSI_OFFSETS
+from custom_components.bermuda.const import CONF_SCANNER_IDENTITIES
+from custom_components.bermuda.const import DOMAIN
+from custom_components.bermuda.const import NAME
+from custom_components.bermuda.coordinator import BermudaDataUpdateCoordinator
+from custom_components.bermuda.scanner_identity import MATCH_ADDRESS
+from custom_components.bermuda.scanner_identity import MATCH_IDENTIFIER
+from custom_components.bermuda.scanner_identity import MATCH_UNIQUE_ID
+from custom_components.bermuda.scanner_identity import merge_scanner_values
+from custom_components.bermuda.scanner_identity import normalise_address
+from custom_components.bermuda.scanner_identity import remap_to_current_scanners
+from custom_components.bermuda.scanner_identity import resolve_scanner_entries
+from custom_components.bermuda.scanner_identity import scanner_identifiers
+from custom_components.bermuda.scanner_identity import scanner_unique_id
+from custom_components.bermuda.util import rssi_to_metres
+
+from .const import MOCK_CONFIG
+
+# An ESPHome proxy: WiFi MAC ...:02 is its unique_id, BLE MAC ...:04 is what it
+# reports since ESPHome 2025.3 (it reported the WiFi MAC before).
+WIFI = "aa:bb:cc:dd:ee:02"
+BLE = "aa:bb:cc:dd:ee:04"
+OTHER = "11:22:33:44:55:66"
+OFFLINE = "99:88:77:66:55:44"
+
+
+def _scanner(address, unique_id=None, ble=None, wifi=None, name=None):
+    return SimpleNamespace(
+        address=address,
+        unique_id=unique_id if unique_id is not None else address,
+        address_ble_mac=ble if ble is not None else address,
+        address_wifi_mac=wifi,
+        name=name or address,
+    )
+
+
+def _proxy_after_esphome_2025_3():
+    return _scanner(BLE, unique_id=WIFI, ble=BLE, wifi=WIFI, name="Proxy")
+
+
+# --- pure resolver ------------------------------------------------------------------------------
+
+
+def test_exact_address_match():
+    scanner = _scanner(OTHER)
+    matches = resolve_scanner_entries({OTHER: 5}, [scanner])
+    assert matches[OTHER].scanner is scanner
+    assert matches[OTHER].method == MATCH_ADDRESS
+    assert matches[OTHER].address == OTHER
+    assert remap_to_current_scanners({OTHER: 5}, [scanner]) == {OTHER: 5}
+
+
+def test_address_change_falls_back_to_stored_unique_id():
+    """An offset saved under an old address follows the scanner by its unique_id."""
+    old_address = "de:ad:be:ef:00:01"
+    proxy = _proxy_after_esphome_2025_3()
+    matches = resolve_scanner_entries({old_address: 7}, [proxy], unique_ids={old_address: WIFI})
+    assert matches[old_address].scanner is proxy
+    assert matches[old_address].method == MATCH_UNIQUE_ID
+    assert remap_to_current_scanners({old_address: 7}, [proxy], unique_ids={old_address: WIFI}) == {BLE: 7}
+
+
+def test_legacy_wifi_mac_key_matches_without_stored_unique_id():
+    """Offsets saved before unique_ids were stored were keyed by the proxy's WiFi MAC."""
+    proxy = _proxy_after_esphome_2025_3()
+    matches = resolve_scanner_entries({WIFI: 3}, [proxy], unique_ids={})
+    assert matches[WIFI].method == MATCH_IDENTIFIER
+    assert remap_to_current_scanners({WIFI: 3}, [proxy], unique_ids={}) == {BLE: 3}
+
+
+@pytest.mark.parametrize("attr", ["address_ble_mac", "address_wifi_mac"])
+def test_stored_unique_id_matches_ble_or_wifi_mac(attr):
+    stored_uid = "00:11:22:33:44:55"
+    scanner = _scanner("66:77:88:99:aa:bb", unique_id="cc:cc:cc:cc:cc:cc")
+    setattr(scanner, attr, stored_uid)
+    matches = resolve_scanner_entries({"de:ad:be:ef:00:01": 1}, [scanner], unique_ids={"de:ad:be:ef:00:01": stored_uid})
+    assert matches["de:ad:be:ef:00:01"].scanner is scanner
+    assert matches["de:ad:be:ef:00:01"].method == MATCH_IDENTIFIER
+
+
+def test_unique_id_inside_mapping_value():
+    """The positions shape, {address: {"x", "y", "unique_id"}}, carries its own unique_id."""
+    proxy = _proxy_after_esphome_2025_3()
+    stored = {"de:ad:be:ef:00:01": {"x": 1.0, "y": 2.0, "unique_id": WIFI.upper()}}
+    assert remap_to_current_scanners(stored, [proxy]) == {BLE: stored["de:ad:be:ef:00:01"]}
+
+
+def test_no_match_and_empty_inputs():
+    scanner = _scanner(OTHER)
+    assert resolve_scanner_entries({OFFLINE: 5}, [scanner]) == {}
+    assert resolve_scanner_entries({OFFLINE: 5}, [scanner], unique_ids={OFFLINE: "12:12:12:12:12:12"}) == {}
+    assert resolve_scanner_entries(None, [scanner]) == {}
+    assert resolve_scanner_entries({}, [scanner]) == {}
+    assert resolve_scanner_entries({OTHER: 5}, []) == {}
+    # Junk keys and scanners without an address are skipped, not raised on.
+    assert resolve_scanner_entries({"": 1, None: 2}, [SimpleNamespace(address=None)]) == {}  # type: ignore[dict-item]
+
+
+def test_normalisation():
+    scanner = _scanner(OTHER)
+    assert remap_to_current_scanners({"11-22-33-44-55-66": 5}, [scanner]) == {OTHER: 5}
+    assert remap_to_current_scanners({"112233445566": 5}, [scanner]) == {OTHER: 5}
+    assert remap_to_current_scanners({OTHER.upper(): 5}, [scanner]) == {OTHER: 5}
+    proxy = _proxy_after_esphome_2025_3()
+    assert remap_to_current_scanners({"x": 1}, [proxy], unique_ids={"x": "AA-BB-CC-DD-EE-02"}) == {BLE: 1}
+    assert normalise_address(None) is None
+    assert normalise_address("") is None
+    assert normalise_address("AABBCCDDEEFF") == "aa:bb:cc:dd:ee:ff"
+
+
+def test_exact_match_beats_fallback_and_each_scanner_gets_one_entry():
+    """A value saved under the current address wins over a stale one under the old address."""
+    proxy = _proxy_after_esphome_2025_3()
+    stored = {WIFI: 3, BLE: 8}
+    matches = resolve_scanner_entries(stored, [proxy], unique_ids={WIFI: WIFI, BLE: WIFI})
+    assert set(matches) == {BLE}
+    assert matches[BLE].method == MATCH_ADDRESS
+    assert remap_to_current_scanners(stored, [proxy], unique_ids={WIFI: WIFI, BLE: WIFI}) == {BLE: 8}
+
+
+def test_exactly_matched_entry_is_not_reused_for_another_scanner():
+    """An entry that belongs to one scanner by address is not claimed by another via identifiers."""
+    owner = _scanner(WIFI)
+    # A different scanner that happens to list WIFI as one of its identifiers.
+    other = _scanner(OTHER, unique_id=OTHER, wifi=WIFI)
+    matches = resolve_scanner_entries({WIFI: 4}, [other, owner])
+    assert matches[WIFI].scanner is owner
+
+
+def test_scanner_identifiers_and_unique_id():
+    proxy = _proxy_after_esphome_2025_3()
+    assert scanner_identifiers(proxy) == {BLE, WIFI}
+    assert scanner_unique_id(proxy) == WIFI
+    assert scanner_unique_id(SimpleNamespace(address=OTHER.upper())) == OTHER
+    assert scanner_identifiers(SimpleNamespace(address=OTHER)) == {OTHER}
+
+
+# --- merge helper -------------------------------------------------------------------------------
+
+
+def test_merge_keeps_offline_entries_and_records_unique_id():
+    scanner = _scanner(OTHER, unique_id="0a:0a:0a:0a:0a:0a")
+    stored = {OFFLINE: 9, OTHER: 1}
+    merged, ids = merge_scanner_values(stored, {OTHER: 4}, [scanner], unique_ids={OFFLINE: OFFLINE})
+    assert merged == {OFFLINE: 9, OTHER: 4}
+    assert ids == {OFFLINE: OFFLINE, OTHER: "0a:0a:0a:0a:0a:0a"}
+    assert stored == {OFFLINE: 9, OTHER: 1}  # inputs untouched
+
+
+def test_merge_rekeys_an_entry_saved_under_an_old_address():
+    old_address = "de:ad:be:ef:00:01"
+    proxy = _proxy_after_esphome_2025_3()
+    merged, ids = merge_scanner_values(
+        {old_address: 7, OFFLINE: 2}, {BLE: 5}, [proxy], unique_ids={old_address: WIFI, OFFLINE: OFFLINE}
+    )
+    assert merged == {BLE: 5, OFFLINE: 2}
+    assert ids == {BLE: WIFI, OFFLINE: OFFLINE}
+
+
+def test_merge_none_deletes_and_unknown_addresses_are_ignored():
+    scanner = _scanner(OTHER)
+    merged, ids = merge_scanner_values(
+        {OTHER.upper(): 1, OFFLINE: 2}, {OTHER: None, "12:34:56:78:9a:bc": 3}, [scanner], unique_ids=None
+    )
+    assert merged == {OFFLINE: 2}
+    assert ids == {}
+
+
+# --- coordinator and advert ---------------------------------------------------------------------
+
+
+def _coordinator_with_proxy(options):
+    """
+    A stand-in coordinator whose bluetooth manager reports one ESPHome proxy by its BLE MAC.
+
+    Uses a real BermudaDevice, whose unique_id (WiFi MAC) comes from the registry stand-in,
+    and the real scanner-refresh code path.
+    """
+    hascanner = MagicMock(source=BLE.upper(), name="Test Proxy")
+    hascanner.time_since_last_detection.return_value = 5.0
+    coordinator = MagicMock()
+    coordinator.options = options
+    coordinator._manager.async_current_scanners.return_value = {hascanner}
+    coordinator._hascanners = set()
+    coordinator._scanner_init_pending = True
+    coordinator.devices = {}
+    coordinator._scanners = set()
+    coordinator.scanner_list_add = coordinator._scanners.add
+    coordinator.dr = SimpleNamespace(
+        async_get_devices=MagicMock(
+            return_value=[
+                SimpleNamespace(
+                    id="proxy-device",
+                    name="Proxy",
+                    name_by_user=None,
+                    area_id="kitchen",
+                    connections={("bluetooth", BLE.upper()), ("mac", WIFI)},
+                )
+            ]
+        )
+    )
+
+    def _get_or_create_device(address):
+        return coordinator.devices.setdefault(address, BermudaDevice(address, coordinator))
+
+    coordinator._get_or_create_device = _get_or_create_device
+    for method in ("_refresh_scanners", "_rebuild_scanner_list", "_refresh_scanner_rssi_offsets"):
+        setattr(coordinator, method, MethodType(getattr(BermudaDataUpdateCoordinator, method), coordinator))
+    return coordinator
+
+
+def _advert_for(scanner_device, options, rssi=-70):
+    parent = MagicMock(spec=BermudaDevice)
+    parent.address = "ee:ee:ee:ee:ee:ee"
+    parent.ref_power = 0
+    parent.name = "tracked"
+    parent.name_bt_local_name = None
+    advertisement = MagicMock(spec=AdvertisementData)
+    advertisement.rssi = rssi
+    advertisement.tx_power = None
+    advertisement.local_name = None
+    advertisement.manufacturer_data = {}
+    advertisement.service_data = {}
+    advertisement.service_uuids = []
+    return BermudaAdvert(parent, advertisement, options, scanner_device)
+
+
+@pytest.mark.parametrize(
+    ("offsets", "identities"),
+    [
+        # Saved before unique_ids existed, under the pre-2025.3 WiFi MAC address.
+        pytest.param({WIFI: 7}, None, id="legacy-wifi-key"),
+        # Saved under some older address, with the unique_id recorded alongside.
+        pytest.param({"de:ad:be:ef:00:01": 7}, {"de:ad:be:ef:00:01": WIFI}, id="stored-unique-id"),
+    ],
+)
+def test_offset_survives_address_change_at_advert_level(offsets, identities):
+    options = {CONF_RSSI_OFFSETS: offsets, CONF_REF_POWER: -59, CONF_ATTENUATION: 3.0}
+    if identities is not None:
+        options[CONF_SCANNER_IDENTITIES] = identities
+    coordinator = _coordinator_with_proxy(options)
+
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator)
+
+    (proxy,) = coordinator._scanners
+    assert proxy.address == BLE
+    assert proxy.unique_id == WIFI
+    assert proxy.rssi_offset == 7
+
+    advert = _advert_for(proxy, options, rssi=-70)
+    assert advert.conf_rssi_offset == 7
+    assert advert.rssi_distance_raw == pytest.approx(rssi_to_metres(-70 + 7, -59, 3.0))
+    assert advert.to_dict()["conf_rssi_offset"] == 7
+
+
+def test_offset_exact_address_still_applies_and_unknown_is_zero():
+    """Old-format options keyed by the current address load exactly as before."""
+    options = {CONF_RSSI_OFFSETS: {BLE: -3, OFFLINE: 11}, CONF_REF_POWER: -59, CONF_ATTENUATION: 3.0}
+    coordinator = _coordinator_with_proxy(options)
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator)
+    (proxy,) = coordinator._scanners
+    assert proxy.rssi_offset == -3
+    assert _advert_for(proxy, options).conf_rssi_offset == -3
+
+    coordinator = _coordinator_with_proxy({CONF_RSSI_OFFSETS: {OFFLINE: 11, BLE: "junk"}})
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator)
+    (proxy,) = coordinator._scanners
+    assert proxy.rssi_offset == 0
+
+
+def test_offsets_are_only_resolved_when_the_scanner_list_is_rebuilt():
+    coordinator = _coordinator_with_proxy({CONF_RSSI_OFFSETS: {BLE: 2}})
+    coordinator._refresh_scanner_rssi_offsets = MagicMock()
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator)  # pending init: forced rebuild
+    BermudaDataUpdateCoordinator._refresh_scanners(coordinator)  # unchanged: quick exit
+    coordinator._refresh_scanner_rssi_offsets.assert_called_once_with()
+
+
+async def test_scanner_identities_option_reaches_coordinator(hass: HomeAssistant):
+    """The coordinator's options whitelist must not drop CONF_SCANNER_IDENTITIES."""
+    options = {CONF_RSSI_OFFSETS: {BLE: 4}, CONF_SCANNER_IDENTITIES: {BLE: WIFI}}
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, options=options, entry_id="test", title=NAME)
+    config_entry.add_to_hass(hass)
+    await async_setup_component(hass, DOMAIN, {})
+    coordinator = config_entry.runtime_data.coordinator
+    assert coordinator.options[CONF_RSSI_OFFSETS] == {BLE: 4}
+    assert coordinator.options[CONF_SCANNER_IDENTITIES] == {BLE: WIFI}
+
+
+async def test_scanner_identities_default_when_absent(hass: HomeAssistant):
+    """Old-format options (no identities key) still load, with an empty default."""
+    config_entry = MockConfigEntry(
+        domain=DOMAIN, data=MOCK_CONFIG, options={CONF_RSSI_OFFSETS: {BLE: 4}}, entry_id="test", title=NAME
+    )
+    config_entry.add_to_hass(hass)
+    await async_setup_component(hass, DOMAIN, {})
+    coordinator = config_entry.runtime_data.coordinator
+    assert coordinator.options[CONF_RSSI_OFFSETS] == {BLE: 4}
+    assert coordinator.options[CONF_SCANNER_IDENTITIES] == {}
