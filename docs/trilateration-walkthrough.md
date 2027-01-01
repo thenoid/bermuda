@@ -104,16 +104,21 @@ If you already run InfluxDB 2.x or 3.x (for example with Grafana), Bermuda
 can write there instead. In item 3 of the list above choose **InfluxDB** and fill in:
 
 - **InfluxDB URL**, for example `http://192.168.1.10:8086`;
-- **organisation** (InfluxDB 2.x; InfluxDB 3 ignores it) and **bucket** (it
-  must already exist);
+- **organisation** (required: InfluxDB 2.x needs it for every write;
+  InfluxDB 3 ignores it, so any value will do) and **bucket** (it must
+  already exist);
 - an **API token** with write access to that bucket. After you save it, the
-  token is never shown again; leave the field empty later to keep it;
+  token is never shown again; leave the field empty later to keep it, or
+  tick **Remove the saved token** to delete it. Choosing **Off** also
+  deletes the saved token;
 - untick **Verify SSL certificate** only for an `https` server with a
   self-signed certificate.
 
-Bermuda checks these settings when you tap Submit and tells you if the
-server can't be reached, the token is refused or the bucket doesn't exist.
-Nothing is saved until the check passes.
+Bermuda checks these settings when you tap Submit by writing one
+`bermuda_check` point, and tells you if the server can't be reached, the
+token is refused, the bucket doesn't exist or the write is refused (with
+InfluxDB's own message). Nothing is saved until the check passes. To clear
+the URL, organisation or bucket, empty the field and submit.
 
 The data lands in four measurements: `bermuda_position` (the dot),
 `bermuda_range` (the distance to each scanner), `bermuda_marker` (your
@@ -154,6 +159,13 @@ The action's fields:
 If Position history is off, the action fails with "Position history is off"
 instead of silently doing nothing. A misspelt floor, area or device name is
 also reported as an error, so a wrong name can't spoil the results.
+
+The action answers within a few seconds. If the history can't be written
+right then (for example InfluxDB is restarting), the marker is **queued**
+with the time you tapped and written a few seconds later; the response says
+`status: queued`, and there's no need to tap again. Like the calibration
+actions, `record_marker` needs an **administrator** login (your own scripts
+and automations can always use it).
 
 ### One button per spot
 

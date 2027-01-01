@@ -24,6 +24,19 @@
    - 36 scanners: Basement 7, First Floor 12, Second Floor 9, Garages 2, Outside 6. Only the garages fall below the 3-anchor minimum.
    - Performance budget is not a concern on this hardware, but keep the 50 ms step warning for slower hosts.
 
+### 0.1 Implementation notes (deviations made during the build)
+
+Where the code differs from the sections below, the code is right. The notable differences:
+
+- **LM refinement** (§3.4): the log-domain LM uses Marquardt damping (`λ·diag(J'WJ)`, λ₀ = 0.01) and a Huber loss (c = 1.345 σ), not a plain weighted fit. It starts from the centroid (or the previous fix) and, only if that run stops short of a true minimum, is retried from 8 starts on the circle of the shortest range. A result is kept only at a true minimum (not a saddle), no worse than the centroid and inside the anchor bounding box + 2 m. The iteration cap is 20, not 10.
+- **SQLite retention** (§0.5): rows older than **7 days** are deleted hourly, and a **1 GB** size cap deletes the oldest samples (down to 90 %). Both are options. Markers and the scanner layout are never deleted.
+- **`device.position_ranges`** holds 4-tuples `(scanner address, distance m, age s, weight multiplier)`, in the order of `history.RangeObs`; history rows add the advert's raw RSSI and the geometric mean of its `hist_distance`.
+- **`bermuda.record_marker` fields** are `label`, `x`, `y`, `floor`, `area`, `device`, `note` and `duration_s`. `floor`, `area` and `device` take an id or a name; `duration_s` sets `ts_end`, and without it a marker lasts until the next one. It is admin-only (like `dump_devices` and the calibration services). It answers within a few seconds: a marker the backend does not take in time is queued and written with the next flush (`status: queued`).
+- **InfluxDB**: the options-flow check writes one `bermuda_check` point and needs a 2xx; the organisation is required. Writes go in chunks of whole samples, so a refused chunk loses only its own samples. Once HA is stopping, all writes together get at most 5 s.
+- **Calibration does not fit ref_power.** It fits the global attenuation `n` and per-scanner RSSI offsets only. A per-device ref_power is indistinguishable from a common offset shift, so each spot uses the ref_power Bermuda uses for its device now.
+- **Floor vote**: each floor is scored from the rank-weighted mean (weights 3, 2, 1) of its nearest `k = min(3, known)` heard scanners. A known but unheard scanner counts as 3× the floor's nearest distance. A challenger floor must score 10 % better for 3 consecutive cycles. `known` comes from a per-cycle roster of scanners (with an area) heard in the last 60 s, and is never less than the floor's scanners with an advert for the device.
+- **The stale rule lives in two places**: the coordinator sets status `stale` after `TRILAT_STALE_AFTER` (30 s) without a fresh solve, and the Position sensor applies the same test when it renders. So a fix also reads as stale in a cycle where the coordinator did not run the position step.
+
 Repo: /Users/rocky/Documents/repos/bermuda (main @ cc780ea). This is a read-only analysis: no files were changed.
 In the citations below, "verified" means I re-read the code in this session, and "critic-verified" means a critic verified it and I did not re-check. Anything marked as an assumption is one.
 
@@ -133,9 +146,9 @@ _async_update_data_internal (coordinator.py:645+)
 ```
 
 `_refresh_positions` does the following:
-1. If the feature is disabled or `self._trilat_anchors` is empty, return immediately.
+1. It runs whenever the feature is enabled, even with no anchors. Without anchors nothing is solved, but existing fixes still age: each becomes `stale` once it is older than `TRILAT_STALE_AFTER` (30 s), so positions go stale when every placed scanner disappears. A device that stops being tracked has its fix cleared.
 2. For each device with `device.create_sensor`:
-   1. Skip the device if no advert has a stamp newer than the last solve. The previous fix then ages, and its status becomes `stale` after 30 s.
+   1. Skip the solve if there are no anchors or no advert has a stamp newer than the last solve. The previous fix then ages, and its status becomes `stale` after 30 s.
    2. `ranges = positioning.collect_ranges(device, anchors, nowstamp, options)`.
    3. `fix = trilateration.solve(ranges_as_anchor_tuples, prev=self._trilat_state.get(addr))`.
    4. `positioning.apply_fix(device, fix, state)` writes plain floats, ints and strings onto the device.

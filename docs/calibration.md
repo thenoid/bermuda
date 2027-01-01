@@ -88,6 +88,11 @@ capture a few spots today and a few more next week. (If Bermuda reloads in the
 middle of a capture, that one capture is lost and the action tells you so;
 just capture that spot again.)
 
+If a spot can't be written to disk (for example the disk is full), the
+summary says `persisted: false` with a warning. The spot can still be used
+for a solve, and Bermuda keeps trying to save it every minute;
+**Calibration: status** shows `persisted: true` again once it worked.
+
 ### A script for capturing
 
 A script per spot means one tap on your phone instead of typing numbers. This
