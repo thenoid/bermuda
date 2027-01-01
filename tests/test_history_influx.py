@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import json
 import logging
 import time
+from pathlib import Path
 
 import aiohttp
 import pytest
@@ -20,6 +23,7 @@ from custom_components.bermuda.history import (
     PositionHistoryRecorder,
     RangeObs,
 )
+from custom_components.bermuda import config_flow, history_influx
 from custom_components.bermuda.history_influx import (
     ERROR_CANNOT_CONNECT,
     ERROR_INVALID_AUTH,
@@ -277,6 +281,97 @@ async def test_one_refused_chunk_does_not_lose_the_rest_of_the_batch(hass: HomeA
     await recorder.async_stop()
 
 
+async def test_refused_chunk_is_not_sent_again_after_a_later_transient_failure(hass: HomeAssistant, aioclient_mock):
+    """Only the chunks from the one that failed transiently are retried; the refused one is never resent."""
+    aioclient_mock.post(WRITE, side_effect=_responder(400, 503, 204))
+    backend = await _backend(hass, max_lines=4, retry_delays=())  # one sample per request, no retries in place
+    recorder = PositionHistoryRecorder(hass, backend, flush_interval=999.0)
+    assert await recorder.async_start()
+    addresses = [f"aa:bb:cc:dd:ee:{i:02x}" for i in range(3)]
+    for address in addresses:
+        assert recorder.record(_sample(addr=address))
+    assert await recorder.async_flush() == 0
+    assert aioclient_mock.call_count == 2, "the third chunk waits for the next flush"
+    assert backend.rejected == 1
+    assert recorder.stats["dropped"] == 1
+    assert recorder.buffered == 2, "the chunk that failed and the one after it are kept"
+
+    assert await recorder.async_flush() == 2
+    retried = _bodies(aioclient_mock)[2:]
+    assert [addresses[1] in body for body in retried] == [True, False]
+    assert [addresses[2] in body for body in retried] == [False, True]
+    assert not [body for body in retried if addresses[0] in body], "the refused chunk is never resent"
+    assert backend.rejected == 1, "counted once"
+    assert recorder.stats["written"] == 2
+    assert recorder.stats["dropped"] == 1
+    assert recorder.buffered == 0
+    await recorder.async_stop()
+
+
+async def test_chunks_written_before_a_transient_failure_count_as_written(hass: HomeAssistant, aioclient_mock):
+    aioclient_mock.post(WRITE, side_effect=_responder(204, 503, 204))
+    backend = await _backend(hass, max_lines=4, retry_delays=())
+    recorder = PositionHistoryRecorder(hass, backend, flush_interval=999.0)
+    assert await recorder.async_start()
+    for i in range(3):
+        recorder.record(_sample(addr=f"aa:bb:cc:dd:ee:{i:02x}"))
+    assert await recorder.async_flush() == 1
+    assert recorder.buffered == 2
+    assert await recorder.async_flush() == 2
+    assert aioclient_mock.call_count == 4, "the written chunk is not sent again"
+    assert recorder.stats["written"] == 3
+    assert recorder.stats["dropped"] == 0
+    await recorder.async_stop()
+
+
+class _SlowBodyResponse(AiohttpClientMockResponse):
+    """An answer whose status arrives but whose body then times out (or takes too long)."""
+
+    def __init__(self, *args, body_error=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._body_error = body_error
+
+    async def text(self, *args, **kwargs):
+        if self._body_error is not None:
+            raise self._body_error
+        await asyncio.sleep(5)
+        return await super().text(*args, **kwargs)
+
+
+@pytest.mark.parametrize("body_error", [None, TimeoutError(), aiohttp.ServerTimeoutError("read")])
+async def test_refusal_whose_body_times_out_is_still_a_refusal(hass: HomeAssistant, aioclient_mock, body_error):
+    """A 4xx is classified by its status: a body that cannot be read in time does not make it a retry."""
+
+    async def answer(method, url, data):
+        return _SlowBodyResponse(method, url, status=400, body_error=body_error)
+
+    aioclient_mock.post(WRITE, side_effect=answer)
+    backend = await _backend(hass, timeout=0.05)
+    assert await backend.async_record([_sample()]), "refused: done with, not handed back"
+    assert backend.rejected == 1
+    assert aioclient_mock.call_count == 1, "never retried"
+    assert backend.available
+
+
+async def test_auth_failure_whose_body_times_out_still_disables(hass: HomeAssistant, aioclient_mock):
+    async def answer(method, url, data):
+        return _SlowBodyResponse(method, url, status=401)
+
+    aioclient_mock.post(WRITE, side_effect=answer)
+    backend = await _backend(hass, timeout=0.05)
+    assert not await backend.async_record([_sample()])
+    assert not backend.available
+    assert aioclient_mock.call_count == 1
+
+
+async def test_http_408_is_retried(hass: HomeAssistant, aioclient_mock):
+    aioclient_mock.post(WRITE, side_effect=_responder(408, 204))
+    backend = await _backend(hass)
+    assert await backend.async_record([_sample()])
+    assert aioclient_mock.call_count == 2
+    assert backend.rejected == 0
+
+
 async def test_shutdown_cuts_a_running_retry_loop_short(hass: HomeAssistant, aioclient_mock, caplog):
     """begin_shutdown() during a retry back-off: no more attempts, and the write ends by the deadline."""
     aioclient_mock.post(WRITE, side_effect=_responder(503))
@@ -438,3 +533,14 @@ async def test_validate_influx_bad_url_and_tls(hass: HomeAssistant, aioclient_mo
     aioclient_mock.post(WRITE, side_effect=_responder(err))
     check = await async_validate_influx(hass, BASE, "o", "b", TOKEN, verify_ssl=False)
     assert check == InfluxCheck(ERROR_SSL)
+
+
+def test_error_keys_are_translated_and_not_duplicated_as_literals():
+    """Every error key the InfluxDB code exports has an English text, and the options flow uses the constants."""
+    errors = {name: value for name, value in vars(history_influx).items() if name.startswith("ERROR_")}
+    assert {"ERROR_ORG_REQUIRED", "ERROR_BUCKET_REQUIRED", "ERROR_TOKEN_REQUIRED"} <= set(errors)
+    en = json.loads((Path(config_flow.__file__).parent / "translations" / "en.json").read_text(encoding="utf-8"))
+    assert not [value for value in errors.values() if value not in en["options"]["error"]]
+    tree = ast.parse(Path(config_flow.__file__).read_text(encoding="utf-8"))
+    literals = {node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+    assert not literals & set(errors.values()), "use history_influx.ERROR_* instead of repeating the key"

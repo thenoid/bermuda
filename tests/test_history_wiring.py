@@ -44,7 +44,12 @@ from custom_components.bermuda.coordinator import BermudaDataUpdateCoordinator
 from custom_components.bermuda.diagnostics import async_get_config_entry_diagnostics
 from custom_components.bermuda.coordinator import HISTORY_IDLE_GRACE
 from custom_components.bermuda.history import HistoryDataError, PositionHistoryRecorder, RangeObs, SqliteHistoryBackend
-from custom_components.bermuda.history_influx import InfluxHistoryBackend
+from custom_components.bermuda.history_influx import (
+    ERROR_BUCKET_REQUIRED,
+    ERROR_ORG_REQUIRED,
+    ERROR_TOKEN_REQUIRED,
+    InfluxHistoryBackend,
+)
 
 from .const import MOCK_CONFIG
 from .test_history import T0, FakeBackend, _sample
@@ -747,7 +752,7 @@ async def test_options_step_clear_saved_token(hass: HomeAssistant, aioclient_moc
     influx = _form_input(**_saved_influx_options())
     del influx[CONF_HISTORY_INFLUX_TOKEN]
     result = await flow.async_step_position_history(influx | {CONF_HISTORY_INFLUX_CLEAR_TOKEN: True})
-    assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: "influx_token_required"}
+    assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: ERROR_TOKEN_REQUIRED}
     assert aioclient_mock.call_count == 0
 
     # No saved token: no checkbox.
@@ -776,13 +781,13 @@ async def test_options_step_influx_missing_fields(hass: HomeAssistant, aioclient
     assert result["errors"] == {CONF_HISTORY_INFLUX_URL: "influx_invalid_url"}
     influx = {CONF_HISTORY_BACKEND: "influxdb", CONF_HISTORY_INFLUX_URL: INFLUX_URL}
     result = await flow.async_step_position_history(_form_input(**influx))
-    assert result["errors"] == {CONF_HISTORY_INFLUX_ORG: "influx_org_required"}
+    assert result["errors"] == {CONF_HISTORY_INFLUX_ORG: ERROR_ORG_REQUIRED}
     influx[CONF_HISTORY_INFLUX_ORG] = "home"
     result = await flow.async_step_position_history(_form_input(**influx))
-    assert result["errors"] == {CONF_HISTORY_INFLUX_BUCKET: "influx_bucket_required"}
+    assert result["errors"] == {CONF_HISTORY_INFLUX_BUCKET: ERROR_BUCKET_REQUIRED}
     influx[CONF_HISTORY_INFLUX_BUCKET] = "b"
     result = await flow.async_step_position_history(_form_input(**influx))
-    assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: "influx_token_required"}
+    assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: ERROR_TOKEN_REQUIRED}
     assert aioclient_mock.call_count == 0
 
 
