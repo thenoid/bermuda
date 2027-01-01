@@ -1,0 +1,1045 @@
+"""
+Position history for Bermuda: a small, backend-agnostic recorder.
+
+The coordinator hands each device's position fix (plus the raw per-scanner
+ranges it was computed from) to :meth:`PositionHistoryRecorder.record`, which
+runs on the event loop and only appends to an in-memory buffer. A periodic
+flush hands batches to a :class:`HistoryBackend`, whose I/O never runs on the
+event loop. Ground-truth :class:`Marker` records (for the walkthrough
+evaluation, see ``scripts/trilat_eval.py``) and scanner-layout snapshots go
+through the same recorder.
+
+The Home Assistant recorder never stores x/y; this module is the opt-in place
+for that data. The first backend is :class:`SqliteHistoryBackend` (stdlib
+``sqlite3``, a file in the HA config directory). Other backends (InfluxDB) only
+need to implement :class:`HistoryBackend`.
+
+Threading model of the SQLite backend
+-------------------------------------
+All sqlite work runs through ``hass.async_add_executor_job``, i.e. HA's shared
+executor, rather than a dedicated thread. Writes are rare (one batch every few
+seconds) so pool overhead is irrelevant, HA already tracks and drains its
+executor on shutdown, and no extra thread needs its own lifecycle. Because a
+job may land on any pool thread, the connection is opened with
+``check_same_thread=False``; all access is serialised twice over: the recorder
+runs at most one flush at a time (an ``asyncio.Lock``), and the store guards
+the connection with a ``threading.Lock``.
+
+Ranges storage
+--------------
+Each sample's ranges are stored as a compact JSON array in the sample row
+(``[[scanner_address, distance_m, age_s, weight_mult, rssi, hist_distance_m], ...]``,
+trailing nulls trimmed) rather than a normalised child table. One row per sample keeps batched inserts a
+single ``executemany`` (no per-row id round-trips), retention a single
+``DELETE``, and every row self-contained for the eval script. Per-scanner
+analysis is still possible in SQL via SQLite's built-in ``json_each``.
+New optional per-range values can be appended to the array without a schema
+migration.
+
+File size
+---------
+Measured: a sample takes about 0.75 KB on disk with 12 ranges and about
+2.1 KB with 36 (indexes included). A device that sits still is recorded every
+``max_interval`` (2-6 MB per device per day); one that keeps moving every
+``min_interval`` (30-90 MB per device per day). With hundreds of devices that
+is many GB, so the recorder can be limited to chosen devices (``devices``),
+retention deletes old samples, and :class:`SqliteHistoryBackend` caps the
+file by deleting the oldest samples once ``max_size_mb`` is reached.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import math
+import sqlite3
+import threading
+import time
+from abc import ABC, abstractmethod
+from collections import deque
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_track_time_interval
+
+from .const import _LOGGER, _LOGGER_SPAM_LESS, DOMAIN
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+
+    from homeassistant.core import CALLBACK_TYPE
+
+# Recorder defaults. These become user options in a later wave.
+DEFAULT_FLUSH_INTERVAL = 5.0  # s between periodic flushes
+DEFAULT_BATCH_SIZE = 500  # samples per backend write; a full batch also triggers an early flush
+DEFAULT_MAX_BUFFER = 20_000  # samples held in memory at most; the oldest are dropped beyond this
+DEFAULT_MIN_INTERVAL = 2.0  # s, a device is recorded at most this often
+DEFAULT_MAX_INTERVAL = 30.0  # s, ...and at least this often while it keeps reporting
+DEFAULT_DEADBAND_M = 0.5  # m, smaller moves (with no state change) are not recorded
+
+# SQLite backend defaults.
+SQLITE_DIRNAME = DOMAIN
+SQLITE_FILENAME = "position_history.sqlite"
+DEFAULT_RETENTION_DAYS = 7
+DEFAULT_MAX_SIZE_MB = 1024.0  # the oldest samples are deleted once the file's data reaches this
+_SIZE_TRIM_TARGET = 0.9  # ...down to this fraction of the cap
+DEFAULT_JOURNAL_SIZE_LIMIT = 16 * 1024 * 1024  # bytes the WAL file is truncated to after a checkpoint
+DEFAULT_PURGE_INTERVAL = 3600.0  # s between retention sweeps
+DEFAULT_BUSY_TIMEOUT = 2.0  # s sqlite waits on a locked database before giving up for this batch
+SCHEMA_VERSION = 1
+
+_SECONDS_PER_DAY = 86400.0
+
+
+class RangeObs(NamedTuple):
+    """
+    One raw range from one scanner, as fed to the solver.
+
+    A plain ``(scanner_address, distance_m, age_s)`` tuple is accepted wherever
+    a RangeObs is expected; the optional fields then take their defaults.
+    """
+
+    scanner_address: str
+    distance_m: float
+    age_s: float
+    weight_mult: float = 1.0
+    rssi: float | None = None
+    # Alternative range estimate (geometric mean of the advert's recent
+    # hist_distance values), for the offline rssi_distance-vs-hist comparison.
+    hist_distance_m: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PositionSample:
+    """One device's position fix at one moment, with the ranges behind it. Primitives only."""
+
+    ts: float  # unix epoch seconds (wall clock)
+    device_address: str
+    device_name: str | None
+    floor_id: str | None
+    area_id: str | None  # Bermuda's current Area for the device
+    x: float | None
+    y: float | None
+    accuracy: float | None
+    method: str | None
+    status: str | None
+    anchors: int
+    ranges: tuple[tuple, ...] = ()  # RangeObs or plain (scanner_address, distance_m, age_s)
+
+
+@dataclass(frozen=True, slots=True)
+class Marker:
+    """
+    A ground-truth record: "between ts_start and ts_end, the device was here".
+
+    ``ts_end`` may be None for an open-ended marker; the evaluation then ends
+    it at the next marker's start. ``x``/``y`` may be None for a room-only
+    marker (``area_id`` set) or for a plain "walking now" break. If
+    ``device_address`` is None the marker applies to whichever device is
+    being evaluated.
+    """
+
+    ts_start: float
+    ts_end: float | None
+    label: str
+    floor_id: str | None
+    x: float | None
+    y: float | None
+    note: str | None = None
+    device_address: str | None = None
+    area_id: str | None = None  # expected HA area id, for room correctness
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutEntry:
+    """A scanner's placed position at a moment, so recorded ranges can be re-solved offline."""
+
+    ts: float
+    scanner_address: str
+    name: str | None
+    x: float
+    y: float
+    floor_id: str | None
+
+
+class HistorySchemaError(Exception):
+    """The history database has a schema this version cannot use."""
+
+
+class HistoryDataError(ValueError):
+    """A record could not be stored because of its content. Only that record is lost."""
+
+
+class WriteResult(NamedTuple):
+    """What one :meth:`SqliteHistoryStore.insert_samples` call did besides inserting."""
+
+    purged: int = 0  # samples deleted by retention
+    trimmed: int = 0  # oldest samples deleted by the size cap
+    rejected: int = 0  # samples of the batch that could not be stored (bad data)
+
+
+class HistoryBackend(ABC):
+    """
+    Where position history goes. All methods run on the event loop and must not block it.
+
+    Write methods return True on success and False if nothing was written. A
+    False return while :attr:`available` stays True means "transient, try the
+    same data again later"; once :attr:`available` is False the backend has
+    given up for good (it logs why) and the recorder stops feeding it.
+    Backends should not raise; the recorder treats an exception as a lost
+    batch (:class:`HistoryDataError` is logged without a traceback). A write
+    that is cancelled before it finishes is assumed not to have happened.
+    """
+
+    @property
+    @abstractmethod
+    def available(self) -> bool:
+        """True while the backend accepts writes."""
+
+    @abstractmethod
+    async def async_start(self) -> bool:
+        """Open the backend. Return False (and log) if it cannot be used."""
+
+    @abstractmethod
+    async def async_record(self, samples: Sequence[PositionSample]) -> bool:
+        """Persist a batch of samples."""
+
+    @abstractmethod
+    async def async_record_marker(self, marker: Marker) -> bool:
+        """Persist one ground-truth marker."""
+
+    async def async_record_layout(self, entries: Sequence[LayoutEntry]) -> bool:
+        """Persist a scanner-layout snapshot. Optional: the default discards it."""
+        return True
+
+    @abstractmethod
+    async def async_stop(self) -> None:
+        """Flush anything pending and release resources."""
+
+
+def _finite_or_none(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _round_or_none(value: Any, digits: int) -> float | None:
+    f = _finite_or_none(value)
+    return None if f is None else round(f, digits)
+
+
+def ranges_to_json(ranges: Iterable[tuple]) -> str:
+    """
+    Serialise ranges compactly as ``[[address, distance, age, weight, rssi, hist_distance], ...]``.
+
+    Trailing null values are left out of each entry.
+    """
+    out = []
+    for item in ranges:
+        r = RangeObs(*item)
+        entry = [
+            str(r.scanner_address),
+            _round_or_none(r.distance_m, 3),
+            _round_or_none(r.age_s, 2),
+            _round_or_none(r.weight_mult, 3),
+            _round_or_none(r.rssi, 1),
+            _round_or_none(r.hist_distance_m, 3),
+        ]
+        while len(entry) > 3 and entry[-1] is None:
+            entry.pop()
+        out.append(entry)
+    return json.dumps(out, separators=(",", ":"), allow_nan=False)
+
+
+def ranges_from_json(text: str | None) -> tuple[RangeObs, ...]:
+    """Inverse of :func:`ranges_to_json`. Malformed entries are skipped."""
+    if not text:
+        return ()
+    out = []
+    for item in json.loads(text):
+        if not isinstance(item, list) or len(item) < 3 or item[1] is None:
+            continue
+        weight = item[3] if len(item) > 3 and item[3] is not None else 1.0
+        rssi = item[4] if len(item) > 4 else None
+        hist = item[5] if len(item) > 5 else None
+        age = item[2] if item[2] is not None else 0.0
+        out.append(RangeObs(item[0], item[1], age, weight, rssi, hist))
+    return tuple(out)
+
+
+def default_sqlite_path(hass: HomeAssistant) -> str:
+    """The default history file: ``<config>/bermuda/position_history.sqlite``."""
+    return hass.config.path(SQLITE_DIRNAME, SQLITE_FILENAME)
+
+
+# --------------------------------------------------------------------------------------
+# SQLite backend
+# --------------------------------------------------------------------------------------
+
+_SCHEMA_V1 = (
+    "CREATE TABLE schema_version (version INTEGER NOT NULL)",
+    """CREATE TABLE samples (
+        id INTEGER PRIMARY KEY,
+        ts REAL NOT NULL,
+        device_address TEXT NOT NULL,
+        device_name TEXT,
+        floor_id TEXT,
+        area_id TEXT,
+        x REAL,
+        y REAL,
+        accuracy REAL,
+        method TEXT,
+        status TEXT,
+        anchors INTEGER NOT NULL DEFAULT 0,
+        ranges TEXT NOT NULL DEFAULT '[]'
+    )""",
+    "CREATE INDEX idx_samples_device_ts ON samples (device_address, ts)",
+    "CREATE INDEX idx_samples_ts ON samples (ts)",
+    """CREATE TABLE markers (
+        id INTEGER PRIMARY KEY,
+        ts_start REAL NOT NULL,
+        ts_end REAL,
+        label TEXT NOT NULL,
+        floor_id TEXT,
+        x REAL,
+        y REAL,
+        note TEXT,
+        device_address TEXT,
+        area_id TEXT
+    )""",
+    "CREATE INDEX idx_markers_ts ON markers (ts_start)",
+    """CREATE TABLE scanner_layout (
+        id INTEGER PRIMARY KEY,
+        ts REAL NOT NULL,
+        scanner_address TEXT NOT NULL,
+        name TEXT,
+        x REAL NOT NULL,
+        y REAL NOT NULL,
+        floor_id TEXT
+    )""",
+    "CREATE INDEX idx_layout_scanner_ts ON scanner_layout (scanner_address, ts)",
+)
+
+# Upgrades from version N to N+1, keyed by N. Each is a sequence of SQL statements.
+_MIGRATIONS: dict[int, tuple[str, ...]] = {}
+
+_INSERT_SAMPLE = (
+    "INSERT INTO samples (ts, device_address, device_name, floor_id, area_id, x, y, accuracy,"
+    " method, status, anchors, ranges) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+)
+# Errors caused by one row's content (NOT NULL, unsupported bind type). They never mean the file is broken.
+_ROW_ERRORS = (sqlite3.IntegrityError, sqlite3.InterfaceError, sqlite3.ProgrammingError)
+
+
+def _sample_row(s: PositionSample) -> tuple:
+    """A sample as an insert row. Raises TypeError/ValueError for unusable content."""
+    if not isinstance(s.device_address, str) or not s.device_address:
+        msg = f"device_address must be a non-empty string, not {s.device_address!r}"
+        raise TypeError(msg)
+    ts = _finite_or_none(s.ts)
+    if ts is None:
+        msg = f"ts must be a finite number, not {s.ts!r}"
+        raise ValueError(msg)
+    return (
+        ts,
+        s.device_address,
+        s.device_name,
+        s.floor_id,
+        s.area_id,
+        _finite_or_none(s.x),
+        _finite_or_none(s.y),
+        _finite_or_none(s.accuracy),
+        s.method,
+        s.status,
+        int(s.anchors or 0),
+        ranges_to_json(s.ranges),
+    )
+
+
+class SqliteHistoryStore:
+    """
+    Blocking sqlite3 access. Every method does I/O: call them only from an executor.
+
+    Safe to call from any thread: the connection is shared across threads and
+    guarded by a lock.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        busy_timeout: float = DEFAULT_BUSY_TIMEOUT,
+        max_bytes: int | None = None,
+    ) -> None:
+        self.path = Path(path)
+        self._busy_timeout = busy_timeout
+        self._max_bytes = max_bytes if max_bytes and max_bytes > 0 else None
+        self._conn: sqlite3.Connection | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def is_open(self) -> bool:
+        return self._conn is not None
+
+    def open(self) -> None:
+        """Create the folder and file if needed, set pragmas and make sure the schema is current."""
+        with self._lock:
+            if self._conn is not None:
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(
+                self.path,
+                timeout=self._busy_timeout,
+                check_same_thread=False,
+                isolation_level=None,  # autocommit; transactions are explicit
+            )
+            try:
+                # auto_vacuum only takes effect before the first table exists.
+                conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute(f"PRAGMA journal_size_limit={DEFAULT_JOURNAL_SIZE_LIMIT}").fetchone()
+                self._ensure_schema(conn)
+            except BaseException:
+                conn.close()
+                raise
+            self._conn = conn
+
+    @staticmethod
+    def _schema_plan(conn: sqlite3.Connection) -> list[tuple[str, tuple]]:
+        """Return the statements that bring the schema to SCHEMA_VERSION, or raise HistorySchemaError."""
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        set_version = "INSERT INTO schema_version (version) VALUES (?)"
+        if "schema_version" not in tables:
+            if tables & {"samples", "markers", "scanner_layout"}:
+                msg = "tables exist but schema_version is missing"
+                raise HistorySchemaError(msg)
+            return [(stmt, ()) for stmt in _SCHEMA_V1] + [(set_version, (SCHEMA_VERSION,))]
+        row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+        version = row[0] if row and row[0] is not None else 0
+        if version > SCHEMA_VERSION:
+            msg = f"schema version {version} is newer than supported version {SCHEMA_VERSION}"
+            raise HistorySchemaError(msg)
+        plan: list[tuple[str, tuple]] = []
+        while version < SCHEMA_VERSION:
+            if version not in _MIGRATIONS:
+                msg = f"no upgrade path from schema version {version}"
+                raise HistorySchemaError(msg)
+            plan.extend((stmt, ()) for stmt in _MIGRATIONS[version])
+            version += 1
+            plan.extend([("DELETE FROM schema_version", ()), (set_version, (version,))])
+        return plan
+
+    @classmethod
+    def _ensure_schema(cls, conn: sqlite3.Connection) -> None:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt, params in cls._schema_plan(conn):
+                conn.execute(stmt, params)
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    def _write(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        """Run ``fn`` in one transaction."""
+        with self._lock:
+            conn = self._conn
+            if conn is None:
+                msg = "history database is not open"
+                raise sqlite3.OperationalError(msg)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = fn(conn)
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+            return result
+
+    def insert_samples(self, samples: Sequence[PositionSample], purge_before: float | None = None) -> WriteResult:
+        """
+        Insert a batch; delete samples older than ``purge_before`` (if given) and trim to the size cap.
+
+        A sample whose content cannot be stored is skipped and counted in
+        ``rejected``; the rest of the batch is still written.
+        """
+        rows = []
+        rejected = 0
+        for s in samples:
+            try:
+                rows.append(_sample_row(s))
+            except (TypeError, ValueError, AttributeError):
+                rejected += 1
+
+        def txn(conn: sqlite3.Connection) -> WriteResult:
+            bad = rejected
+            conn.execute("SAVEPOINT batch")
+            try:
+                conn.executemany(_INSERT_SAMPLE, rows)
+            except _ROW_ERRORS:
+                # Some row is unusable: undo the partial batch and insert row by row, skipping the bad ones.
+                conn.execute("ROLLBACK TO batch")
+                for row in rows:
+                    try:
+                        conn.execute(_INSERT_SAMPLE, row)
+                    except _ROW_ERRORS:
+                        bad += 1
+            conn.execute("RELEASE batch")
+            purged = 0
+            if purge_before is not None:
+                purged = conn.execute("DELETE FROM samples WHERE ts < ?", (purge_before,)).rowcount
+            return WriteResult(purged, self._trim_to_size(conn), bad)
+
+        # Insert, purge and trim share one transaction, so a failure never
+        # half-applies a batch (which the recorder would then write twice on retry).
+        result = self._write(txn)
+        if result.purged or result.trimmed:
+            self._vacuum()
+        return result
+
+    def _trim_to_size(self, conn: sqlite3.Connection) -> int:
+        """If the file's data exceeds the size cap, delete the oldest samples down to 90% of it."""
+        if self._max_bytes is None:
+            return 0
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        pages = conn.execute("PRAGMA page_count").fetchone()[0]
+        free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+        used = (pages - free) * page_size
+        if used <= self._max_bytes:
+            return 0
+        lo, hi = conn.execute("SELECT MIN(id), MAX(id) FROM samples").fetchone()
+        if lo is None:
+            return 0
+        # Rows are inserted oldest first, so ids approximate age; the id range approximates the row count.
+        rows = hi - lo + 1
+        drop = max(1, math.ceil(rows * (1.0 - _SIZE_TRIM_TARGET * self._max_bytes / used)))
+        return conn.execute("DELETE FROM samples WHERE id < ?", (lo + drop,)).rowcount
+
+    def insert_marker(self, marker: Marker) -> None:
+        row = (
+            marker.ts_start,
+            marker.ts_end,
+            marker.label,
+            marker.floor_id,
+            _finite_or_none(marker.x),
+            _finite_or_none(marker.y),
+            marker.note,
+            marker.device_address,
+            marker.area_id,
+        )
+        self._write(
+            lambda conn: conn.execute(
+                "INSERT INTO markers (ts_start, ts_end, label, floor_id, x, y, note, device_address, area_id)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                row,
+            )
+        )
+
+    def insert_layout(self, entries: Sequence[LayoutEntry]) -> None:
+        rows = [(e.ts, e.scanner_address, e.name, e.x, e.y, e.floor_id) for e in entries]
+        self._write(
+            lambda conn: conn.executemany(
+                "INSERT INTO scanner_layout (ts, scanner_address, name, x, y, floor_id) VALUES (?,?,?,?,?,?)",
+                rows,
+            )
+        )
+
+    def purge(self, before: float) -> int:
+        """Delete samples older than ``before`` (epoch s) and return the space to the file system."""
+        deleted = self._write(lambda conn: conn.execute("DELETE FROM samples WHERE ts < ?", (before,)).rowcount)
+        if deleted:
+            self._vacuum()
+        return deleted
+
+    def _vacuum(self) -> None:
+        """Best effort: hand freed pages back to the file system (auto_vacuum=INCREMENTAL)."""
+        with self._lock:
+            if self._conn is not None:
+                with contextlib.suppress(sqlite3.OperationalError):
+                    self._conn.execute("PRAGMA incremental_vacuum").fetchall()
+
+    def close(self) -> None:
+        with self._lock:
+            conn, self._conn = self._conn, None
+            if conn is not None:
+                conn.close()
+
+
+def _is_busy(err: sqlite3.Error) -> bool:
+    """True for a transient "database is locked/busy" error."""
+    code = getattr(err, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    text = str(err).lower()
+    return "locked" in text or "busy" in text
+
+
+class SqliteHistoryBackend(HistoryBackend):
+    """
+    Position history in a local SQLite file, written from HA's executor.
+
+    A locked database only skips the current batch (the recorder keeps it and
+    retries). A record with unusable content (NOT NULL, unsupported type) is
+    skipped on its own. Any other sqlite or file-system error (corrupt file,
+    disk full, unreadable path, a schema from a newer Bermuda) is logged once
+    and disables history until the next reload; Bermuda itself carries on.
+
+    Samples older than ``retention_days`` are deleted (hourly), and once the
+    file's data reaches ``max_size_mb`` the oldest samples are deleted to make
+    room. Markers and the scanner layout are never deleted.
+    """
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        path: str | Path | None = None,
+        *,
+        retention_days: float = DEFAULT_RETENTION_DAYS,
+        max_size_mb: float | None = DEFAULT_MAX_SIZE_MB,
+        purge_interval: float = DEFAULT_PURGE_INTERVAL,
+        busy_timeout: float = DEFAULT_BUSY_TIMEOUT,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._hass = hass
+        max_bytes = int(max_size_mb * 1024 * 1024) if max_size_mb and max_size_mb > 0 else None
+        self._store = SqliteHistoryStore(path or default_sqlite_path(hass), busy_timeout, max_bytes)
+        self._max_size_mb = max_size_mb
+        self._retention = retention_days * _SECONDS_PER_DAY if retention_days and retention_days > 0 else None
+        self._purge_interval = purge_interval
+        self._clock = clock
+        self._last_purge: float | None = None
+        self._available = False
+        self.rejected = 0  # samples skipped for bad content
+        self.trimmed = 0  # samples deleted by the size cap
+
+    @property
+    def path(self) -> Path:
+        return self._store.path
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+    def _purge_cutoff_if_due(self) -> float | None:
+        if self._retention is None:
+            return None
+        now = self._clock()
+        if self._last_purge is not None and now - self._last_purge < self._purge_interval:
+            return None
+        self._last_purge = now
+        return now - self._retention
+
+    async def _disable(self, action: str, err: BaseException) -> None:
+        self._available = False
+        _LOGGER.error(
+            "Position history disabled: could not %s %s (%s: %s). Bermuda carries on without history;"
+            " fix or delete the file and reload Bermuda to re-enable it",
+            action,
+            self._store.path,
+            type(err).__name__,
+            err,
+        )
+        with contextlib.suppress(sqlite3.Error, OSError):
+            await self._hass.async_add_executor_job(self._store.close)
+
+    async def _run(self, action: str, func: Callable[..., Any], *args: Any) -> tuple[bool, Any]:
+        """Run a store call in the executor, turning sqlite/OS errors into a (False, None) result."""
+        if not self._available:
+            return False, None
+        try:
+            result = await self._hass.async_add_executor_job(func, *args)
+        except _ROW_ERRORS as err:
+            # The record's content, not the file: lose only this record, keep history running.
+            msg = f"could not {action} {self._store.path}: {type(err).__name__}: {err}"
+            raise HistoryDataError(msg) from err
+        except sqlite3.Error as err:
+            if _is_busy(err):
+                _LOGGER_SPAM_LESS.warning(
+                    f"history_busy_{self._store.path}",
+                    "Position history: database %s is busy (%s); will retry",
+                    self._store.path,
+                    err,
+                )
+                return False, None
+            await self._disable(action, err)
+            return False, None
+        except OSError as err:
+            await self._disable(action, err)
+            return False, None
+        return True, result
+
+    async def async_start(self) -> bool:
+        if self._store.is_open:
+            return self._available
+        try:
+            await self._hass.async_add_executor_job(self._store.open)
+        except (sqlite3.Error, OSError, HistorySchemaError) as err:
+            await self._disable("open", err)
+            return False
+        self._available = True
+        _LOGGER.debug("Position history: recording to %s", self._store.path)
+        cutoff = self._purge_cutoff_if_due()
+        if cutoff is not None:
+            await self._run("purge", self._store.purge, cutoff)
+        return self._available
+
+    async def async_record(self, samples: Sequence[PositionSample]) -> bool:
+        if not samples:
+            return self._available
+        cutoff = self._purge_cutoff_if_due()
+        ok, result = await self._run("write samples to", self._store.insert_samples, list(samples), cutoff)
+        if not ok:
+            if cutoff is not None:
+                self._last_purge = None  # try the purge again with the next batch
+            return False
+        if result.rejected:
+            self.rejected += result.rejected
+            _LOGGER_SPAM_LESS.warning(
+                f"history_rejected_{self._store.path}",
+                "Position history: skipped samples that could not be stored (%d so far)",
+                self.rejected,
+            )
+        if result.trimmed:
+            self.trimmed += result.trimmed
+            _LOGGER_SPAM_LESS.warning(
+                f"history_trimmed_{self._store.path}",
+                "Position history: %s reached its %.0f MB limit; deleting the oldest samples (%d so far)."
+                " Record fewer devices or lower the retention to keep more history",
+                self._store.path,
+                self._max_size_mb,
+                self.trimmed,
+            )
+        return True
+
+    async def async_record_marker(self, marker: Marker) -> bool:
+        ok, _ = await self._run("write a marker to", self._store.insert_marker, marker)
+        return ok
+
+    async def async_record_layout(self, entries: Sequence[LayoutEntry]) -> bool:
+        if not entries:
+            return self._available
+        ok, _ = await self._run("write the scanner layout to", self._store.insert_layout, list(entries))
+        return ok
+
+    async def async_stop(self) -> None:
+        self._available = False
+        try:
+            await self._hass.async_add_executor_job(self._store.close)
+        except (sqlite3.Error, OSError) as err:  # pragma: no cover - closing a broken handle
+            _LOGGER.debug("Position history: error closing %s: %s", self._store.path, err)
+
+
+# --------------------------------------------------------------------------------------
+# Recorder front-end
+# --------------------------------------------------------------------------------------
+
+
+class PositionHistoryRecorder:
+    """
+    Buffer position samples on the event loop and hand them to a backend in batches.
+
+    :meth:`record` is cheap and synchronous, meant for the coordinator's update
+    loop. It applies a per-device rate limit: a device is recorded at most
+    every ``min_interval`` seconds, and then only if its fix moved at least
+    ``deadband_m``, its floor/area/status/method changed, or ``max_interval``
+    passed since its last recorded sample. Buffered samples are flushed every
+    ``flush_interval`` seconds, or early once ``batch_size`` are waiting. If
+    the backend stalls, at most ``max_buffer`` samples are held and the oldest
+    are dropped (with a rate-limited warning). ``devices`` (addresses, any
+    case) limits recording to those devices; None records every device.
+
+    Shutdown safety: a batch write runs in its own task that the flush only
+    waits on, so cancelling a flush (as Home Assistant does to background
+    tasks when it stops) never cancels a write half-way. The next flush, or
+    :meth:`async_stop`, waits for that write and puts the batch back if it
+    did not succeed.
+    """
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        backend: HistoryBackend,
+        *,
+        flush_interval: float = DEFAULT_FLUSH_INTERVAL,
+        batch_size: int = DEFAULT_BATCH_SIZE,
+        max_buffer: int = DEFAULT_MAX_BUFFER,
+        min_interval: float = DEFAULT_MIN_INTERVAL,
+        max_interval: float = DEFAULT_MAX_INTERVAL,
+        deadband_m: float = DEFAULT_DEADBAND_M,
+        devices: Iterable[str] | None = None,
+    ) -> None:
+        self._hass = hass
+        self.backend = backend
+        self._flush_interval = flush_interval
+        self._batch_size = max(1, int(batch_size))
+        self._max_buffer = max(self._batch_size, int(max_buffer))
+        self._min_interval = min_interval
+        self._max_interval = max_interval
+        self._deadband = deadband_m
+        self._buffer: deque[PositionSample] = deque()
+        self._last: dict[str, PositionSample] = {}
+        self._layout: dict[str, tuple] = {}
+        self._layout_pending: list[LayoutEntry] = []
+        self._flush_lock = asyncio.Lock()
+        self._flush_task: asyncio.Task | None = None
+        # A batch write whose flush was cancelled while it ran: (write task, batch).
+        self._inflight: tuple[asyncio.Task, list[PositionSample]] | None = None
+        self._unsub_timer: CALLBACK_TYPE | None = None
+        self._running = False
+        self._devices: frozenset[str] | None = None
+        self.set_devices(devices)
+        self.written = 0
+        self.dropped = 0
+
+    @property
+    def running(self) -> bool:
+        """True while samples are being accepted."""
+        return self._running and self.backend.available
+
+    @property
+    def buffered(self) -> int:
+        return len(self._buffer)
+
+    @property
+    def stats(self) -> dict[str, Any]:
+        """Counters for diagnostics."""
+        return {
+            "running": self.running,
+            "buffered": len(self._buffer),
+            "written": self.written,
+            "dropped": self.dropped,
+        }
+
+    @callback
+    def set_devices(self, devices: Iterable[str] | None) -> None:
+        """Record only these device addresses (any case) from now on; None records every device."""
+        self._devices = None if devices is None else frozenset(str(a).lower() for a in devices)
+
+    async def async_start(self) -> bool:
+        """Start the backend and the periodic flush. Returns False if the backend is unusable."""
+        if self._running:
+            return self.running
+        if not await self.backend.async_start():
+            return False
+        self._running = True
+        self._unsub_timer = async_track_time_interval(
+            self._hass,
+            self._on_timer,
+            timedelta(seconds=self._flush_interval),
+            name="bermuda position history flush",
+            cancel_on_shutdown=True,
+        )
+        return True
+
+    async def async_stop(self) -> None:
+        """
+        Stop accepting samples, flush everything buffered, then stop the backend.
+
+        Safe when a flush in progress has been cancelled (HA cancels background
+        tasks at shutdown): the write it started is waited for, and its batch
+        is kept if that write did not succeed.
+        """
+        self._running = False
+        if self._unsub_timer is not None:
+            self._unsub_timer()
+            self._unsub_timer = None
+        task, self._flush_task = self._flush_task, None
+        try:
+            if task is not None and not task.done():
+                # asyncio.wait neither raises the task's CancelledError nor cancels it.
+                await asyncio.wait([task])
+            await self.async_flush()
+            if self._buffer:
+                _LOGGER.warning("Position history: %d samples could not be written before shutdown", len(self._buffer))
+                self.dropped += len(self._buffer)
+                self._buffer.clear()
+        finally:
+            await self.backend.async_stop()
+
+    @staticmethod
+    def _changed(sample: PositionSample, prev: PositionSample, deadband: float) -> bool:
+        """True if the fix moved at least ``deadband`` or its state (status, floor, ...) changed."""
+        if (sample.status, sample.method, sample.floor_id, sample.area_id) != (
+            prev.status,
+            prev.method,
+            prev.floor_id,
+            prev.area_id,
+        ):
+            return True
+        if sample.x is None or sample.y is None or prev.x is None or prev.y is None:
+            return (sample.x is None) != (prev.x is None) or (sample.y is None) != (prev.y is None)
+        return math.hypot(sample.x - prev.x, sample.y - prev.y) >= deadband
+
+    def _should_record(self, sample: PositionSample) -> bool:
+        prev = self._last.get(sample.device_address)
+        if prev is None:
+            return True
+        elapsed = sample.ts - prev.ts
+        if elapsed < 0 or elapsed >= self._max_interval:
+            # A backwards wall-clock step starts over from this sample.
+            return True
+        if elapsed < self._min_interval:
+            return False
+        return self._changed(sample, prev, self._deadband)
+
+    @callback
+    def record(self, sample: PositionSample) -> bool:
+        """
+        Offer a sample from the event loop. Returns True if it was buffered.
+
+        Never does I/O: at most it schedules a background flush.
+        """
+        if not self.running or not isinstance(sample.device_address, str):
+            return False
+        if self._devices is not None and sample.device_address.lower() not in self._devices:
+            return False
+        if not self._should_record(sample):
+            return False
+        self._last[sample.device_address] = sample
+        if len(self._buffer) >= self._max_buffer:
+            self._buffer.popleft()
+            self.dropped += 1
+            _LOGGER_SPAM_LESS.warning(
+                "history_buffer_full",
+                "Position history: backend is not keeping up, dropping the oldest buffered samples (%d dropped so far)",
+                self.dropped,
+            )
+        self._buffer.append(sample)
+        if len(self._buffer) >= self._batch_size:
+            self._schedule_flush()
+        return True
+
+    @callback
+    def record_layout(self, anchors: Mapping[str, Any], ts: float | None = None) -> bool:
+        """
+        Offer the current scanner layout: ``{address: (x, y, floor_id[, name])}``.
+
+        Only scanners whose position changed since the last call are queued.
+        Returns True if anything was queued.
+        """
+        if not self.running:
+            return False
+        stamp = time.time() if ts is None else ts
+        queued = False
+        for address, value in anchors.items():
+            x, y, floor_id = value[0], value[1], value[2]
+            name = value[3] if len(value) > 3 else None
+            key = (x, y, floor_id, name)
+            if self._layout.get(address) == key or _finite_or_none(x) is None or _finite_or_none(y) is None:
+                continue
+            self._layout[address] = key
+            self._layout_pending.append(LayoutEntry(stamp, address, name, float(x), float(y), floor_id))
+            queued = True
+        return queued
+
+    async def async_record_marker(self, marker: Marker) -> bool:
+        """Write a ground-truth marker now (not buffered). Returns True once it is stored."""
+        if not self.running:
+            return False
+        async with self._flush_lock:
+            return bool(await self._call(self.backend.async_record_marker(marker)))
+
+    @callback
+    def _schedule_flush(self) -> None:
+        if self._flush_task is None or self._flush_task.done():
+            # Not eager: record() must return without running any backend code.
+            self._flush_task = self._hass.async_create_background_task(
+                self.async_flush(), "bermuda position history flush", eager_start=False
+            )
+
+    @callback
+    def _on_timer(self, _now: Any) -> None:
+        self._schedule_flush()
+
+    async def _call(self, coro: Any) -> bool | None:
+        """Await a backend call: its result as a bool, or None if it raised (logged)."""
+        try:
+            return bool(await coro)
+        except HistoryDataError as err:
+            _LOGGER_SPAM_LESS.warning("history_data_error", "Position history: record not stored: %s", err)
+            return None
+        except Exception:  # noqa: BLE001 - a broken backend must never take Bermuda down
+            _LOGGER.exception("Position history: backend %s failed", type(self.backend).__name__)
+            return None
+
+    def _requeue(self, batch: list[PositionSample]) -> None:
+        """Put a batch back at the front of the buffer, keeping the buffer bounded."""
+        self._buffer.extendleft(reversed(batch))
+        while len(self._buffer) > self._max_buffer:
+            self._buffer.popleft()
+            self.dropped += 1
+
+    def _settle(self, task: asyncio.Task, batch: list[PositionSample]) -> bool:
+        """Account for a finished batch write. Returns True if the batch was written."""
+        result = None if task.cancelled() else task.result()
+        if result:
+            self.written += len(batch)
+            return True
+        if (result is False or task.cancelled()) and self.backend.available:
+            # Transient (or cancelled inside the backend): keep the batch and retry on the next flush.
+            self._requeue(batch)
+        else:
+            # The backend raised (never retry what may be poison data) or gave up.
+            self.dropped += len(batch)
+        return False
+
+    async def _wait_write(self, task: asyncio.Task, batch: list[PositionSample]) -> bool:
+        """Wait for a batch write without ever cancelling it; see the class docstring."""
+        try:
+            if not task.done():
+                await asyncio.wait([task])
+        except asyncio.CancelledError:
+            # This flush was cancelled; the write carries on and is settled by the next flush or async_stop.
+            self._inflight = (task, batch)
+            raise
+        self._inflight = None
+        return self._settle(task, batch)
+
+    async def _write_layout(self) -> None:
+        pending, self._layout_pending = self._layout_pending, []
+        try:
+            result = await self._call(self.backend.async_record_layout(pending))
+        except asyncio.CancelledError:
+            # Possibly written twice later; duplicate layout rows are harmless.
+            self._layout_pending = pending + self._layout_pending
+            raise
+        if result or not self.backend.available:
+            return
+        if result is False:
+            self._layout_pending = pending + self._layout_pending
+            return
+        # The write raised: forget these entries so the next record_layout() offers them again.
+        for entry in pending:
+            if self._layout.get(entry.scanner_address) == (entry.x, entry.y, entry.floor_id, entry.name):
+                del self._layout[entry.scanner_address]
+
+    async def async_flush(self) -> int:
+        """Write everything buffered, in batches. Returns the number of samples written."""
+        async with self._flush_lock:
+            before = self.written
+            if self._inflight is not None:
+                await self._wait_write(*self._inflight)
+            if self._layout_pending and self.backend.available:
+                await self._write_layout()
+            while self._buffer and self.backend.available:
+                batch = [self._buffer.popleft() for _ in range(min(self._batch_size, len(self._buffer)))]
+                # A tracked (not background) task: HA waits for these at shutdown instead of cancelling them.
+                task = self._hass.async_create_task(
+                    self._call(self.backend.async_record(batch)), "bermuda position history write", eager_start=True
+                )
+                if not await self._wait_write(task, batch):
+                    break
+            if not self.backend.available and self._buffer:
+                self.dropped += len(self._buffer)
+                self._buffer.clear()
+            return self.written - before
