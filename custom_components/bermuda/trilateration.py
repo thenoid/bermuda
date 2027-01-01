@@ -16,15 +16,17 @@ reporting a range ``d`` in metres that is ``age`` seconds old.
   bias toward the interior of the anchor hull.
 * An optional refinement runs a weighted Levenberg-Marquardt fit in the log
   (dB) domain, where RSSI noise is roughly Gaussian. It uses a Huber loss so a
-  few wildly wrong ranges cannot drag the fit far, starts from the cheapest of a
-  few candidate points, and is only accepted when it converges to a true
-  minimum (not a saddle), is no worse than the centroid and stays near the
-  anchors.
+  few wildly wrong ranges cannot drag the fit far, starts from the centroid (or
+  the previous fix), is retried from the circle of the shortest range only if
+  that run does not reach a true minimum, and is only accepted when it
+  converges to a true minimum (not a saddle), is no worse than the centroid and
+  stays near the anchors.
 * A display-only EMA (:func:`smooth`) steadies the published position.
 
 All per-solve work is O(N) in the number of anchors with a handful of small
 lists; the 2x2 normal equations are solved in closed form. :func:`solve` never
-raises: inputs too extreme to use give ``insufficient_anchors``.
+raises: inputs too extreme to use give ``insufficient_anchors``, and a failed
+refinement falls back to the centroid.
 """
 
 from __future__ import annotations
@@ -52,7 +54,7 @@ LM_LAMBDA0 = 1e-2
 LM_STEP_TOL = 0.02  # m, converged once a full Gauss-Newton step would be shorter than this...
 LM_DECREMENT_TOL = 1e-4  # ...and would promise a cost drop below this
 LM_ESCAPE_STEPS = (0.05, 0.1, 0.2, 0.4, 0.8)  # m, probed along negative curvature at a saddle
-LM_RING_STARTS = 8  # candidate LM starts on the circle of the shortest range
+LM_RING_STARTS = 8  # LM retry starts probed on the circle of the shortest range
 LM_BBOX_MARGIN = 2.0  # m, accepted fixes must lie inside the anchor bbox grown by this
 LM_HUBER_C = 1.345  # sigmas, residuals beyond this are down-weighted (Huber loss)
 LM_MIN_ANCHORS = 4
@@ -447,16 +449,27 @@ def lm_refine(
     return _lm_run(_LogModel(obs, n_att, sigma0, v_max), x0, max_iter)
 
 
-def _prev_xy(prev: Fix | tuple[float, float] | None) -> tuple[float, float] | None:
-    """Extract a finite warm-start point from a previous Fix or ``(x, y)``."""
+def _prev_xy(prev: object) -> tuple[float, float] | None:
+    """
+    Extract a finite warm-start point from a previous Fix or ``(x, y)``.
+
+    Anything else (None, a Fix without a position, a pair holding None or
+    non-numbers, a sequence of the wrong length) gives None: a bad hint only
+    costs the warm start, never the solve.
+    """
     if prev is None:
         return None
-    if isinstance(prev, Fix):
-        if prev.x is None or prev.y is None:
+    try:
+        if isinstance(prev, Fix):
+            px, py = prev.x, prev.y
+        else:
+            px, py = prev  # type: ignore[misc]
+        if isinstance(px, bool) or isinstance(py, bool):
             return None
-        px, py = prev.x, prev.y
-    else:
-        px, py = prev
+        px = float(px)  # type: ignore[arg-type]
+        py = float(py)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return None
     if math.isfinite(px) and math.isfinite(py):
         return px, py
     return None
@@ -464,39 +477,64 @@ def _prev_xy(prev: Fix | tuple[float, float] | None) -> tuple[float, float] | No
 
 def _lm_start(
     model: _LogModel,
-    obs: list[Obs],
     *,
     centroid: tuple[float, float],
     centroid_cost: float,
-    prev: Fix | tuple[float, float] | None,
+    prev: object,
     box: tuple[float, float, float, float],
 ) -> tuple[float, float]:
-    """
-    Pick the lowest-cost LM starting point.
-
-    Candidates are the centroid, ``prev`` when it lies near the anchors, and
-    ``LM_RING_STARTS`` points on the circle of the shortest range around its
-    anchor. The centroid is pulled hard toward a near anchor, often onto the
-    wrong side of that circle, where LM would have to crawl round it (or stop
-    at the saddle there); a start on the circle skips that.
-    """
-    start, start_cost = centroid, centroid_cost
-    candidates = []
+    """Pick the LM starting point: ``prev`` when it lies near the anchors and costs less than the centroid."""
     warm = _prev_xy(prev)
-    if warm is not None and _inside(warm[0], warm[1], box):
-        candidates.append(warm)
+    if warm is not None and _inside(warm[0], warm[1], box) and model.cost(*warm) < centroid_cost:
+        return warm
+    return centroid
+
+
+def _ring_start(model: _LogModel, obs: list[Obs]) -> tuple[float, float]:
+    """
+    The lowest-cost of ``LM_RING_STARTS`` points on the circle of the shortest range round its anchor.
+
+    The centroid is pulled hard toward a near anchor, often onto the wrong side
+    of that circle, where LM has to crawl round it (or stop at the saddle
+    there). A start on the circle skips that, so it is the retry when the
+    first run does not reach a proper minimum.
+    """
     near = min(obs, key=lambda o: o.d)
-    for j in range(LM_RING_STARTS):
-        ang = 2.0 * math.pi * j / LM_RING_STARTS
-        candidates.append((near.x + near.d * math.cos(ang), near.y + near.d * math.sin(ang)))
-    for pt in candidates:
-        if (cost := model.cost(*pt)) < start_cost:
-            start, start_cost = pt, cost
-    return start
+    ring = [
+        (near.x + near.d * math.cos(ang), near.y + near.d * math.sin(ang))
+        for ang in (2.0 * math.pi * j / LM_RING_STARTS for j in range(LM_RING_STARTS))
+    ]
+    return min(ring, key=lambda pt: model.cost(*pt))
+
+
+def _at_saddle(model: _LogModel, res: LMResult) -> bool:
+    """Whether an LM result stopped where the true Hessian still has a descent direction."""
+    lo, _ = _sym2_eig(*model.hessian(res.x, res.y))
+    return not lo >= 0
 
 
 def _no_fix(n: int) -> Fix:
     return Fix(None, None, None, n, METHOD_NONE, STATUS_INSUFFICIENT)
+
+
+def _usable_obs(obs: object) -> list[Obs]:
+    """The observations the solver can use; anything malformed (or ``obs`` not being a list) is dropped."""
+    try:
+        items = list(obs)  # type: ignore[call-overload]
+    except TypeError:
+        return []
+    good = []
+    for o in items:
+        try:
+            if _usable(o):
+                good.append(o)
+        except (TypeError, AttributeError, ArithmeticError):
+            continue
+    return good
+
+
+_SOLVE_ERRORS = (ArithmeticError, ValueError, TypeError)
+"""What the solver's last-resort guards catch (the explicit checks should make them unreachable)."""
 
 
 def solve(
@@ -512,8 +550,9 @@ def solve(
     """
     Estimate a 2D position from range observations. Never raises.
 
-    Observations with non-finite values, negative ranges or non-positive
-    weights are dropped. Then:
+    Observations with non-finite or missing values, negative ranges or
+    non-positive weights (or that are not observations at all) are dropped.
+    Then:
 
     * fewer than ``min_anchors`` left, or values so extreme that the centroid
       over- or underflows: ``insufficient_anchors``, no position;
@@ -523,35 +562,41 @@ def solve(
     * otherwise the weighted centroid (method ``centroid``, status ``ok``).
 
     With ``use_lsq`` and at least 4 anchors, the centroid is refined by
-    :func:`lm_refine`, started from the lowest-cost of the centroid, ``prev``
-    (when that lies near the anchors) and a few points on the circle of the
-    shortest range. The LM result (method ``lsq``) is accepted only if it
-    converged, its cost is no worse than the centroid's, and it lies inside
-    the anchor bounding box grown by 2 m. If it did not converge the centroid
-    is returned with status ``not_converged``; if it converged somewhere
-    unacceptable the centroid is returned with status ``ok``.
+    :func:`lm_refine`, started from ``prev`` when that lies near the anchors
+    and costs less than the centroid, else from the centroid. Only if that run
+    does not converge, or stops at a saddle, is it retried from the best of a
+    few points on the circle of the shortest range (see :func:`_ring_start`),
+    keeping the better converged run. The LM result (method ``lsq``) is
+    accepted only if it converged, its cost is no worse than the centroid's,
+    and it lies inside the anchor bounding box grown by 2 m. If it did not
+    converge (or the refinement failed outright) the centroid is returned with
+    status ``not_converged``; if it converged somewhere unacceptable the
+    centroid is returned with status ``ok``. ``iterations`` counts every LM
+    iteration run.
+
+    A bad ``prev`` (None values, wrong shape) is ignored. An error in the
+    refinement never discards the centroid.
     """
-    good = [o for o in obs if _usable(o)]
+    good = _usable_obs(obs)
     n = len(good)
-    if n == 0 or n < min_anchors:
-        return _no_fix(n)
     try:
-        return _solve(good, n_att=n_att, v_max=v_max, use_lsq=use_lsq, prev=prev, sigma0=sigma0)
-    except (ArithmeticError, ValueError):
-        # Defence in depth: the explicit guards should make this unreachable,
-        # but a solve runs for every device on every update and must not raise.
+        if n == 0 or n < min_anchors:
+            return _no_fix(n)
+        base = _centroid_fix(good, v_max)
+    except _SOLVE_ERRORS:
+        # Defence in depth: a solve runs for every device on every update and must not raise.
         return _no_fix(n)
+    if base.status != STATUS_OK or not use_lsq or n < LM_MIN_ANCHORS:
+        return base
+    centroid = (base.x, base.y, base.accuracy)
+    try:
+        return _refine(centroid, good, n_att=n_att, v_max=v_max, prev=prev, sigma0=sigma0)  # type: ignore[arg-type]
+    except _SOLVE_ERRORS:
+        return Fix(base.x, base.y, base.accuracy, n, METHOD_CENTROID, STATUS_NOT_CONVERGED)
 
 
-def _solve(
-    good: list[Obs],
-    *,
-    n_att: float,
-    v_max: float,
-    use_lsq: bool,
-    prev: Fix | tuple[float, float] | None,
-    sigma0: float,
-) -> Fix:
+def _centroid_fix(good: list[Obs], v_max: float) -> Fix:
+    """The centroid stage of :func:`solve`: ok, collinear, or no fix."""
     n = len(good)
     centroid = weighted_centroid(good, v_max)
     if centroid is None:
@@ -560,25 +605,44 @@ def _solve(
     lo, hi = anchor_spread(good)
     if math.sqrt(lo) < COLLINEAR_SPREAD:
         return Fix(cx, cy, max(c_acc, math.sqrt(hi) / 2.0), n, METHOD_CENTROID, STATUS_COLLINEAR)
+    return Fix(cx, cy, c_acc, n, METHOD_CENTROID, STATUS_OK)
 
-    if not use_lsq or n < LM_MIN_ANCHORS or not n_att > 0:
+
+def _refine(
+    centroid: tuple[float, float, float],
+    good: list[Obs],
+    *,
+    n_att: float,
+    v_max: float,
+    prev: object,
+    sigma0: float,
+) -> Fix:
+    """The LM stage of :func:`solve`, refining an ok centroid ``(x, y, accuracy)``."""
+    n = len(good)
+    cx, cy, c_acc = centroid
+    if not n_att > 0:
         return Fix(cx, cy, c_acc, n, METHOD_CENTROID, STATUS_OK)
-
     box = _bbox(good, LM_BBOX_MARGIN)
     model = _LogModel(good, n_att, sigma0, v_max)
     centroid_cost = model.cost(cx, cy)
-    start = _lm_start(model, good, centroid=(cx, cy), centroid_cost=centroid_cost, prev=prev, box=box)
+    start = _lm_start(model, centroid=(cx, cy), centroid_cost=centroid_cost, prev=prev, box=box)
     res = _lm_run(model, start, LM_MAX_ITER)
+    iterations = res.iterations
+    if not res.converged or _at_saddle(model, res):
+        retry = _lm_run(model, _ring_start(model, good), LM_MAX_ITER)
+        iterations += retry.iterations
+        if retry.converged and (not res.converged or retry.cost < res.cost):
+            res = retry
     if not res.converged:
-        return Fix(cx, cy, c_acc, n, METHOD_CENTROID, STATUS_NOT_CONVERGED, res.iterations)
+        return Fix(cx, cy, c_acc, n, METHOD_CENTROID, STATUS_NOT_CONVERGED, iterations)
     if (
         res.accuracy is not None
         and math.isfinite(res.accuracy)
         and res.cost <= centroid_cost
         and _inside(res.x, res.y, box)
     ):
-        return Fix(res.x, res.y, res.accuracy, n, METHOD_LSQ, STATUS_OK, res.iterations)
-    return Fix(cx, cy, c_acc, n, METHOD_CENTROID, STATUS_OK, res.iterations)
+        return Fix(res.x, res.y, res.accuracy, n, METHOD_LSQ, STATUS_OK, iterations)
+    return Fix(cx, cy, c_acc, n, METHOD_CENTROID, STATUS_OK, iterations)
 
 
 @dataclass(frozen=True, slots=True)
