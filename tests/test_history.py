@@ -67,6 +67,8 @@ class FakeBackend(HistoryBackend):
         self._available = False
         self.fail_next = 0  # transient failures to report
         self.raise_next = False
+        self.cancel_next = False  # the backend's own await gets cancelled
+        self.layout_raise_next = False
         self.gate: asyncio.Event | None = None
         self.stopped = False
 
@@ -84,6 +86,9 @@ class FakeBackend(HistoryBackend):
         if self.raise_next:
             self.raise_next = False
             raise RuntimeError("boom")
+        if self.cancel_next:
+            self.cancel_next = False
+            raise asyncio.CancelledError
         if self.fail_next:
             self.fail_next -= 1
             return False
@@ -95,6 +100,9 @@ class FakeBackend(HistoryBackend):
         return True
 
     async def async_record_layout(self, entries):
+        if self.layout_raise_next:
+            self.layout_raise_next = False
+            raise RuntimeError("layout boom")
         self.layouts.append(list(entries))
         return True
 
@@ -135,6 +143,10 @@ def test_ranges_json_roundtrip_and_sanitising():
     assert len(back) == 1
     assert ranges_from_json(None) == ()
     assert ranges_from_json('[["sc:03", 1.0, null], "junk", ["short"]]') == (RangeObs("sc:03", 1.0, 0.0),)
+    # Trailing nulls are trimmed; the optional hist_distance survives a round trip.
+    assert ranges_to_json([("sc:01", 1.0, 0.5)]) == '[["sc:01",1.0,0.5,1.0]]'
+    with_hist = RangeObs("sc:01", 1.0, 0.5, 1.0, None, 2.25)
+    assert ranges_from_json(ranges_to_json([with_hist])) == (with_hist,)
 
 
 def test_default_path_is_under_config_bermuda(hass: HomeAssistant):
@@ -189,7 +201,7 @@ async def test_full_batch_triggers_flush_in_batches(hass: HomeAssistant):
     rec, backend = await _recorder(hass, batch_size=3)
     for i in range(7):
         assert rec.record(_sample(addr=f"dev{i}"))
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert [len(b) for b in backend.batches] == [3, 3, 1]
     assert rec.buffered == 0
     assert rec.written == 7
@@ -199,10 +211,10 @@ async def test_full_batch_triggers_flush_in_batches(hass: HomeAssistant):
 async def test_periodic_flush(hass: HomeAssistant):
     rec, backend = await _recorder(hass, flush_interval=5.0)
     rec.record(_sample())
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert backend.batches == []
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6))
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert len(backend.written) == 1
     await rec.async_stop()
 
@@ -211,7 +223,7 @@ async def test_transient_failure_keeps_samples_for_retry(hass: HomeAssistant):
     rec, backend = await _recorder(hass, batch_size=2)
     for i in range(3):
         rec.record(_sample(addr=f"dev{i}"))
-    await hass.async_block_till_done()  # early flush for the full batch
+    await hass.async_block_till_done(wait_background_tasks=True)  # early flush for the full batch
     backend.batches.clear()
     backend.fail_next = 1
     rec.record(_sample(addr="dev9"))
@@ -290,6 +302,107 @@ async def test_start_fails_cleanly_when_backend_unusable(hass: HomeAssistant):
     assert rec.record(_sample()) is False
 
 
+async def test_stop_after_cancelled_flush_loses_nothing(hass: HomeAssistant):
+    """HA cancels background tasks (the early flush) before EVENT_HOMEASSISTANT_STOP; async_stop must cope."""
+    backend = FakeBackend()
+    backend.gate = asyncio.Event()
+    rec, _ = await _recorder(hass, backend, batch_size=2)
+    rec.record(_sample(addr="a"))
+    rec.record(_sample(addr="b"))  # full batch: the early flush starts and stalls in the backend
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert rec.buffered == 0, "the batch is in flight"
+    rec.record(_sample(addr="c"))
+    flush = rec._flush_task
+    flush.cancel("Home Assistant is stopping")  # as core.py does at shutdown
+    await asyncio.wait([flush])
+    assert flush.cancelled()
+    asyncio.get_running_loop().call_later(0.05, backend.gate.set)  # the in-flight write finishes later
+    await rec.async_stop()  # must not raise CancelledError
+    assert [s.device_address for s in backend.written] == ["a", "b", "c"], "written once each, in order"
+    assert backend.stopped
+    assert rec.stats == {"running": False, "buffered": 0, "written": 3, "dropped": 0}
+
+
+async def test_cancelled_flush_is_settled_by_the_next_flush(hass: HomeAssistant):
+    backend = FakeBackend()
+    backend.gate = asyncio.Event()
+    rec, _ = await _recorder(hass, backend)
+    rec.record(_sample(addr="a"))
+    flush = hass.async_create_background_task(rec.async_flush(), "test flush")
+    for _ in range(3):
+        await asyncio.sleep(0)
+    flush.cancel()
+    await asyncio.wait([flush])
+    backend.fail_next = 1  # the orphaned write fails transiently: its batch must come back
+    backend.gate.set()
+    assert await rec.async_flush() == 1
+    assert [s.device_address for s in backend.written] == ["a"]
+    await rec.async_stop()
+
+
+async def test_write_cancelled_inside_backend_keeps_batch(hass: HomeAssistant):
+    rec, backend = await _recorder(hass)
+    rec.record(_sample(addr="a"))
+    backend.cancel_next = True
+    assert await rec.async_flush() == 0, "the caller is not cancelled"
+    assert rec.buffered == 1
+    assert await rec.async_flush() == 1
+    await rec.async_stop()
+
+
+async def test_stop_stops_backend_even_if_flush_fails(hass: HomeAssistant):
+    rec, backend = await _recorder(hass)
+    rec.record(_sample())
+
+    async def broken_flush():
+        raise RuntimeError("flush broke")
+
+    rec.async_flush = broken_flush
+    with pytest.raises(RuntimeError):
+        await rec.async_stop()
+    assert backend.stopped
+
+
+async def test_device_filter_and_bad_samples(hass: HomeAssistant):
+    rec, backend = await _recorder(hass, devices=["AA:01"])
+    assert rec.record(_sample(addr="aa:01")), "addresses match in any case"
+    assert not rec.record(_sample(addr="bb:02"))
+    rec.set_devices(None)
+    assert rec.record(_sample(addr="bb:02"))
+    rec.set_devices([])
+    assert not rec.record(_sample(T0 + 60, addr="aa:01")), "an empty list records nothing"
+    rec.set_devices(None)
+    assert not rec.record(_sample(addr=None)), "a sample without an address is refused"
+    await rec.async_stop()
+    assert [s.device_address for s in backend.written] == ["aa:01", "bb:02"]
+
+
+async def test_layout_is_offered_again_after_a_failed_write(hass: HomeAssistant):
+    rec, backend = await _recorder(hass)
+    anchors = {"sc:01": (0.0, 0.0, "ground"), "sc:02": (5, 0, "ground")}
+    assert rec.record_layout(anchors, ts=T0)
+    backend.layout_raise_next = True
+    await rec.async_flush()
+    assert backend.layouts == []
+    assert rec.record_layout(anchors, ts=T0 + 1), "the lost entries are queued again"
+    await rec.async_flush()
+    assert [[e.scanner_address for e in b] for b in backend.layouts] == [["sc:01", "sc:02"]]
+    # A transient False keeps the entries pending.
+    backend2 = FakeBackend()
+    rec2, _ = await _recorder(hass, backend2)
+
+    async def no(_entries):
+        return False
+
+    backend2.async_record_layout = no
+    rec2.record_layout(anchors, ts=T0)
+    await rec2.async_flush()
+    assert len(rec2._layout_pending) == 2
+    await rec.async_stop()
+    await rec2.async_stop()
+
+
 # ---------------------------------------------------------------------------- sqlite backend
 
 
@@ -326,8 +439,16 @@ async def test_sqlite_schema_creation(hass: HomeAssistant, tmp_path, executor_th
     assert await backend2.async_start()
     await backend2.async_stop()
     assert _rows(path, "SELECT version FROM schema_version") == [(SCHEMA_VERSION,)]
+    # Every kind of write goes through the executor too.
+    rec, _ = await _recorder(hass, SqliteHistoryBackend(hass, path))
+    rec.record(_sample())
+    rec.record_layout({"sc:01": (0.0, 0.0, "ground")}, ts=T0)
+    assert await rec.async_record_marker(Marker(T0, None, "m", None, 1.0, 1.0))
+    assert await rec.async_flush() == 1
+    await rec.async_stop()
     loop_thread = threading.get_ident()
-    assert executor_threads, "the store was used"
+    names = {name for name, _ in executor_threads}
+    assert names == {"open", "insert_samples", "insert_marker", "insert_layout", "purge", "close"}
     assert all(tid != loop_thread for _, tid in executor_threads), "sqlite work must run in the executor"
 
 
@@ -425,6 +546,61 @@ async def test_sqlite_locked_database_retries(hass: HomeAssistant, tmp_path):
     assert _rows(path, "SELECT COUNT(*) FROM samples") == [(1,)]
 
 
+async def test_sqlite_bad_samples_are_skipped_not_fatal(hass: HomeAssistant, tmp_path, caplog):
+    """One bad sample must lose only itself, never disable history."""
+    path = tmp_path / "hist.sqlite"
+    backend = SqliteHistoryBackend(hass, path)
+    assert await backend.async_start()
+    batch = [
+        _sample(T0, addr="good1"),
+        _sample(T0, addr=None),  # NOT NULL
+        _sample(T0, addr="bad2", device_name={"not": "bindable"}),  # unsupported bind type
+        _sample(T0, addr="bad3", anchors="many"),  # not an int
+        _sample(T0, addr="bad4", ranges=(("sc:01",),)),  # malformed range
+        _sample(math.nan, addr="bad5"),
+        _sample(T0 + 1, addr="good2"),
+    ]
+    with caplog.at_level(logging.WARNING):
+        assert await backend.async_record(batch)
+    assert backend.available
+    assert backend.rejected == 5
+    assert "could not be stored" in caplog.text
+    assert _rows(path, "SELECT device_address FROM samples ORDER BY ts") == [("good1",), ("good2",)]
+    # A bad marker is refused on its own, too.
+    rec, _ = await _recorder(hass, backend)
+    assert await rec.async_record_marker(Marker(T0, None, None, None, None, None)) is False
+    assert backend.available
+    assert await rec.async_record_marker(Marker(T0, None, "fine", None, None, None))
+    await rec.async_stop()
+
+
+async def test_sqlite_size_cap_deletes_oldest(hass: HomeAssistant, tmp_path, caplog):
+    path = tmp_path / "hist.sqlite"
+    cap_mb = 0.25
+    backend = SqliteHistoryBackend(hass, path, max_size_mb=cap_mb, retention_days=0)
+    assert await backend.async_start()
+    ranges = tuple(RangeObs(f"sc:{j:02d}", 1.0 + j, 0.5, 1.0, -70.0) for j in range(12))
+    assert await backend.async_record_marker(Marker(T0, None, "kept", None, 1.0, 1.0))
+    with caplog.at_level(logging.WARNING):
+        for b in range(8):
+            assert await backend.async_record([_sample(T0 + b * 1000 + i, ranges=ranges) for i in range(200)])
+    assert backend.available
+    assert backend.trimmed > 0
+    assert "MB limit" in caplog.text
+    (pages,), (free,), (page_size,) = (
+        _rows(path, "PRAGMA page_count")[0],
+        _rows(path, "PRAGMA freelist_count")[0],
+        _rows(path, "PRAGMA page_size")[0],
+    )
+    assert (pages - free) * page_size <= cap_mb * 1024 * 1024 * 1.1
+    lo, hi, count = _rows(path, "SELECT MIN(ts), MAX(ts), COUNT(*) FROM samples")[0]
+    assert hi == T0 + 7 * 1000 + 199, "the newest samples are kept"
+    assert lo > T0 + 1000, "the oldest samples went first"
+    assert 0 < count < 1600
+    assert _rows(path, "SELECT label FROM markers") == [("kept",)]
+    await backend.async_stop()
+
+
 async def test_sqlite_samples_markers_layout_roundtrip(hass: HomeAssistant, tmp_path):
     path = tmp_path / "hist.sqlite"
     rec, backend = await _recorder(hass, SqliteHistoryBackend(hass, path))
@@ -508,7 +684,7 @@ async def test_sqlite_unusable_path_disables(hass: HomeAssistant, tmp_path):
 
 def test_store_rolls_back_failed_writes(tmp_path):
     store = SqliteHistoryStore(tmp_path / "hist.sqlite")
-    with pytest.raises(sqlite3.ProgrammingError):
+    with pytest.raises(sqlite3.OperationalError, match="not open"):
         store.insert_marker(Marker(T0, None, "x", None, None, None))
     store.open()
     store.open()  # idempotent
@@ -756,3 +932,98 @@ def test_eval_cli_without_markers_or_layout(ev, tmp_path, capsys):
     assert ev.main([str(path), "--settle", "0"]) == 0
     assert ev.main([str(path), "--settle", "0", "--replay"]) == 1
     assert "needs scanner positions" in capsys.readouterr().out
+
+
+def test_eval_open_marker_is_capped(ev):
+    """A last marker without an end must not swallow the rest of the file."""
+    t = ev.Truth
+    spot = t(1, 100.0, None, "sofa", x=3.0, y=4.0)
+    samples = [ev.Sample(100.0 + 2 * i, "d", None, None, None, 3.0, 4.0, 1.0, "lsq", "ok", 4) for i in range(45)]
+    # Then a day elsewhere, 20 m away.
+    samples += [
+        ev.Sample(200.0 + 30 * i, "d", None, None, None, 23.0, 4.0, 1.0, "lsq", "ok", 4) for i in range(1, 2900)
+    ]
+    ivs = ev.marker_intervals([spot], end_ts=samples[-1].ts)
+    assert [(iv.start, iv.end, iv.capped) for iv in ivs] == [(100.0, 100.0 + ev.DEFAULT_MAX_OPEN, True)]
+    stats = ev.aggregate(ev.score(samples, ivs), "ALL", "recorded")
+    assert stats.median == 0.0
+    assert stats.samples < 60
+    # The cap also applies to a long gap between two open markers; an explicit end is never capped.
+    later = t(2, 90_000.0, None, "table", x=1.0, y=1.0)
+    fixed = t(3, 100_000.0, 100_000.0 + 3600, "long stay", x=1.0, y=1.0)
+    ivs = ev.marker_intervals([spot, later, fixed], end_ts=200_000.0)
+    assert [(iv.end - iv.start, iv.capped) for iv in ivs] == [(300.0, True), (300.0, True), (3600.0, False)]
+    # No limit: the old behaviour.
+    assert ev.marker_intervals([spot], end_ts=5000.0, max_open=0)[0].end == 5000.0
+    assert ev.marker_intervals([spot], end_ts=5000.0, max_open=None)[0].end == 5000.0
+
+
+def test_eval_cli_warns_about_capped_markers(ev, tmp_path, capsys):
+    path = tmp_path / "hist.sqlite"
+    store = SqliteHistoryStore(path)
+    store.open()
+    store.insert_samples([_sample(T0 + 2 * i, x=3.0, y=4.0) for i in range(300)])
+    store.insert_marker(Marker(T0, None, "sofa", "ground", 3.0, 4.0))
+    store.close()
+    assert ev.main([str(path), "--settle", "0"]) == 0
+    out = capsys.readouterr().out
+    assert "cut off after 300 s (sofa)" in out
+    assert ev.main([str(path), "--settle", "0", "--max-open", "0"]) == 0
+    assert "cut off" not in capsys.readouterr().out
+
+
+def test_eval_replay_does_not_claim_room_results(ev, synth_db, tmp_path):
+    summary = tmp_path / "summary.csv"
+    assert ev.main([str(synth_db), "--device", "phone", "--settle", "0", "--replay", "--csv", str(summary)]) == 0
+    with summary.open(encoding="utf-8") as fh:
+        rows = {(r["config"], r["group"]): r for r in csv.DictReader(fh)}
+    assert rows["recorded", "ALL"]["room_ok"] != ""
+    for config in ("replay-centroid", "replay-lsq"):
+        assert rows[config, "ALL"]["room_ok"] == "", "replayed fixes have no Area of their own"
+        assert rows[config, "ALL"]["floor_ok"] == ""
+
+
+def test_eval_replay_from_hist_distance(ev, tmp_path, capsys):
+    """--range hist re-solves from the hist_distance estimate; here it is exact and rssi_distance is biased."""
+    path = tmp_path / "hist.sqlite"
+    store = SqliteHistoryStore(path)
+    store.open()
+    store.insert_layout([LayoutEntry(T0 - 10, a, a, x, y, "ground") for a, (x, y) in CORNERS.items()])
+    truth = (3.0, 4.0)
+    ranges = tuple(
+        RangeObs(
+            a, 1.6 * math.hypot(truth[0] - ax, truth[1] - ay), 0.5, 1.0, None, math.hypot(truth[0] - ax, truth[1] - ay)
+        )
+        for a, (ax, ay) in CORNERS.items()
+    )
+    store.insert_samples([_sample(T0 + 2 * i, x=4.0, y=4.0, ranges=ranges) for i in range(20)])
+    store.insert_marker(Marker(T0, T0 + 40, "sofa", "ground", *truth))
+    store.close()
+    conn = ev.connect(path)
+    try:
+        samples = ev.load_samples(conn, "aa:bb:cc:dd:ee:01")
+        layout = ev.load_layout(conn)
+    finally:
+        conn.close()
+    assert samples[0].ranges[0][5] == pytest.approx(5.0)
+    trilat = ev.load_trilateration()
+    ivs = ev.marker_intervals([ev.Truth(1, T0, T0 + 40, "sofa", x=3.0, y=4.0)], T0 + 40)
+    rssi = ev.aggregate(ev.score(ev.replay(samples, layout, trilat, use_lsq=True), ivs), "ALL", "r")
+    hist = ev.aggregate(
+        ev.score(ev.replay(samples, layout, trilat, use_lsq=True, range_source=ev.RANGE_HIST), ivs), "ALL", "h"
+    )
+    assert hist.median < 0.1
+    assert hist.median < rssi.median
+    summary = tmp_path / "summary.csv"
+    assert ev.main([str(path), "--settle", "0", "--replay", "--range", "both", "--csv", str(summary)]) == 0
+    with summary.open(encoding="utf-8") as fh:
+        configs = {r["config"] for r in csv.DictReader(fh)}
+    assert configs == {"recorded", "replay-centroid", "replay-lsq", "replay-centroid-hist", "replay-lsq-hist"}
+    capsys.readouterr()
+
+
+def test_eval_hist_range_missing_is_skipped(ev, synth_db, capsys):
+    assert ev.main([str(synth_db), "--device", "phone", "--replay", "--range", "hist"]) == 0
+    out = capsys.readouterr().out
+    assert "no hist_distance ranges" in out
+    assert "replay-lsq" not in out

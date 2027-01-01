@@ -16,10 +16,18 @@ Reports, per marker and overall:
 * how often Bermuda's Area (and floor) matched the marker's expected area;
 * the same split by solver method (centroid vs lsq).
 
+A marker without an end time lasts until the next marker, but never longer
+than ``--max-open`` seconds (default 300), so a forgotten closing marker does
+not score hours of unrelated samples against the last spot.
+
 ``--replay`` re-solves every sample from its stored raw ranges with
 Bermuda's own solver (``custom_components/bermuda/trilateration.py``, loaded
 by file path) using both the centroid and the Levenberg-Marquardt settings,
-so the two can be compared offline on the same data.
+so the two can be compared offline on the same data. ``--range hist`` (or
+``both``) re-solves from the alternative per-scanner range (the geometric
+mean of recent ``hist_distance`` values) when the file has it. Replayed
+fixes carry no Area, so room/floor correctness is shown for the recorded
+configuration only.
 
 Examples::
 
@@ -49,6 +57,7 @@ if TYPE_CHECKING:
 
 TRILAT_PATH = Path(__file__).resolve().parent.parent / "custom_components" / "bermuda" / "trilateration.py"
 DEFAULT_SETTLE = 10.0  # s ignored at the start of each marker while Bermuda's smoothing catches up
+DEFAULT_MAX_OPEN = 300.0  # s, longest span an open-ended marker (no ts_end) may cover
 DEFAULT_N_ATT = 3.0  # Bermuda's default attenuation
 DEFAULT_V_MAX = 3.0  # Bermuda's default max velocity, m/s
 WARM_START_MAX_AGE = 30.0  # s, a previous fix older than this is not used as the LM start point
@@ -58,6 +67,8 @@ _SOLVERS: dict[str, ModuleType] = {}  # loaded solver modules by resolved path
 CONFIG_RECORDED = "recorded"
 CONFIG_CENTROID = "replay-centroid"
 CONFIG_LSQ = "replay-lsq"
+RANGE_RSSI = "rssi"  # the rssi_distance Bermuda fed the solver
+RANGE_HIST = "hist"  # the geometric mean of hist_distance, when recorded
 
 
 # --------------------------------------------------------------------------------------
@@ -67,7 +78,7 @@ CONFIG_LSQ = "replay-lsq"
 
 @dataclass(frozen=True, slots=True)
 class Sample:
-    """One recorded (or replayed) fix. ``ranges`` holds (address, distance, age, weight, rssi) tuples."""
+    """One recorded (or replayed) fix. ``ranges`` holds (address, distance, age, weight, rssi, hist) tuples."""
 
     ts: float
     device_address: str
@@ -115,6 +126,7 @@ class Interval:
     truth: Truth
     start: float
     end: float
+    capped: bool = False  # an open-ended marker cut short at max_open
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,7 +210,8 @@ def _parse_ranges(text: str | None) -> tuple[tuple, ...]:
         age = item[2] if item[2] is not None else 0.0
         weight = item[3] if len(item) > 3 and item[3] is not None else 1.0
         rssi = item[4] if len(item) > 4 else None
-        out.append((str(item[0]), float(item[1]), float(age), float(weight), rssi))
+        hist = float(item[5]) if len(item) > 5 and item[5] is not None else None
+        out.append((str(item[0]), float(item[1]), float(age), float(weight), rssi, hist))
     return tuple(out)
 
 
@@ -297,27 +310,33 @@ def load_layout_json(path: str | Path) -> Layout:
 # --------------------------------------------------------------------------------------
 
 
-def marker_intervals(markers: Sequence[Truth], end_ts: float) -> list[Interval]:
+def marker_intervals(
+    markers: Sequence[Truth], end_ts: float, max_open: float | None = DEFAULT_MAX_OPEN
+) -> list[Interval]:
     """
     Resolve markers into time spans.
 
     A marker with no ``ts_end`` lasts until the next marker starts (or
-    ``end_ts``). Break markers (no spot and no area) only close the previous
-    open marker and produce no interval.
+    ``end_ts``), but at most ``max_open`` seconds (None or <= 0: no limit);
+    such intervals are flagged ``capped``. Break markers (no spot and no
+    area) only close the previous open marker and produce no interval.
     """
     ordered = sorted(markers, key=lambda m: (m.ts_start, m.id))
+    limit = max_open if max_open is not None and max_open > 0 else None
     out = []
     for i, m in enumerate(ordered):
         if m.is_break:
             continue
+        capped = False
         if m.ts_end is not None:
             end = m.ts_end
-        elif i + 1 < len(ordered):
-            end = ordered[i + 1].ts_start
         else:
-            end = max(end_ts, m.ts_start)
+            end = ordered[i + 1].ts_start if i + 1 < len(ordered) else max(end_ts, m.ts_start)
+            if limit is not None and end - m.ts_start > limit:
+                end = m.ts_start + limit
+                capped = True
         if end > m.ts_start:
-            out.append(Interval(m, m.ts_start, end))
+            out.append(Interval(m, m.ts_start, end, capped))
     return out
 
 
@@ -343,9 +362,19 @@ def percentile(values: Iterable[float], q: float) -> float | None:
 
 
 def score(
-    samples: Sequence[Sample], intervals: Sequence[Interval], *, config: str = CONFIG_RECORDED, settle: float = 0.0
+    samples: Sequence[Sample],
+    intervals: Sequence[Interval],
+    *,
+    config: str = CONFIG_RECORDED,
+    settle: float = 0.0,
+    rooms: bool = True,
 ) -> list[Scored]:
-    """Compare every sample that falls inside a marker interval (after ``settle`` s) with that marker."""
+    """
+    Compare every sample that falls inside a marker interval (after ``settle`` s) with that marker.
+
+    With ``rooms=False`` (replayed fixes, whose Area and floor are just the
+    recorded ones) room and floor correctness are left unscored.
+    """
     out = []
     times = [s.ts for s in samples]
     for iv in intervals:
@@ -358,9 +387,9 @@ def score(
                 error = math.hypot(s.x - t.x, s.y - t.y)
                 if s.accuracy is not None:
                     inside = error <= s.accuracy
-            if t.area_id:
+            if rooms and t.area_id:
                 room_ok = norm_area(s.area_id) == norm_area(t.area_id)
-            if t.floor_id is not None and s.floor_id is not None:
+            if rooms and t.floor_id is not None and s.floor_id is not None:
                 floor_ok = s.floor_id == t.floor_id
             out.append(Scored(config, t.label, t.id, s.ts, s.method, s.status, error, inside, room_ok, floor_ok))
     return out
@@ -446,11 +475,14 @@ def replay(
     sigma0: float | None = None,
     floor_gate: bool = True,
     smooth: bool = False,
+    range_source: str = RANGE_RSSI,
 ) -> list[Sample]:
     """
     Re-solve each sample from its stored ranges and return copies with the new fix.
 
-    Ranges from scanners missing in ``layout`` are skipped. With
+    ``range_source`` picks the recorded distance (``rssi``) or the
+    alternative hist_distance estimate (``hist``); ranges without the chosen
+    value are skipped. Ranges from scanners missing in ``layout`` are skipped. With
     ``floor_gate``, only scanners on the sample's recorded floor are used
     (when both floors are known). The previous replayed fix warm-starts LM
     when it is under 30 s old; ``smooth`` applies Bermuda's display EMA.
@@ -465,7 +497,12 @@ def replay(
     out = []
     for s in sorted(samples, key=lambda s: s.ts):
         obs = []
-        for address, distance, age, weight, _rssi in s.ranges:
+        for rng in s.ranges:
+            address, distance, age, weight = rng[:4]
+            if range_source == RANGE_HIST:
+                distance = rng[5] if len(rng) > 5 else None
+                if distance is None:
+                    continue
             pos = layout.position(address, s.ts)
             if pos is None:
                 continue
@@ -588,6 +625,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--list", action="store_true", help="list recorded devices and markers, then exit")
     p.add_argument("--device", help="device address or name (needed when several devices are recorded)")
     p.add_argument("--settle", type=float, default=DEFAULT_SETTLE, help="seconds to skip at the start of each marker")
+    p.add_argument(
+        "--max-open",
+        type=float,
+        default=DEFAULT_MAX_OPEN,
+        help="longest a marker without an end time may last, in seconds (0: until the next marker)",
+    )
     p.add_argument("--csv", help="write the summary table to this CSV file")
     p.add_argument("--samples-csv", help="write every scored sample to this CSV file")
     p.add_argument("--quiet-markers", action="store_true", help="print only per-method and overall rows")
@@ -601,6 +644,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--sigma0", type=float, default=None, help="LM base range noise in dB (solver default if unset)")
     r.add_argument("--no-floor-gate", action="store_true", help="use scanners on every floor, not just the device's")
     r.add_argument("--smooth", action="store_true", help="apply Bermuda's display EMA to replayed fixes")
+    r.add_argument(
+        "--range",
+        choices=(RANGE_RSSI, RANGE_HIST, "both"),
+        default=RANGE_RSSI,
+        help="range to re-solve from: the recorded rssi_distance, the hist_distance geometric mean, or both",
+    )
     return p
 
 
@@ -614,12 +663,18 @@ def run(args: argparse.Namespace) -> int:
         device = resolve_device(conn, args.device)
         samples = load_samples(conn, device)
         markers = load_markers(conn, device)
-        intervals = marker_intervals(markers, samples[-1].ts if samples else 0.0)
+        intervals = marker_intervals(markers, samples[-1].ts if samples else 0.0, args.max_open)
         name = samples[0].device_name if samples else None
         _out(f"Device {name or '-'} ({device}): {len(samples)} samples, {len(intervals)} marker intervals")
         if not intervals:
             _out("No markers to evaluate against. Record some (see docs/trilateration-walkthrough.md).")
             return 1
+        capped = [iv.truth.label for iv in intervals if iv.capped]
+        if capped:
+            _out(
+                f"Note: {len(capped)} marker(s) without an end time were cut off after {args.max_open:.0f} s"
+                f" ({', '.join(capped)}). Give markers a duration, or record a 'walking' marker after the last spot."
+            )
         scored = score(samples, intervals, config=CONFIG_RECORDED, settle=args.settle)
         if args.replay:
             layout = load_layout_json(args.layout) if args.layout else load_layout(conn)
@@ -627,7 +682,16 @@ def run(args: argparse.Namespace) -> int:
                 _out("Replay needs scanner positions: none stored in the file and no --layout given.")
                 return 1
             trilat = load_trilateration(args.trilat)
-            for config, use_lsq in ((CONFIG_CENTROID, False), (CONFIG_LSQ, True)):
+            sources = [RANGE_RSSI, RANGE_HIST] if args.range == "both" else [args.range]
+            if RANGE_HIST in sources and not any(len(r) > 5 and r[5] is not None for s in samples for r in s.ranges):
+                _out("Note: the file has no hist_distance ranges; skipping --range hist.")
+                sources.remove(RANGE_HIST)
+            runs = [
+                (f"{config}-hist" if source == RANGE_HIST else config, use_lsq, source)
+                for source in sources
+                for config, use_lsq in ((CONFIG_CENTROID, False), (CONFIG_LSQ, True))
+            ]
+            for config, use_lsq, source in runs:
                 replayed = replay(
                     samples,
                     layout,
@@ -639,8 +703,9 @@ def run(args: argparse.Namespace) -> int:
                     sigma0=args.sigma0,
                     floor_gate=not args.no_floor_gate,
                     smooth=args.smooth,
+                    range_source=source,
                 )
-                scored.extend(score(replayed, intervals, config=config, settle=args.settle))
+                scored.extend(score(replayed, intervals, config=config, settle=args.settle, rooms=False))
     finally:
         conn.close()
     stats = summarize(scored)
