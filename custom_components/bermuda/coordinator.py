@@ -57,6 +57,7 @@ from homeassistant.util.dt import get_age, now
 from . import area_selection, positioning
 from .bermuda_device import BermudaDevice
 from .bermuda_irk import BermudaIrkManager
+from .calibration_capture import CalibrationManager
 from .const import (
     _LOGGER,
     _LOGGER_SPAM_LESS,
@@ -323,6 +324,11 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             ),
             SupportsResponse.ONLY,
         )
+
+        # The calibration helper services (capture RSSI at known spots, fit offsets and attenuation).
+        self.calibration = CalibrationManager(hass, self, entry)
+        self.calibration.async_register_services()
+        entry.async_on_unload(self.calibration.async_shutdown)
 
         # Register for newly discovered / changed BLE devices
         if self.config_entry is not None:
