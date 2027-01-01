@@ -287,6 +287,19 @@ def apply_fix(
     device.position_ranges = tuple((str(address), float(obs.d), float(obs.age)) for address, obs in ranges.items())
 
 
+def clear_fix(device: Any) -> None:
+    """Reset a device's position attributes to their never-solved values (status None), eg once it is untracked."""
+    device.position_x = None
+    device.position_y = None
+    device.position_accuracy = None
+    device.position_anchors = None
+    device.position_method = None
+    device.position_status = None
+    device.position_floor_id = None
+    device.position_stamp = None
+    device.position_ranges = ()
+
+
 def placed_per_floor(anchors: Mapping[str, Anchor]) -> dict[str, int]:
     """Return ``{floor_id or NO_FLOOR: number of placed scanners}``, sorted by floor."""
     counts = Counter(anchor.floor_id or NO_FLOOR for anchor in anchors.values())
