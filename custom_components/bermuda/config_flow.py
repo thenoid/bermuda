@@ -12,13 +12,20 @@ from homeassistant.config_entries import OptionsFlowWithConfigEntry
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     DeviceSelector,
     DeviceSelectorConfig,
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
     ObjectSelector,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
 )
 
 from .const import (
@@ -29,6 +36,15 @@ from .const import (
     CONF_DEVICES,
     CONF_DEVTRACK_TIMEOUT,
     CONF_FLOOR_VOTE,
+    CONF_HISTORY_BACKEND,
+    CONF_HISTORY_DEVICES,
+    CONF_HISTORY_INFLUX_BUCKET,
+    CONF_HISTORY_INFLUX_ORG,
+    CONF_HISTORY_INFLUX_TOKEN,
+    CONF_HISTORY_INFLUX_URL,
+    CONF_HISTORY_INFLUX_VERIFY_SSL,
+    CONF_HISTORY_MAX_SIZE_MB,
+    CONF_HISTORY_RETENTION_DAYS,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
@@ -44,6 +60,10 @@ from .const import (
     DEFAULT_ATTENUATION,
     DEFAULT_DEVTRACK_TIMEOUT,
     DEFAULT_FLOOR_VOTE,
+    DEFAULT_HISTORY_BACKEND,
+    DEFAULT_HISTORY_INFLUX_VERIFY_SSL,
+    DEFAULT_HISTORY_MAX_SIZE_MB,
+    DEFAULT_HISTORY_RETENTION_DAYS,
     DEFAULT_MAX_RADIUS,
     DEFAULT_MAX_VELOCITY,
     DEFAULT_REF_POWER,
@@ -53,10 +73,14 @@ from .const import (
     DISTANCE_INFINITE,
     DOMAIN,
     DOMAIN_PRIVATE_BLE_DEVICE,
+    HISTORY_BACKEND_INFLUXDB,
+    HISTORY_BACKENDS,
     NAME,
     PROJECT_URL,
     TRILAT_MIN_ANCHORS,
 )
+from .history import default_sqlite_path
+from .history_influx import ERROR_INVALID_URL, async_validate_influx, is_valid_url
 from .positioning import finite_float, resolve_positions
 from .scanner_identity import (
     merge_scanner_values,
@@ -228,6 +252,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 "calibration1_global": "Calibration 1: Global",
                 "calibration2_scanners": "Calibration 2: Scanner RSSI Offsets",
                 "trilat_positions": "Trilateration: scanner positions",
+                "position_history": "Position history",
             },
             description_placeholders=messages,
         )
@@ -283,7 +308,28 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
 
         # Grab the co-ordinator's device list so we can build a selector from it.
         self.devices = self.config_entry.runtime_data.coordinator.devices
+        options_list = self._device_options_list(self.options.get(CONF_DEVICES, []))
 
+        data_schema = {
+            vol.Optional(
+                CONF_DEVICES,
+                default=self.options.get(CONF_DEVICES, []),
+            ): SelectSelector(SelectSelectorConfig(options=options_list, multiple=True)),
+        }
+
+        return self.async_show_form(step_id="selectdevices", data_schema=vol.Schema(data_schema))
+
+    def _device_options_list(self, saved: list[str], *, tracked_only: bool = False) -> list[SelectOptionDict]:
+        """
+        Build the device picker's options from the coordinator's devices.
+
+        iBeacons (and, with ``tracked_only``, Private BLE Devices) come first,
+        then ordinary devices, then random MACs seen in the last two hours,
+        then any ``saved`` address that is not currently known. With
+        ``tracked_only`` only devices Bermuda tracks (that have sensors) are
+        listed; otherwise Private BLE Devices are left out, as they are set up
+        automatically.
+        """
         # Where we store the options before building the selector
         options_list = []
         options_metadevices = []  # These will be first in the list
@@ -298,7 +344,13 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             if device.is_scanner:
                 # We don't "track" scanner devices, per se
                 continue
+            if tracked_only and not device.create_sensor:
+                continue
             if device.address_type == ADDR_TYPE_PRIVATE_BLE_DEVICE:
+                if tracked_only:
+                    options_metadevices.append(
+                        SelectOptionDict(value=device.address.upper(), label=f"Private BLE: {name}")
+                    )
                 # Private BLE Devices get configured automagically, skip
                 continue
             if device.address_type == ADDR_TYPE_IBEACON:
@@ -348,22 +400,127 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
         options_list.extend(options_otherdevices)
         options_list.extend(options_randoms)
 
-        for address in self.options.get(CONF_DEVICES, []):
+        for address in saved:
             # Now check for any configured devices that weren't discovered, and add them
             if not next(
                 (item for item in options_list if item["value"] == address.upper()),
                 False,
             ):
                 options_list.append(SelectOptionDict(value=address.upper(), label=f"[{address}] (saved)"))
+        return options_list
 
-        data_schema = {
-            vol.Optional(
-                CONF_DEVICES,
-                default=self.options.get(CONF_DEVICES, []),
-            ): SelectSelector(SelectSelectorConfig(options=options_list, multiple=True)),
+    async def async_step_position_history(self, user_input=None):
+        """
+        Choose where estimated positions are recorded (off, an SQLite file or InfluxDB) and for which devices.
+
+        The device list is empty by default: nothing is recorded until devices
+        are chosen. The InfluxDB token is never shown: leave its field empty to
+        keep the saved one. Choosing InfluxDB checks the settings with one
+        empty write before saving (see history_influx.async_validate_influx).
+        """
+        self.devices = self.config_entry.runtime_data.coordinator.devices
+        errors: dict[str, str] = {}
+        saved_token = self.options.get(CONF_HISTORY_INFLUX_TOKEN) or ""
+        values = {
+            CONF_HISTORY_BACKEND: self.options.get(CONF_HISTORY_BACKEND, DEFAULT_HISTORY_BACKEND),
+            CONF_HISTORY_DEVICES: list(self.options.get(CONF_HISTORY_DEVICES) or []),
+            CONF_HISTORY_RETENTION_DAYS: self.options.get(CONF_HISTORY_RETENTION_DAYS, DEFAULT_HISTORY_RETENTION_DAYS),
+            CONF_HISTORY_MAX_SIZE_MB: self.options.get(CONF_HISTORY_MAX_SIZE_MB, DEFAULT_HISTORY_MAX_SIZE_MB),
+            CONF_HISTORY_INFLUX_URL: self.options.get(CONF_HISTORY_INFLUX_URL) or "",
+            CONF_HISTORY_INFLUX_ORG: self.options.get(CONF_HISTORY_INFLUX_ORG) or "",
+            CONF_HISTORY_INFLUX_BUCKET: self.options.get(CONF_HISTORY_INFLUX_BUCKET) or "",
+            CONF_HISTORY_INFLUX_VERIFY_SSL: self.options.get(
+                CONF_HISTORY_INFLUX_VERIFY_SSL, DEFAULT_HISTORY_INFLUX_VERIFY_SSL
+            ),
         }
 
-        return self.async_show_form(step_id="selectdevices", data_schema=vol.Schema(data_schema))
+        if user_input is not None:
+            for key in values:
+                if key in user_input:
+                    values[key] = user_input[key]
+            for key in (CONF_HISTORY_INFLUX_URL, CONF_HISTORY_INFLUX_ORG, CONF_HISTORY_INFLUX_BUCKET):
+                values[key] = str(values[key] or "").strip()
+            values[CONF_HISTORY_DEVICES] = [str(address) for address in values[CONF_HISTORY_DEVICES] or []]
+            values[CONF_HISTORY_INFLUX_VERIFY_SSL] = bool(values[CONF_HISTORY_INFLUX_VERIFY_SSL])
+            token = str(user_input.get(CONF_HISTORY_INFLUX_TOKEN) or "").strip() or saved_token
+            for key, low, high in (
+                (CONF_HISTORY_RETENTION_DAYS, 1, 3650),
+                (CONF_HISTORY_MAX_SIZE_MB, 10, 1_000_000),
+            ):
+                number = finite_float(values[key])
+                if number is None or not low <= number <= high:
+                    errors[key] = "history_invalid_number"
+                else:
+                    values[key] = int(number) if number.is_integer() else number
+            if values[CONF_HISTORY_BACKEND] not in HISTORY_BACKENDS:
+                errors[CONF_HISTORY_BACKEND] = "history_invalid_backend"
+            elif values[CONF_HISTORY_BACKEND] == HISTORY_BACKEND_INFLUXDB and not errors:
+                if not is_valid_url(values[CONF_HISTORY_INFLUX_URL]):
+                    errors[CONF_HISTORY_INFLUX_URL] = ERROR_INVALID_URL
+                elif not values[CONF_HISTORY_INFLUX_BUCKET]:
+                    errors[CONF_HISTORY_INFLUX_BUCKET] = "influx_bucket_required"
+                elif not token:
+                    errors[CONF_HISTORY_INFLUX_TOKEN] = "influx_token_required"
+                elif error := await async_validate_influx(
+                    self.hass,
+                    values[CONF_HISTORY_INFLUX_URL],
+                    values[CONF_HISTORY_INFLUX_ORG],
+                    values[CONF_HISTORY_INFLUX_BUCKET],
+                    token,
+                    verify_ssl=values[CONF_HISTORY_INFLUX_VERIFY_SSL],
+                ):
+                    errors["base"] = error
+            if not errors:
+                self.options.update(values)
+                self.options[CONF_HISTORY_INFLUX_TOKEN] = token
+                return await self._update_options()
+
+        data_schema = {
+            vol.Required(CONF_HISTORY_BACKEND, default=values[CONF_HISTORY_BACKEND]): SelectSelector(
+                SelectSelectorConfig(
+                    options=list(HISTORY_BACKENDS),
+                    translation_key=CONF_HISTORY_BACKEND,
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            ),
+            vol.Optional(CONF_HISTORY_DEVICES, default=values[CONF_HISTORY_DEVICES]): SelectSelector(
+                SelectSelectorConfig(
+                    options=self._device_options_list(values[CONF_HISTORY_DEVICES], tracked_only=True),
+                    multiple=True,
+                )
+            ),
+            vol.Required(CONF_HISTORY_RETENTION_DAYS, default=values[CONF_HISTORY_RETENTION_DAYS]): NumberSelector(
+                NumberSelectorConfig(min=1, max=3650, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="d")
+            ),
+            vol.Required(CONF_HISTORY_MAX_SIZE_MB, default=values[CONF_HISTORY_MAX_SIZE_MB]): NumberSelector(
+                NumberSelectorConfig(
+                    min=10, max=1_000_000, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="MB"
+                )
+            ),
+            vol.Optional(
+                CONF_HISTORY_INFLUX_URL, description={"suggested_value": values[CONF_HISTORY_INFLUX_URL]}
+            ): TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),
+            vol.Optional(
+                CONF_HISTORY_INFLUX_ORG, description={"suggested_value": values[CONF_HISTORY_INFLUX_ORG]}
+            ): TextSelector(),
+            vol.Optional(
+                CONF_HISTORY_INFLUX_BUCKET, description={"suggested_value": values[CONF_HISTORY_INFLUX_BUCKET]}
+            ): TextSelector(),
+            # Never pre-filled: the saved token stays on the server side.
+            vol.Optional(CONF_HISTORY_INFLUX_TOKEN): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
+            vol.Optional(
+                CONF_HISTORY_INFLUX_VERIFY_SSL, default=values[CONF_HISTORY_INFLUX_VERIFY_SSL]
+            ): BooleanSelector(),
+        }
+        return self.async_show_form(
+            step_id="position_history",
+            data_schema=vol.Schema(data_schema),
+            errors=errors,
+            description_placeholders={
+                "path": default_sqlite_path(self.hass),
+                "token_state": "saved" if saved_token else "not set",
+            },
+        )
 
     async def async_step_calibration1_global(self, user_input=None):
         # FIXME: This is ridiculous. But I can't yet find a better way.

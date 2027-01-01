@@ -132,7 +132,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> b
     if not coordinator.last_update_success:
         await on_failure()
 
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # Opt-in position history. A backend that cannot start logs why; Bermuda carries on without it.
+    await coordinator.async_start_history()
+
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        # A failed setup is never unloaded, so stop the recorder here.
+        await coordinator.async_stop_history()
+        raise
 
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
@@ -228,6 +236,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> 
     """Handle removal of an entry."""
     if unload_result := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         _LOGGER.debug("Unloaded platforms.")
+        # Flush the position history before the entry goes (an options change reloads the entry).
+        await entry.runtime_data.coordinator.async_stop_history()
     return unload_result
 
 

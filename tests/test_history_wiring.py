@@ -1,0 +1,654 @@
+"""Position history wired into Bermuda: options, the update loop, record_marker, the options step and secrets."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import sqlite3
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import voluptuous as vol
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import floor_registry as fr
+from homeassistant.setup import async_setup_component
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMockResponse
+
+from custom_components.bermuda import history_wiring
+from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
+from custom_components.bermuda.const import (
+    ADDR_TYPE_PRIVATE_BLE_DEVICE,
+    CONF_HISTORY_BACKEND,
+    CONF_HISTORY_DEVICES,
+    CONF_HISTORY_INFLUX_BUCKET,
+    CONF_HISTORY_INFLUX_ORG,
+    CONF_HISTORY_INFLUX_TOKEN,
+    CONF_HISTORY_INFLUX_URL,
+    CONF_HISTORY_INFLUX_VERIFY_SSL,
+    CONF_HISTORY_MAX_SIZE_MB,
+    CONF_HISTORY_RETENTION_DAYS,
+    CONF_SCANNER_POSITIONS,
+    CONF_TRILAT_ENABLED,
+    DOMAIN,
+    NAME,
+)
+from custom_components.bermuda.coordinator import BermudaDataUpdateCoordinator
+from custom_components.bermuda.diagnostics import async_get_config_entry_diagnostics
+from custom_components.bermuda.history import PositionHistoryRecorder, RangeObs, SqliteHistoryBackend
+from custom_components.bermuda.history_influx import InfluxHistoryBackend
+
+from .const import MOCK_CONFIG
+from .test_history import T0, FakeBackend, _sample
+
+TRACKED = "11:22:33:44:55:66"
+OTHER = "11:22:33:44:55:77"
+TOKEN = "tok-5ecret-abc123"  # noqa: S105 - a test value
+INFLUX_URL = "http://influx.test:8086"
+INFLUX_WRITE = f"{INFLUX_URL}/api/v2/write"
+INFLUX_OPTIONS = {
+    CONF_HISTORY_BACKEND: "influxdb",
+    CONF_HISTORY_DEVICES: [TRACKED.upper()],
+    CONF_HISTORY_INFLUX_URL: INFLUX_URL,
+    CONF_HISTORY_INFLUX_ORG: "home",
+    CONF_HISTORY_INFLUX_BUCKET: "bermuda",
+    CONF_HISTORY_INFLUX_TOKEN: TOKEN,
+    CONF_HISTORY_INFLUX_VERIFY_SSL: False,
+}
+CORNERS = {
+    "aa:00:00:00:00:01": (0.0, 0.0),
+    "aa:00:00:00:00:02": (10.0, 0.0),
+    "aa:00:00:00:00:03": (10.0, 8.0),
+    "aa:00:00:00:00:04": (0.0, 8.0),
+}
+POSITIONS = {address: {"x": x, "y": y, "unique_id": address} for address, (x, y) in CORNERS.items()}
+
+
+async def _setup(hass: HomeAssistant, options: dict | None = None):
+    entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, options=options or {}, entry_id="test", title=NAME)
+    entry.add_to_hass(hass)
+    await async_setup_component(hass, DOMAIN, {})
+    return entry, entry.runtime_data.coordinator
+
+
+@pytest.fixture
+def sqlite_path(tmp_path):
+    """Send the SQLite history file to a temporary folder."""
+    path = tmp_path / "bermuda" / "position_history.sqlite"
+    with patch("custom_components.bermuda.history.default_sqlite_path", return_value=str(path)):
+        yield path
+
+
+def _rows(path, sql):
+    conn = sqlite3.connect(path)
+    try:
+        return conn.execute(sql).fetchall()
+    finally:
+        conn.close()
+
+
+async def _start_fake(hass, coordinator) -> FakeBackend:
+    """Start the coordinator's history with an in-memory backend."""
+    backend = FakeBackend()
+    recorder = PositionHistoryRecorder(
+        hass, backend, devices=history_wiring.history_devices(coordinator.options), flush_interval=999.0
+    )
+    with patch.object(history_wiring, "build_recorder", return_value=recorder):
+        assert await coordinator.async_start_history()
+    return backend
+
+
+# ---------------------------------------------------------------------------- options
+
+
+async def test_history_options_reach_the_coordinator(hass: HomeAssistant):
+    """The options whitelist must not silently drop any history key."""
+    options = INFLUX_OPTIONS | {CONF_HISTORY_RETENTION_DAYS: 3, CONF_HISTORY_MAX_SIZE_MB: 50}
+    _entry, coordinator = await _setup(hass, options)
+    for key, value in options.items():
+        assert coordinator.options[key] == value, key
+    assert coordinator._history_devices == {TRACKED}
+    # InfluxDB starts without a request: the options flow already checked it.
+    assert isinstance(coordinator.history_recorder.backend, InfluxHistoryBackend)
+    assert coordinator.history_recorder.running
+
+
+async def test_history_defaults_off_and_nothing_started(hass: HomeAssistant):
+    _entry, coordinator = await _setup(hass)
+    assert coordinator.options[CONF_HISTORY_BACKEND] == "off"
+    assert coordinator.options[CONF_HISTORY_DEVICES] == []
+    assert coordinator.options[CONF_HISTORY_RETENTION_DAYS] == 7
+    assert coordinator.options[CONF_HISTORY_MAX_SIZE_MB] == 1024
+    assert coordinator.options[CONF_HISTORY_INFLUX_VERIFY_SSL] is True
+    assert coordinator.history_recorder is None
+    assert not await coordinator.async_start_history()
+    assert coordinator.history_diagnostics() == {"backend": "off", "devices": 0, "running": False}
+
+
+async def test_influx_without_token_stays_off(hass: HomeAssistant, caplog):
+    _entry, coordinator = await _setup(hass, INFLUX_OPTIONS | {CONF_HISTORY_INFLUX_TOKEN: ""})
+    assert coordinator.history_recorder is None
+    assert "token is missing" in caplog.text
+
+
+async def test_update_cycle_records_only_with_a_recorder(hass: HomeAssistant):
+    """Cheap when off: the update loop does not even call the history step."""
+    _entry, coordinator = await _setup(hass, {CONF_TRILAT_ENABLED: True, CONF_SCANNER_POSITIONS: POSITIONS})
+    coordinator._waitingfor_load_manufacturer_ids = False
+    coordinator._scanner_init_pending = False
+    coordinator._trilat_anchors = {"aa:00:00:00:00:01": object()}
+
+    def cycle():
+        with (
+            patch.object(coordinator, "_refresh_areas_by_min_distance"),
+            patch.object(coordinator, "_refresh_positions"),
+            patch.object(coordinator, "_refresh_trilat_anchors"),
+            patch.object(coordinator, "_record_history_samples") as record,
+        ):
+            coordinator._async_update_data_internal()
+        return record
+
+    assert not cycle().called
+    coordinator.history_recorder = object()  # any recorder
+    record = cycle()
+    record.assert_called_once()
+    coordinator.history_recorder = None
+
+
+# ---------------------------------------------------------------------------- samples and layout
+
+
+def _add_scanner(coordinator, address, floor_id="ground"):
+    scanner = coordinator._get_or_create_device(address)
+    scanner._is_scanner = True
+    scanner._is_remote_scanner = True
+    scanner.name = f"Proxy {address[-2:]}"
+    scanner.floor_id = floor_id
+    coordinator._scanner_list.add(address)
+    coordinator._scanners.add(scanner)
+    return scanner
+
+
+def _give_adverts(coordinator, address, point, scanners, stamp):
+    device = coordinator._get_or_create_device(address)
+    device.create_sensor = True
+    for scanner in scanners:
+        distance = math.dist(point, CORNERS[scanner.address])
+        device.adverts[(address, scanner.address)] = SimpleNamespace(
+            scanner_address=scanner.address,
+            device_address=address,
+            scanner_device=scanner,
+            stamp=stamp,
+            rssi_distance=distance,
+            rssi=-65.0,
+            hist_distance=[distance / 2, distance * 2],  # geometric mean: the distance itself
+            hist_distance_by_interval=[distance] * 5,
+        )
+    device.area_advert = device.adverts[(address, scanners[0].address)]
+    return device
+
+
+async def test_samples_only_for_chosen_devices_with_fresh_fixes(hass: HomeAssistant):
+    _entry, coordinator = await _setup(
+        hass, {CONF_TRILAT_ENABLED: True, CONF_SCANNER_POSITIONS: POSITIONS, CONF_HISTORY_DEVICES: [TRACKED.upper()]}
+    )
+    scanners = [_add_scanner(coordinator, address) for address in CORNERS]
+    coordinator._refresh_trilat_anchors()
+    backend = await _start_fake(hass, coordinator)
+    recorder = coordinator.history_recorder
+
+    now = 5000.0
+    tracked = _give_adverts(coordinator, TRACKED, (4.0, 3.0), scanners, now - 0.5)
+    _give_adverts(coordinator, OTHER, (6.0, 3.0), scanners, now - 0.5)  # has a fix, but is not chosen
+    coordinator._refresh_positions(now)
+    assert tracked.position_stamp == now
+    with patch("custom_components.bermuda.coordinator.time.time", return_value=T0):
+        coordinator._record_history_samples(now)
+    assert recorder.buffered == 1
+
+    # No new advert: no new solve, so nothing new is offered even after the recorder's interval.
+    coordinator._refresh_positions(now + 40)
+    with patch("custom_components.bermuda.coordinator.time.time", return_value=T0 + 40):
+        coordinator._record_history_samples(now + 40)
+    assert recorder.buffered == 1
+
+    await recorder.async_flush()
+    (sample,) = backend.written
+    assert sample.ts == T0
+    assert sample.device_address == TRACKED
+    assert sample.floor_id == "ground"
+    assert sample.status == "ok"
+    assert sample.anchors == 4
+    assert math.dist((sample.x, sample.y), (4.0, 3.0)) < 3.0
+    assert {r.scanner_address for r in sample.ranges} == set(CORNERS)
+    for r in sample.ranges:
+        assert isinstance(r, RangeObs)
+        assert r.rssi == -65.0
+        assert r.age_s == 0.5
+        assert r.weight_mult == 1.0
+        assert r.hist_distance_m == pytest.approx(r.distance_m)
+    await coordinator.async_stop_history()
+    assert backend.stopped
+
+
+async def test_no_devices_chosen_records_nothing(hass: HomeAssistant, caplog):
+    _entry, coordinator = await _setup(hass, {CONF_TRILAT_ENABLED: True, CONF_SCANNER_POSITIONS: POSITIONS})
+    scanners = [_add_scanner(coordinator, address) for address in CORNERS]
+    coordinator._refresh_trilat_anchors()
+    with caplog.at_level(logging.INFO):
+        await _start_fake(hass, coordinator)
+    assert "no devices are chosen" in caplog.text
+    _give_adverts(coordinator, TRACKED, (4.0, 3.0), scanners, 99.5)
+    coordinator._refresh_positions(100.0)
+    coordinator._record_history_samples(100.0)
+    assert coordinator.history_recorder.buffered == 0
+    await coordinator.async_stop_history()
+
+
+async def test_layout_recorded_at_start_and_when_anchors_change(hass: HomeAssistant):
+    _entry, coordinator = await _setup(hass, {CONF_TRILAT_ENABLED: True, CONF_SCANNER_POSITIONS: POSITIONS})
+    for address in CORNERS:
+        _add_scanner(coordinator, address)
+    coordinator._refresh_trilat_anchors()
+    backend = await _start_fake(hass, coordinator)
+    await coordinator.history_recorder.async_flush()
+    (layout,) = backend.layouts
+    assert {(e.scanner_address, e.x, e.y, e.floor_id, e.name) for e in layout} == {
+        (address, x, y, "ground", f"Proxy {address[-2:]}") for address, (x, y) in CORNERS.items()
+    }
+
+    # Unchanged anchors add nothing; a moved scanner adds just that one.
+    coordinator._refresh_trilat_anchors()
+    moved = "aa:00:00:00:00:02"
+    coordinator.options[CONF_SCANNER_POSITIONS] = POSITIONS | {moved: {"x": 11.0, "y": 0.5, "unique_id": moved}}
+    coordinator._refresh_trilat_anchors()
+    await coordinator.history_recorder.async_flush()
+    assert [(e.scanner_address, e.x, e.y) for e in backend.layouts[1]] == [(moved, 11.0, 0.5)]
+    await coordinator.async_stop_history()
+
+
+# ---------------------------------------------------------------------------- record_marker
+
+
+async def test_record_marker_with_history_off_is_a_clear_error(hass: HomeAssistant):
+    await _setup(hass)
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(DOMAIN, "record_marker", {"label": "sofa"}, blocking=True)
+    assert err.value.translation_key == "history_off"
+
+
+async def test_record_marker_resolves_names_and_duration(hass: HomeAssistant):
+    floor = fr.async_get(hass).async_create("First Floor")
+    area = ar.async_get(hass).async_create("Living Room")
+    _entry, coordinator = await _setup(hass, {CONF_HISTORY_DEVICES: [TRACKED.upper()]})
+    device = coordinator._get_or_create_device(TRACKED)
+    device.create_sensor = True
+    device.name = "Rocky Phone"
+    backend = await _start_fake(hass, coordinator)
+
+    with patch("custom_components.bermuda.coordinator.time.time", return_value=T0):
+        response = await hass.services.async_call(
+            DOMAIN,
+            "record_marker",
+            {
+                "label": "sofa",
+                "x": 3.2,
+                "y": "4.5",
+                "floor": "First Floor",
+                "area": "living room",
+                "duration_s": 60,
+                "device": "rocky phone",
+                "note": "phone in pocket",
+            },
+            blocking=True,
+            return_response=True,
+        )
+    (marker,) = backend.markers
+    assert marker.label == "sofa"
+    assert (marker.x, marker.y) == (3.2, 4.5)
+    assert marker.floor_id == floor.floor_id
+    assert marker.area_id == area.id
+    assert marker.device_address == TRACKED
+    assert marker.note == "phone in pocket"
+    assert (marker.ts_start, marker.ts_end) == (T0, T0 + 60)
+    assert response["ts_end"] == T0 + 60
+    assert response["floor_id"] == floor.floor_id
+
+    # By id, open-ended, and a bare "walking" break.
+    await hass.services.async_call(
+        DOMAIN, "record_marker", {"label": "hall", "floor": floor.floor_id, "area": area.id}, blocking=True
+    )
+    await hass.services.async_call(DOMAIN, "record_marker", {"label": "walking", "device": TRACKED}, blocking=True)
+    assert backend.markers[1].ts_end is None
+    assert backend.markers[1].floor_id == floor.floor_id
+    assert (backend.markers[2].x, backend.markers[2].area_id, backend.markers[2].device_address) == (
+        None,
+        None,
+        TRACKED,
+    )
+    await coordinator.async_stop_history()
+
+
+@pytest.mark.parametrize(
+    ("data", "key"),
+    [
+        ({"label": "a", "x": 1.0}, "marker_needs_x_and_y"),
+        ({"label": "a", "floor": "Attic"}, "marker_unknown_floor"),
+        ({"label": "a", "area": "Narnia"}, "marker_unknown_area"),
+        ({"label": "a", "device": "nobody"}, "marker_unknown_device"),
+    ],
+)
+async def test_record_marker_validation(hass: HomeAssistant, data, key):
+    _entry, coordinator = await _setup(hass)
+    backend = await _start_fake(hass, coordinator)
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(DOMAIN, "record_marker", data, blocking=True)
+    assert err.value.translation_key == key
+    assert backend.markers == []
+    await coordinator.async_stop_history()
+
+
+async def test_record_marker_when_not_saved_or_not_running(hass: HomeAssistant):
+    _entry, coordinator = await _setup(hass)
+    backend = await _start_fake(hass, coordinator)
+
+    async def refuse(_marker):
+        return False
+
+    backend.async_record_marker = refuse
+    with pytest.raises(HomeAssistantError) as err:
+        await hass.services.async_call(DOMAIN, "record_marker", {"label": "a"}, blocking=True)
+    assert err.value.translation_key == "marker_not_saved"
+
+    coordinator.options[CONF_HISTORY_BACKEND] = "sqlite"
+    backend._available = False  # eg disabled after an error
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(DOMAIN, "record_marker", {"label": "a"}, blocking=True)
+    assert err.value.translation_key == "history_not_running"
+    await coordinator.async_stop_history()
+
+
+async def test_record_marker_to_sqlite(hass: HomeAssistant, sqlite_path):
+    entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_RETENTION_DAYS: 2})
+    assert isinstance(coordinator.history_recorder.backend, SqliteHistoryBackend)
+    assert coordinator.history_recorder.backend.path == sqlite_path
+    await hass.services.async_call(
+        DOMAIN, "record_marker", {"label": "sofa", "x": 1, "y": 2, "duration_s": 90}, blocking=True
+    )
+    rows = _rows(sqlite_path, "SELECT label, x, y, ts_end - ts_start FROM markers")
+    assert rows == [("sofa", 1.0, 2.0, pytest.approx(90.0))]
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_record_marker_to_influx(hass: HomeAssistant, aioclient_mock):
+    aioclient_mock.post(INFLUX_WRITE, status=204)
+    entry, _coordinator = await _setup(hass, INFLUX_OPTIONS)
+    await hass.services.async_call(
+        DOMAIN, "record_marker", {"label": "sofa", "x": 1, "y": 2, "duration_s": 60}, blocking=True
+    )
+    (call,) = aioclient_mock.mock_calls
+    body = call[2].decode()
+    assert body.startswith("bermuda_marker,label=sofa ")
+    assert "duration_s=60.0" in body
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+# ---------------------------------------------------------------------------- lifecycle
+
+
+async def test_unload_flushes_the_buffer(hass: HomeAssistant, sqlite_path):
+    entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_DEVICES: [TRACKED.upper()]})
+    recorder = coordinator.history_recorder
+    assert recorder.record(_sample(addr=TRACKED))
+    assert not recorder.record(_sample(addr=OTHER))  # not chosen
+    assert _rows(sqlite_path, "SELECT COUNT(*) FROM samples") == [(0,)]
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert coordinator.history_recorder is None
+    assert not recorder.running
+    assert _rows(sqlite_path, "SELECT device_address FROM samples") == [(TRACKED,)]
+
+
+async def test_home_assistant_stop_flushes(hass: HomeAssistant, sqlite_path):
+    _entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_DEVICES: [TRACKED.upper()]})
+    assert coordinator._history_unsub_stop is not None
+    listeners = hass.bus.async_listeners()[EVENT_HOMEASSISTANT_STOP]
+    recorder = coordinator.history_recorder
+    recorder.record(_sample(addr=TRACKED))
+    await coordinator._async_history_on_stop(SimpleNamespace())
+    assert coordinator.history_recorder is None
+    assert hass.bus.async_listeners()[EVENT_HOMEASSISTANT_STOP] == listeners - 1
+    assert _rows(sqlite_path, "SELECT COUNT(*) FROM samples") == [(1,)]
+    await coordinator.async_stop_history()  # idempotent
+
+
+async def test_unusable_backend_leaves_history_off(hass: HomeAssistant, tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("not a folder")
+    with patch("custom_components.bermuda.history.default_sqlite_path", return_value=str(blocker / "h.sqlite")):
+        _entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite"})
+    assert coordinator.history_recorder is None
+    with pytest.raises(ServiceValidationError) as err:
+        await hass.services.async_call(DOMAIN, "record_marker", {"label": "a"}, blocking=True)
+    assert err.value.translation_key == "history_not_running"
+
+
+# ---------------------------------------------------------------------------- secrets
+
+
+async def test_token_never_in_diagnostics_dump_or_logs(hass: HomeAssistant, aioclient_mock, caplog):
+    aioclient_mock.post(INFLUX_WRITE, status=401)
+    with caplog.at_level(logging.DEBUG):
+        entry, coordinator = await _setup(hass, INFLUX_OPTIONS)
+        device = coordinator._get_or_create_device(TRACKED)
+        device.create_sensor = True
+        recorder = coordinator.history_recorder
+        recorder.record(_sample(addr=TRACKED))
+        await recorder.async_flush()  # 401: disabled, with an error log
+        assert not recorder.running
+
+        diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+        for redact in (False, True):
+            dump = await hass.services.async_call(
+                DOMAIN, "dump_devices", {"redact": redact}, blocking=True, return_response=True
+            )
+            text = json.dumps(dump, default=str)
+            assert TOKEN not in text
+            assert history_wiring.MASKED in text
+    assert diagnostics["position_history"]["backend"] == "influxdb"
+    assert diagnostics["position_history"]["running"] is False
+    assert TOKEN not in json.dumps(diagnostics, default=str)
+    assert INFLUX_URL not in json.dumps(diagnostics["position_history"])
+    assert "refused the token" in caplog.text
+    assert TOKEN not in caplog.text
+    # Masking works on copies: the live options keep the token.
+    assert coordinator.options[CONF_HISTORY_INFLUX_TOKEN] == TOKEN
+    assert device.options[CONF_HISTORY_INFLUX_TOKEN] == TOKEN
+
+
+def test_mask_secrets():
+    assert history_wiring.mask_secrets({CONF_HISTORY_INFLUX_TOKEN: "x", "a": 1}) == {
+        CONF_HISTORY_INFLUX_TOKEN: history_wiring.MASKED,
+        "a": 1,
+    }
+    assert history_wiring.mask_secrets({CONF_HISTORY_INFLUX_TOKEN: ""}) == {CONF_HISTORY_INFLUX_TOKEN: ""}
+
+
+def test_helpers():
+    assert history_wiring.geometric_mean([2.0, 8.0, None, -1, float("nan"), True, "x"]) == pytest.approx(4.0)
+    assert history_wiring.geometric_mean([]) is None
+    assert history_wiring.history_devices({CONF_HISTORY_DEVICES: "AA:BB"}) == {"aa:bb"}
+    assert history_wiring.history_devices({}) == frozenset()
+    backend = history_wiring.build_backend(
+        SimpleNamespace(config=SimpleNamespace(path=lambda *p: "/tmp/x.sqlite")),  # noqa: S108
+        {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_RETENTION_DAYS: "junk", CONF_HISTORY_MAX_SIZE_MB: -5},
+    )
+    assert backend._retention == 7 * 86400
+    assert backend._max_size_mb == 1024
+    assert history_wiring.build_backend(None, {CONF_HISTORY_BACKEND: "nonsense"}) is None
+    # A device without a solve has no ranges; a range without an advert keeps None extras.
+    assert history_wiring.sample_ranges(SimpleNamespace(position_ranges=()), 0.0) == ()
+    bare = SimpleNamespace(position_ranges=(("sc", 1.0, 0.5),))
+    assert history_wiring.sample_ranges(bare, 0.0) == (RangeObs("sc", 1.0, 0.5, 1.0, None, None),)
+
+
+# ---------------------------------------------------------------------------- options step
+
+
+def _device(address, name, *, create_sensor=True, address_type="public", is_scanner=False):
+    return SimpleNamespace(
+        address=address,
+        name=name,
+        create_sensor=create_sensor,
+        address_type=address_type,
+        is_scanner=is_scanner,
+        metadevice_sources=[],
+        last_seen=0,
+    )
+
+
+async def _flow(hass: HomeAssistant, options: dict) -> BermudaOptionsFlowHandler:
+    devices = {
+        TRACKED: _device(TRACKED, "Phone"),
+        OTHER: _device(OTHER, "Neighbour TV", create_sensor=False),
+        "irk0123": _device("irk0123", "Watch", address_type=ADDR_TYPE_PRIVATE_BLE_DEVICE),
+        "aa:00:00:00:00:01": _device("aa:00:00:00:00:01", "Proxy", is_scanner=True),
+    }
+    coordinator = SimpleNamespace(
+        devices=devices,
+        scanner_list=["aa:00:00:00:00:01"],
+        count_active_devices=lambda: 1,
+        count_active_scanners=lambda: 1,
+        get_active_scanner_summary=list,
+    )
+    config_entry = MockConfigEntry(domain=DOMAIN, data=MOCK_CONFIG, options=options, entry_id="hist", title=NAME)
+    config_entry.add_to_hass(hass)
+    config_entry.runtime_data = SimpleNamespace(coordinator=coordinator)
+    flow = BermudaOptionsFlowHandler(config_entry)
+    flow.hass = hass
+    flow.handler = config_entry.entry_id
+    result = await flow.async_step_init()
+    assert "position_history" in result["menu_options"]
+    return flow
+
+
+def _form_input(**overrides):
+    data = {
+        CONF_HISTORY_BACKEND: "off",
+        CONF_HISTORY_DEVICES: [],
+        CONF_HISTORY_RETENTION_DAYS: 7.0,
+        CONF_HISTORY_MAX_SIZE_MB: 1024.0,
+        CONF_HISTORY_INFLUX_VERIFY_SSL: True,
+    }
+    data.update(overrides)
+    return data
+
+
+async def test_options_step_form_lists_tracked_devices_and_hides_token(hass: HomeAssistant):
+    flow = await _flow(hass, {CONF_HISTORY_INFLUX_TOKEN: TOKEN, CONF_HISTORY_DEVICES: ["99:99:99:99:99:99"]})
+    result = await flow.async_step_position_history()
+    assert result["type"] == FlowResultType.FORM
+    assert result["step_id"] == "position_history"
+    schema = result["data_schema"].schema
+    picker = next(v for k, v in schema.items() if k == CONF_HISTORY_DEVICES)
+    values = [option["value"] for option in picker.config["options"]]
+    # Tracked devices only (Private BLE included), no scanners, plus saved addresses not seen now.
+    assert values == ["IRK0123", TRACKED.upper(), "99:99:99:99:99:99"]
+    token_key = next(k for k in schema if k == CONF_HISTORY_INFLUX_TOKEN)
+    assert token_key.default is vol.UNDEFINED
+    assert TOKEN not in json.dumps(result["description_placeholders"])
+    assert result["description_placeholders"]["token_state"] == "saved"
+
+
+async def test_options_step_saves_sqlite(hass: HomeAssistant):
+    flow = await _flow(hass, {})
+    result = await flow.async_step_position_history(
+        _form_input(**{CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_DEVICES: [TRACKED.upper()]})
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_HISTORY_BACKEND] == "sqlite"
+    assert result["data"][CONF_HISTORY_DEVICES] == [TRACKED.upper()]
+    assert result["data"][CONF_HISTORY_RETENTION_DAYS] == 7
+    assert isinstance(result["data"][CONF_HISTORY_RETENTION_DAYS], int)
+
+
+async def test_options_step_rejects_bad_numbers(hass: HomeAssistant):
+    flow = await _flow(hass, {})
+    result = await flow.async_step_position_history(_form_input(**{CONF_HISTORY_RETENTION_DAYS: 0}))
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {CONF_HISTORY_RETENTION_DAYS: "history_invalid_number"}
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [(401, "influx_invalid_auth"), (404, "influx_not_found"), (500, "influx_cannot_connect")],
+)
+async def test_options_step_influx_validation_error(hass: HomeAssistant, aioclient_mock, status, error):
+    aioclient_mock.post(INFLUX_WRITE, status=status)
+    flow = await _flow(hass, {})
+    user_input = _form_input(**{k: v for k, v in INFLUX_OPTIONS.items() if k != CONF_HISTORY_DEVICES})
+    result = await flow.async_step_position_history(user_input)
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {"base": error}
+    assert flow.options.get(CONF_HISTORY_BACKEND) is None  # nothing saved
+    # What the user typed is shown again, except the token.
+    schema = result["data_schema"].schema
+    url_key = next(k for k in schema if k == CONF_HISTORY_INFLUX_URL)
+    assert url_key.description["suggested_value"] == INFLUX_URL
+
+
+async def test_options_step_influx_missing_fields(hass: HomeAssistant, aioclient_mock):
+    flow = await _flow(hass, {})
+    result = await flow.async_step_position_history(
+        _form_input(**{CONF_HISTORY_BACKEND: "influxdb", CONF_HISTORY_INFLUX_URL: "influx:8086"})
+    )
+    assert result["errors"] == {CONF_HISTORY_INFLUX_URL: "influx_invalid_url"}
+    result = await flow.async_step_position_history(
+        _form_input(**{CONF_HISTORY_BACKEND: "influxdb", CONF_HISTORY_INFLUX_URL: INFLUX_URL})
+    )
+    assert result["errors"] == {CONF_HISTORY_INFLUX_BUCKET: "influx_bucket_required"}
+    result = await flow.async_step_position_history(
+        _form_input(
+            **{CONF_HISTORY_BACKEND: "influxdb", CONF_HISTORY_INFLUX_URL: INFLUX_URL, CONF_HISTORY_INFLUX_BUCKET: "b"}
+        )
+    )
+    assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: "influx_token_required"}
+    assert aioclient_mock.call_count == 0
+
+
+async def test_options_step_influx_saves_and_keeps_saved_token(hass: HomeAssistant, aioclient_mock):
+    async def answer(method, url, data):
+        return AiohttpClientMockResponse(method, url, status=204)
+
+    aioclient_mock.post(INFLUX_WRITE, side_effect=answer)
+    flow = await _flow(hass, {CONF_HISTORY_INFLUX_TOKEN: TOKEN})
+    user_input = _form_input(**{k: v for k, v in INFLUX_OPTIONS.items() if k != CONF_HISTORY_INFLUX_TOKEN})
+    user_input[CONF_HISTORY_INFLUX_URL] = f"  {INFLUX_URL}  "
+    result = await flow.async_step_position_history(user_input)
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_HISTORY_INFLUX_TOKEN] == TOKEN  # the empty field kept the saved token
+    assert result["data"][CONF_HISTORY_INFLUX_URL] == INFLUX_URL
+    assert result["data"][CONF_HISTORY_INFLUX_VERIFY_SSL] is False
+    (_method, url, _data, headers) = aioclient_mock.mock_calls[0]
+    assert headers["Authorization"] == f"Token {TOKEN}"
+    assert url.query["org"] == "home"
+
+    flow = await _flow(hass, {CONF_HISTORY_INFLUX_TOKEN: TOKEN})
+    result = await flow.async_step_position_history(user_input | {CONF_HISTORY_INFLUX_TOKEN: " new-token "})
+    assert result["data"][CONF_HISTORY_INFLUX_TOKEN] == "new-token"
+
+
+async def test_dump_devices_masks_token_on_stand_in():
+    """service_dump_devices masks the token without touching the shared options dict."""
+    options = {CONF_HISTORY_INFLUX_TOKEN: TOKEN, "x": 1}
+    device = SimpleNamespace(to_dict=lambda: {"name": "phone", "options": options})
+    coordinator = SimpleNamespace(devices={TRACKED: device}, redact_data=lambda data: data)
+    call = ServiceCall(SimpleNamespace(), DOMAIN, "dump_devices", {})
+    out = await BermudaDataUpdateCoordinator.service_dump_devices(coordinator, call)
+    assert out[TRACKED]["options"] == {CONF_HISTORY_INFLUX_TOKEN: history_wiring.MASKED, "x": 1}
+    assert options[CONF_HISTORY_INFLUX_TOKEN] == TOKEN

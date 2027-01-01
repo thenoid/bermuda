@@ -33,5 +33,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: Bermuda
         "bt_manager": coordinator.redact_data(bt_diags),
         # Counts only: coordinates are left out of the (always redacted) diagnostics.
         "trilateration": coordinator.trilat_diagnostics(redact=True),
+        # Backend kind and counters only: no URL, token or positions.
+        "position_history": coordinator.history_diagnostics(),
     }
     return data

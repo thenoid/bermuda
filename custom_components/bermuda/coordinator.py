@@ -16,9 +16,9 @@ from bluetooth_data_tools import monotonic_time_coarse
 from habluetooth import BaseHaScanner
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth.api import _get_manager
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.const import MAJOR_VERSION as HA_VERSION_MAJ
 from homeassistant.const import MINOR_VERSION as HA_VERSION_MIN
-from homeassistant.const import Platform
 from homeassistant.core import (
     Event,
     HomeAssistant,
@@ -27,7 +27,7 @@ from homeassistant.core import (
     SupportsResponse,
     callback,
 )
-from homeassistant.exceptions import Unauthorized
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError, Unauthorized
 from homeassistant.helpers import (
     area_registry as ar,
 )
@@ -54,7 +54,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util.dt import get_age, now
 
-from . import area_selection, positioning
+from . import area_selection, history_wiring, positioning
 from .bermuda_device import BermudaDevice
 from .bermuda_irk import BermudaIrkManager
 from .const import (
@@ -67,6 +67,15 @@ from .const import (
     CONF_DEVICES,
     CONF_DEVTRACK_TIMEOUT,
     CONF_FLOOR_VOTE,
+    CONF_HISTORY_BACKEND,
+    CONF_HISTORY_DEVICES,
+    CONF_HISTORY_INFLUX_BUCKET,
+    CONF_HISTORY_INFLUX_ORG,
+    CONF_HISTORY_INFLUX_TOKEN,
+    CONF_HISTORY_INFLUX_URL,
+    CONF_HISTORY_INFLUX_VERIFY_SSL,
+    CONF_HISTORY_MAX_SIZE_MB,
+    CONF_HISTORY_RETENTION_DAYS,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
@@ -79,6 +88,10 @@ from .const import (
     DEFAULT_ATTENUATION,
     DEFAULT_DEVTRACK_TIMEOUT,
     DEFAULT_FLOOR_VOTE,
+    DEFAULT_HISTORY_BACKEND,
+    DEFAULT_HISTORY_INFLUX_VERIFY_SSL,
+    DEFAULT_HISTORY_MAX_SIZE_MB,
+    DEFAULT_HISTORY_RETENTION_DAYS,
     DEFAULT_MAX_RADIUS,
     DEFAULT_MAX_VELOCITY,
     DEFAULT_REF_POWER,
@@ -87,6 +100,8 @@ from .const import (
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
     DOMAIN_PRIVATE_BLE_DEVICE,
+    HISTORY_BACKEND_OFF,
+    HISTORY_SECRET_KEYS,
     METADEVICE_IBEACON_DEVICE,
     METADEVICE_TYPE_IBEACON_SOURCE,
     METADEVICE_TYPE_PRIVATE_BLE_SOURCE,
@@ -104,6 +119,7 @@ from .const import (
     TRILAT_STEP_WARN,
     UPDATE_INTERVAL,
 )
+from .history import Marker
 from .scanner_identity import MATCH_ADDRESS, resolve_scanner_entries
 from .util import mac_explode_formats, mac_norm
 
@@ -115,8 +131,19 @@ if TYPE_CHECKING:
     from homeassistant.components.bluetooth.manager import HomeAssistantBluetoothManager
 
     from . import BermudaConfigEntry
+    from .history import PositionHistoryRecorder
 
 Cancellable = Callable[[], None]
+
+MARKER_MAX_DURATION = 24 * 3600  # s, the longest duration_s record_marker accepts
+
+
+def _finite_number(value) -> float:
+    """Voluptuous validator: a finite number (not a boolean), as a float."""
+    if (number := positioning.finite_float(value)) is None:
+        raise vol.Invalid("expected a finite number")  # noqa: EM101, TRY003
+    return number
+
 
 # Using "if" instead of "min/max" triggers PLR1730, but when
 # split over two lines, ruff removes it, then complains again.
@@ -275,6 +302,15 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self.options[CONF_SCANNER_IDENTITIES] = {}
         self.options[CONF_TRILAT_ENABLED] = DEFAULT_TRILAT_ENABLED
         self.options[CONF_SCANNER_POSITIONS] = {}
+        self.options[CONF_HISTORY_BACKEND] = DEFAULT_HISTORY_BACKEND
+        self.options[CONF_HISTORY_DEVICES] = []
+        self.options[CONF_HISTORY_RETENTION_DAYS] = DEFAULT_HISTORY_RETENTION_DAYS
+        self.options[CONF_HISTORY_MAX_SIZE_MB] = DEFAULT_HISTORY_MAX_SIZE_MB
+        self.options[CONF_HISTORY_INFLUX_URL] = ""
+        self.options[CONF_HISTORY_INFLUX_ORG] = ""
+        self.options[CONF_HISTORY_INFLUX_BUCKET] = ""
+        self.options[CONF_HISTORY_INFLUX_TOKEN] = ""
+        self.options[CONF_HISTORY_INFLUX_VERIFY_SSL] = DEFAULT_HISTORY_INFLUX_VERIFY_SSL
 
         if hasattr(entry, "options"):
             # Firstly, on some calls (specifically during reload after settings changes)
@@ -295,6 +331,15 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     CONF_SCANNER_IDENTITIES,
                     CONF_TRILAT_ENABLED,
                     CONF_SCANNER_POSITIONS,
+                    CONF_HISTORY_BACKEND,
+                    CONF_HISTORY_DEVICES,
+                    CONF_HISTORY_RETENTION_DAYS,
+                    CONF_HISTORY_MAX_SIZE_MB,
+                    CONF_HISTORY_INFLUX_URL,
+                    CONF_HISTORY_INFLUX_ORG,
+                    CONF_HISTORY_INFLUX_BUCKET,
+                    CONF_HISTORY_INFLUX_TOKEN,
+                    CONF_HISTORY_INFLUX_VERIFY_SSL,
                 ):
                     self.options[key] = val
 
@@ -306,6 +351,10 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self._trilat_anchors: dict[str, positioning.Anchor] = {}
         self._trilat_state: dict[str, positioning.TrilatState] = {}
         self.trilat_last_step_duration: float | None = None  # seconds
+        # Position history (opt-in, off by default): started by async_start_history() at setup.
+        self.history_recorder: PositionHistoryRecorder | None = None
+        self._history_devices: frozenset[str] = history_wiring.history_devices(self.options)
+        self._history_unsub_stop: Cancellable | None = None
         self._refresh_trilat_anchors()
         # self.updaters: dict[str, BermudaPBDUCoordinator] = {}
 
@@ -322,6 +371,28 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 }
             ),
             SupportsResponse.ONLY,
+        )
+
+        # Register the record_marker service (ground truth for the position history)
+        hass.services.async_register(
+            DOMAIN,
+            "record_marker",
+            self.service_record_marker,
+            vol.Schema(
+                {
+                    vol.Required("label"): vol.All(cv.string, vol.Strip, vol.Length(min=1, max=200)),
+                    vol.Optional("x"): vol.Any(None, _finite_number),
+                    vol.Optional("y"): vol.Any(None, _finite_number),
+                    vol.Optional("floor"): vol.Any(None, cv.string),
+                    vol.Optional("area"): vol.Any(None, cv.string),
+                    vol.Optional("device"): vol.Any(None, cv.string),
+                    vol.Optional("note"): vol.Any(None, cv.string),
+                    vol.Optional("duration_s"): vol.Any(
+                        None, vol.All(_finite_number, vol.Range(min=1, max=MARKER_MAX_DURATION))
+                    ),
+                }
+            ),
+            SupportsResponse.OPTIONAL,
         )
 
         # Register for newly discovered / changed BLE devices
@@ -718,6 +789,8 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             # Estimated positions read the area result (for the floor gate), never the reverse.
             if self.options.get(CONF_TRILAT_ENABLED) and self._trilat_anchors:
                 self._refresh_positions(nowstamp)
+                if self.history_recorder is not None:
+                    self._record_history_samples(nowstamp)
 
             # We might need to freshen deliberately on first start if no new scanners
             # were discovered in the first scan update. This is likely if nothing has changed
@@ -1426,6 +1499,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 len(self._trilat_anchors),
                 positioning.placed_per_floor(self._trilat_anchors),
             )
+        self._record_history_layout()
 
     def _refresh_positions(self, nowstamp: float) -> None:
         """
@@ -1502,6 +1576,174 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 }
                 for address, anchor in self._trilat_anchors.items()
             }
+        return data
+
+    # --- position history ----------------------------------------------------------
+
+    async def async_start_history(self) -> bool:
+        """
+        Start the position history recorder if the options ask for one. Returns True if it is running.
+
+        Called once at setup. Opening the backend does its I/O in the executor
+        (SQLite) or does none (InfluxDB), so this never blocks the event loop.
+        """
+        if self.history_recorder is not None:
+            return self.history_recorder.running
+        recorder = history_wiring.build_recorder(self.hass, self.options)
+        if recorder is None:
+            return False
+        if not await recorder.async_start():
+            # The backend has logged why.
+            return False
+        self.history_recorder = recorder
+        self._history_unsub_stop = self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._async_history_on_stop)
+        if not self._history_devices:
+            _LOGGER.info(
+                "Position history is on but no devices are chosen, so only markers are recorded."
+                " Choose devices in Bermuda's options (Position history)"
+            )
+        self._record_history_layout()
+        return True
+
+    async def async_stop_history(self) -> None:
+        """Flush and stop the position history recorder (at unload and when Home Assistant stops)."""
+        if self._history_unsub_stop is not None:
+            self._history_unsub_stop()
+            self._history_unsub_stop = None
+        recorder, self.history_recorder = self.history_recorder, None
+        if recorder is not None:
+            await recorder.async_stop()
+
+    async def _async_history_on_stop(self, _event: Event) -> None:
+        # Config entries are not unloaded when Home Assistant stops, so flush here.
+        await self.async_stop_history()
+
+    def _record_history_samples(self, nowstamp: float) -> None:
+        """Offer this cycle's fresh fixes of the chosen devices to the recorder. Never does I/O."""
+        recorder = self.history_recorder
+        if recorder is None or not self._history_devices or not recorder.running:
+            return
+        wall = time.time()
+        for address in self._history_devices:
+            device = self.devices.get(address)
+            if device is None or device.position_stamp != nowstamp:
+                # Not known, or not solved this cycle (no new advert): nothing new to record.
+                continue
+            recorder.record(history_wiring.sample_from_device(device, wall, nowstamp))
+
+    def _record_history_layout(self) -> None:
+        """Offer the placed scanners to the recorder, which keeps only the ones that changed."""
+        recorder = getattr(self, "history_recorder", None)
+        if recorder is not None and self._trilat_anchors:
+            recorder.record_layout(history_wiring.layout_from_anchors(self._trilat_anchors))
+
+    def _resolve_marker_floor(self, value: str | None) -> str | None:
+        if not value:
+            return None
+        if (floor := self.fr.async_get_floor(value)) is None and (
+            floor := self.fr.async_get_floor_by_name(value)
+        ) is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="marker_unknown_floor",
+                translation_placeholders={"floor": value},
+            )
+        return floor.floor_id
+
+    def _resolve_marker_area(self, value: str | None) -> str | None:
+        if not value:
+            return None
+        if (area := self.ar.async_get_area(value)) is None and (area := self.ar.async_get_area_by_name(value)) is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="marker_unknown_area",
+                translation_placeholders={"area": value},
+            )
+        return area.id
+
+    def _resolve_marker_device(self, value: str | None) -> str | None:
+        """A Bermuda device address from an address, a device name or a Home Assistant device id."""
+        if not value:
+            return None
+        if (device := self.devices.get(mac_norm(value))) is not None or (
+            device := self.devices.get(value.lower())
+        ) is not None:
+            return device.address
+        wanted = value.casefold()
+        for device in self.devices.values():
+            if device.create_sensor and wanted in {n.casefold() for n in (device.name, device.name_by_user) if n}:
+                return device.address
+        if (entry := self.dr.async_get(value)) is not None:
+            for domain, ident in entry.identifiers:
+                if domain == DOMAIN and (device := self.devices.get(mac_norm(ident))) is not None:
+                    return device.address
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="marker_unknown_device",
+            translation_placeholders={"device": value},
+        )
+
+    async def service_record_marker(self, call: ServiceCall) -> ServiceResponse:
+        """
+        Record a ground-truth marker ("I am standing here now") into the position history.
+
+        With ``duration_s`` the marker covers the next ``duration_s`` seconds;
+        without it, it lasts until the next marker (the evaluation script caps
+        such a marker at 5 minutes by default). A marker with no position and
+        no area (eg ``label: walking``) marks time that is not scored.
+        """
+        recorder = self.history_recorder
+        if recorder is None or not recorder.running:
+            key = (
+                "history_off"
+                if history_wiring.backend_kind(self.options) == HISTORY_BACKEND_OFF
+                else "history_not_running"
+            )
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key=key)
+        x, y = call.data.get("x"), call.data.get("y")
+        if (x is None) != (y is None):
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="marker_needs_x_and_y")
+        floor_id = self._resolve_marker_floor(call.data.get("floor"))
+        area_id = self._resolve_marker_area(call.data.get("area"))
+        device_address = self._resolve_marker_device(call.data.get("device"))
+        duration = call.data.get("duration_s")
+        ts_start = time.time()
+        ts_end = None if duration is None else ts_start + duration
+        marker = Marker(
+            ts_start=ts_start,
+            ts_end=ts_end,
+            label=call.data["label"],
+            floor_id=floor_id,
+            x=x,
+            y=y,
+            note=call.data.get("note") or None,
+            device_address=device_address,
+            area_id=area_id,
+        )
+        if not await recorder.async_record_marker(marker):
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="marker_not_saved")
+        _LOGGER.debug("Recorded position history marker %r (%s s)", marker.label, duration)
+        return {
+            "label": marker.label,
+            "ts_start": ts_start,
+            "ts_end": ts_end,
+            "floor_id": floor_id,
+            "area_id": area_id,
+            "device": device_address,
+            "x": x,
+            "y": y,
+        }
+
+    def history_diagnostics(self) -> dict:
+        """Summarise the position history for diagnostics: counts only, never the URL or token."""
+        recorder = self.history_recorder
+        data: dict = {
+            "backend": history_wiring.backend_kind(self.options),
+            "devices": len(self._history_devices),
+            "running": False,
+        }
+        if recorder is not None:
+            data.update(recorder.stats)
         return data
 
     def _rebuild_scanner_list(self, force=False) -> bool:
@@ -1644,6 +1886,16 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         for address, device in self.devices.items():
             if len(addresses) == 0 or address.lower() in addresses:
                 out[address] = device.to_dict()
+
+        # Every device dict carries the shared options: never hand out secrets (the
+        # InfluxDB token), whether or not the caller asked for redaction.
+        masked_options = None
+        for device_out in out.values():
+            device_options = device_out.get("options") if isinstance(device_out, dict) else None
+            if isinstance(device_options, dict) and any(device_options.get(k) for k in HISTORY_SECRET_KEYS):
+                if masked_options is None:
+                    masked_options = history_wiring.mask_secrets(device_options)
+                device_out["options"] = masked_options
 
         if redact:
             # Positions describe the layout of the home, and redact_data() only

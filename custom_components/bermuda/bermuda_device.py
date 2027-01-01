@@ -162,8 +162,8 @@ class BermudaDevice:
         self.position_status: str | None = None  # trilateration.STATUS_* or "stale"
         self.position_floor_id: str | None = None  # floor whose scanners were used
         self.position_stamp: float | None = None  # monotonic stamp of the last solve
-        # The ranges behind the last solve: ((scanner address, distance m, age s), ...)
-        self.position_ranges: tuple[tuple[str, float, float], ...] = ()
+        # The ranges behind the last solve: ((scanner address, distance m, age s, weight), ...)
+        self.position_ranges: tuple[tuple[str, float, float, float], ...] = ()
         self.adverts: dict[
             tuple[str, str], BermudaAdvert
         ] = {}  # str will be a scanner address OR a deviceaddress__scanneraddress

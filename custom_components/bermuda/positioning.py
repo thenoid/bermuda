@@ -270,7 +270,8 @@ def apply_fix(
     ``position_x``/``position_y`` are the display-smoothed coordinates (None
     without a fix); ``position_accuracy`` is the solver's, unsmoothed.
     ``position_ranges`` keeps the raw ranges behind this fix as
-    ``((scanner address, distance m, age s), ...)`` for history logging.
+    ``((scanner address, distance m, age s, weight multiplier), ...)`` for
+    history logging (the order of ``history.RangeObs``).
     """
     if display is not None and fix.x is not None:
         device.position_x = float(display.x)
@@ -284,7 +285,9 @@ def apply_fix(
     device.position_status = str(fix.status)
     device.position_floor_id = floor_id
     device.position_stamp = float(nowstamp)
-    device.position_ranges = tuple((str(address), float(obs.d), float(obs.age)) for address, obs in ranges.items())
+    device.position_ranges = tuple(
+        (str(address), float(obs.d), float(obs.age), float(obs.weight_mult)) for address, obs in ranges.items()
+    )
 
 
 def placed_per_floor(anchors: Mapping[str, Anchor]) -> dict[str, int]:
