@@ -62,6 +62,68 @@ def test_exact_recovery_four_corners(truth):
     assert cen.accuracy >= tri.CENTROID_MIN_ACCURACY
 
 
+@pytest.mark.parametrize(
+    ("anchors", "truth"),
+    [
+        pytest.param(CORNERS, (12.37, 10.21), id="corners-just-outside-a-corner"),
+        pytest.param(GRID_12, (18.37, 10.21), id="grid-just-outside-a-corner"),
+        pytest.param(CORNERS, (-0.3, 0.4), id="corners-beside-an-anchor"),
+        pytest.param(CORNERS, (11.6, 9.5), id="corners-inside-near-an-anchor"),
+        pytest.param(GRID_12, (11.6, -0.3), id="grid-edge-near-an-anchor"),
+    ],
+)
+def test_exact_recovery_near_an_anchor(anchors, truth):
+    """
+    Noise-free ranges near an anchor or just outside the hull: LM must not stop short.
+
+    LM used to call any step shorter than 5 cm convergence, and stopped 0.6-0.9 m
+    short here with status ok.
+    """
+    fix = tri.solve(_obs(anchors, *truth), n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert (fix.method, fix.status) == (tri.METHOD_LSQ, tri.STATUS_OK)
+    assert math.hypot(fix.x - truth[0], fix.y - truth[1]) < 0.05
+
+
+@pytest.mark.parametrize(("anchors", "truth"), [(GRID_12, (18.37, 10.21)), (CORNERS, (-0.3, 0.4))])
+def test_lm_refine_from_the_centroid_does_not_stop_at_the_ring_saddle(anchors, truth):
+    """From the centroid, LM reaches the inner side of the ring round the near anchor, a saddle; it must go on."""
+    obs = _obs(anchors, *truth)
+    cx, cy, _ = tri.weighted_centroid(obs, V_MAX)
+    res = tri.lm_refine(obs, (cx, cy), n_att=N_ATT, sigma0=tri.SIGMA0_DB, v_max=V_MAX)
+    assert res.converged
+    assert math.hypot(res.x - truth[0], res.y - truth[1]) < 0.05
+
+
+def test_lm_refine_escapes_a_symmetric_saddle():
+    """
+    Symmetrically inconsistent ranges make the centre a saddle with zero gradient.
+
+    LM used to report it as converged after one iteration; it must find one of
+    the two (mirror-image) minima instead.
+    """
+    anchors = [*CORNERS, (6.0, 0.0), (6.0, 10.0)]
+    obs = _obs(anchors, 6.0, 5.0, scale=[2.5, 0.4, 2.5, 0.4, 1.0, 1.0])
+    res = tri.lm_refine(obs, (6.0, 5.0), n_att=N_ATT, sigma0=tri.SIGMA0_DB, v_max=V_MAX)
+    assert res.converged
+    assert res.cost < res.start_cost - 0.1
+    assert math.hypot(res.x - 6.0, res.y - 5.0) > 1.0
+
+
+def test_convergence_needs_a_small_gauss_newton_step_and_decrement():
+    # Zero gradient: at the minimum.
+    assert tri._near_minimum(2.0, 0.0, 2.0, 0.0, 0.0)
+    # Tiny cost decrement, but the model puts the minimum 5 cm away (flat valley).
+    assert tri._gn_step_length(1e-3, 0.0, 1.0, 5e-5, 0.0) == pytest.approx(0.05)
+    assert tri._decrement(1e-3, 0.0, 1.0, 5e-5, 0.0) < tri.LM_DECREMENT_TOL
+    assert not tri._near_minimum(1e-3, 0.0, 1.0, 5e-5, 0.0)
+    # Minimum 1 mm away, but a large promised cost drop (very steep): not yet.
+    assert tri._gn_step_length(1e4, 0.0, 1e4, 10.0, 0.0) == pytest.approx(1e-3)
+    assert not tri._near_minimum(1e4, 0.0, 1e4, 10.0, 0.0)
+    # Singular normal matrix: never converged.
+    assert tri._gn_step_length(0.0, 0.0, 0.0, 1.0, 0.0) == math.inf
+    assert not tri._near_minimum(0.0, 0.0, 0.0, 0.0, 0.0)
+
+
 def test_three_anchors_never_use_lsq():
     """LM needs at least 4 anchors; with 3 the centroid is returned even when asked for lsq."""
     obs = _obs(CORNERS[:3], 8.0, 3.0)
@@ -251,11 +313,17 @@ def test_stale_observations_weigh_less():
     truth = (2.0, 2.0)
     obs = _obs(CORNERS, *truth)
     aged = [Obs(o.x, o.y, o.d, 20.0) if i == 0 else o for i, o in enumerate(obs)]
-    for use_lsq in (False, True):
-        now = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=use_lsq)
-        old = tri.solve(aged, n_att=N_ATT, v_max=V_MAX, use_lsq=use_lsq)
-        if not use_lsq:
-            assert math.hypot(old.x, old.y) > math.hypot(now.x, now.y)
+    now = tri.solve(obs, n_att=N_ATT, v_max=V_MAX)
+    old = tri.solve(aged, n_att=N_ATT, v_max=V_MAX)
+    assert math.hypot(old.x, old.y) > math.hypot(now.x, now.y)
+    # LM fits the (here consistent) ranges wherever they agree, so age does not
+    # move it off the truth, but the stale anchor's lower weight widens the radius.
+    now = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    old = tri.solve(aged, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert now.method == old.method == tri.METHOD_LSQ
+    assert math.hypot(now.x - 2, now.y - 2) < 0.05
+    assert math.hypot(old.x - 2, old.y - 2) < 0.05
+    assert old.accuracy > now.accuracy
 
     # With a wrong stale range, the LM fit trusts the fresh anchors.
     scale = [3.0, 1.0, 1.0, 1.0]
@@ -350,7 +418,9 @@ def test_lm_accuracy_grows_when_ranges_disagree():
         _obs(anchors, 6.0, 5.0, scale=[2.5, 0.4, 2.5, 0.4, 1.0, 1.0]), n_att=N_ATT, v_max=V_MAX, use_lsq=True
     )
     assert clean.method == messy.method == tri.METHOD_LSQ
-    assert messy.accuracy > 2 * clean.accuracy
+    # The centre is a saddle here (see test_lm_refine_escapes_a_symmetric_saddle);
+    # at the true minimum the inflation is about 1.4x.
+    assert messy.accuracy > 1.3 * clean.accuracy
 
 
 def test_lm_refine_with_non_finite_start():
@@ -368,6 +438,41 @@ def test_lm_accuracy_shrinks_with_more_anchors():
         use_lsq=True,
     )
     assert many.accuracy < few.accuracy
+
+
+@pytest.mark.parametrize(
+    "obs",
+    [
+        pytest.param([Obs(x, y, 1e200, 0.0) for x, y in CORNERS], id="huge-ranges"),
+        pytest.param([Obs(x, y, 3.0, 1e300) for x, y in CORNERS], id="huge-ages"),
+        pytest.param([Obs(x, y, 3.0, 0.0, weight_mult=1e308) for x, y in CORNERS], id="huge-weights"),
+        pytest.param([Obs(x * 1e300, y * 1e300, 3.0, 0.0) for x, y in CORNERS], id="huge-coordinates"),
+    ],
+)
+@pytest.mark.parametrize("use_lsq", [False, True])
+def test_extreme_finite_inputs_give_no_fix(obs, use_lsq):
+    """Finite but extreme inputs used to divide by zero, or return inf/NaN as a fix."""
+    assert tri.weighted_centroid(obs, V_MAX) is None
+    fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=use_lsq)
+    assert fix == Fix(None, None, None, 4, tri.METHOD_NONE, tri.STATUS_INSUFFICIENT)
+
+
+def test_extreme_input_among_good_ones_stays_finite():
+    obs = [*_obs(CORNERS[1:], 6.0, 5.0), Obs(1e200, 0.0, 1e200, 0.0)]
+    for use_lsq in (False, True):
+        fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=use_lsq)
+        assert all(math.isfinite(v) for v in (fix.x, fix.y, fix.accuracy))
+
+
+def test_solve_never_raises(monkeypatch):
+    """A solve runs for every device on every update: an arithmetic error is no fix, not a crash."""
+
+    def boom(*_args, **_kwargs):
+        raise OverflowError
+
+    monkeypatch.setattr(tri, "weighted_centroid", boom)
+    fix = tri.solve(_obs(CORNERS, 3.0, 3.0), n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert fix == Fix(None, None, None, 4, tri.METHOD_NONE, tri.STATUS_INSUFFICIENT)
 
 
 def test_results_are_frozen():
@@ -413,6 +518,27 @@ def test_smooth_keeps_state_at_the_gap_limit():
     state = SmoothState(10.0, 10.0, 100.0, None)
     out = tri.smooth(state, 0.0, 0.0, 130.0, None, alpha=0.5)
     assert (out.x, out.y) == (5.0, 5.0)
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_smooth_never_carries_non_finite_values(bad):
+    state = SmoothState(1.0, 2.0, 100.0, "ground")
+    # A non-finite fix or stamp leaves the state alone.
+    assert tri.smooth(state, bad, 0.0, 101.0, "ground") is state
+    assert tri.smooth(state, 0.0, bad, 101.0, "ground") is state
+    assert tri.smooth(state, 0.0, 0.0, bad, "ground") is state
+    assert tri.smooth(None, bad, 0.0, 101.0, "ground") is None
+    # A corrupt previous state is dropped, not blended.
+    corrupt = SmoothState(bad, 2.0, 100.0, "ground")
+    assert tri.smooth(corrupt, 3.0, 4.0, 101.0, "ground") == SmoothState(3.0, 4.0, 101.0, "ground")
+    corrupt = SmoothState(1.0, 2.0, bad, "ground")
+    assert tri.smooth(corrupt, 3.0, 4.0, 101.0, "ground") == SmoothState(3.0, 4.0, 101.0, "ground")
+
+
+def test_smooth_restarts_when_the_blend_overflows():
+    state = SmoothState(-1e308, 0.0, 100.0, None)
+    out = tri.smooth(state, 1e308, 0.0, 101.0, None, alpha=2.0)
+    assert out == SmoothState(1e308, 0.0, 101.0, None)
 
 
 def test_decrement_of_a_singular_matrix_is_infinite():
