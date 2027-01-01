@@ -55,6 +55,7 @@ from .const import (
     CONF_HISTORY_INFLUX_VERIFY_SSL,
     CONF_HISTORY_MAX_SIZE_MB,
     CONF_HISTORY_RETENTION_DAYS,
+    CONF_MAP_PANEL,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
@@ -78,6 +79,7 @@ from .const import (
     DEFAULT_HISTORY_INFLUX_VERIFY_SSL,
     DEFAULT_HISTORY_MAX_SIZE_MB,
     DEFAULT_HISTORY_RETENTION_DAYS,
+    DEFAULT_MAP_PANEL,
     DEFAULT_MAX_RADIUS,
     DEFAULT_MAX_VELOCITY,
     DEFAULT_REF_POWER,
@@ -949,10 +951,12 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             for label, scanner in rows.items()
         }
         enabled = self.options.get(CONF_TRILAT_ENABLED, DEFAULT_TRILAT_ENABLED)
+        map_panel = self.options.get(CONF_MAP_PANEL, DEFAULT_MAP_PANEL)
         problem = ""
 
         if user_input is not None:
             enabled = bool(user_input.get(CONF_TRILAT_ENABLED, enabled))
+            map_panel = bool(user_input.get(CONF_MAP_PANEL, map_panel))
             submitted = user_input.get(CONF_SCANNER_POSITIONS, form_rows)
             updates, problem = self._parse_positions(submitted, rows)
             if updates is None:
@@ -967,7 +971,9 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                     rows.values(),
                 )
                 if user_input.get(CONF_SAVE_AND_CLOSE):
-                    self.options.update({CONF_TRILAT_ENABLED: enabled, CONF_SCANNER_POSITIONS: merged})
+                    self.options.update(
+                        {CONF_TRILAT_ENABLED: enabled, CONF_MAP_PANEL: map_panel, CONF_SCANNER_POSITIONS: merged}
+                    )
                     return await self._update_options()
                 # Preview: show the pending (unsaved) positions.
                 pending = resolve_positions(merged, rows.values())
@@ -985,6 +991,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
         }
         data_schema = {
             vol.Optional(CONF_TRILAT_ENABLED, default=enabled): vol.Coerce(bool),
+            vol.Optional(CONF_MAP_PANEL, default=map_panel): BooleanSelector(),
             vol.Required(CONF_SCANNER_POSITIONS, default=form_rows): ObjectSelector(),
             vol.Optional(CONF_SAVE_AND_CLOSE, default=False): vol.Coerce(bool),
         }

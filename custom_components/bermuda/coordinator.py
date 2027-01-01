@@ -83,6 +83,7 @@ from .const import (
     CONF_HISTORY_INFLUX_VERIFY_SSL,
     CONF_HISTORY_MAX_SIZE_MB,
     CONF_HISTORY_RETENTION_DAYS,
+    CONF_MAP_PANEL,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
@@ -103,6 +104,7 @@ from .const import (
     DEFAULT_HISTORY_INFLUX_VERIFY_SSL,
     DEFAULT_HISTORY_MAX_SIZE_MB,
     DEFAULT_HISTORY_RETENTION_DAYS,
+    DEFAULT_MAP_PANEL,
     DEFAULT_MAX_RADIUS,
     DEFAULT_MAX_VELOCITY,
     DEFAULT_REF_POWER,
@@ -308,6 +310,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self.options[CONF_RSSI_OFFSETS] = {}
         self.options[CONF_SCANNER_IDENTITIES] = {}
         self.options[CONF_TRILAT_ENABLED] = DEFAULT_TRILAT_ENABLED
+        self.options[CONF_MAP_PANEL] = DEFAULT_MAP_PANEL
         self.options[CONF_SCANNER_POSITIONS] = {}
         self.options[CONF_ROOM_POLYGONS] = {}
         self.options[CONF_HISTORY_BACKEND] = DEFAULT_HISTORY_BACKEND
@@ -343,6 +346,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     CONF_RSSI_OFFSETS,
                     CONF_SCANNER_IDENTITIES,
                     CONF_TRILAT_ENABLED,
+                    CONF_MAP_PANEL,
                     CONF_SCANNER_POSITIONS,
                     CONF_ROOM_POLYGONS,
                     CONF_HISTORY_BACKEND,
@@ -371,10 +375,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self._trilat_state: dict[str, positioning.TrilatState] = {}
         self.trilat_last_step_duration: float | None = None  # seconds
         # Only devices whose position is used are solved (see _refresh_positions):
-        # how many enabled Position, Position area and map tracker entities each
-        # device has (they register themselves when added to HA and unregister when
-        # removed or disabled), plus the position history devices while the recorder
-        # runs. _positions_wanted is rebuilt on those changes, never per cycle.
+        # count enabled position entities and live map subscriptions per device,
+        # plus the position history devices while the recorder runs.
+        # _positions_wanted is rebuilt on those changes, never per cycle.
         self._position_consumers: dict[str, int] = {}
         self._positions_wanted: frozenset[str] = frozenset()
         # Room shapes (CONF_ROOM_POLYGONS) by floor, for the Position area sensor, and
@@ -1555,11 +1558,11 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
     @callback
     def async_add_position_consumer(self, address: str) -> Callable[[], None]:
         """
-        Count an enabled entity that shows ``address``'s position, so the device is solved.
+        Count a consumer of ``address``'s position, so the device is solved.
 
         Called by the Position, Position area and map tracker entities when they
-        are added to Home Assistant (a disabled entity is never added). Returns
-        the callback that uncounts it, for the entity's removal.
+        are added to Home Assistant, and by the live map when it subscribes.
+        Returns the callback to run on entity removal or unsubscribe.
         """
         self._position_consumers[address] = self._position_consumers.get(address, 0) + 1
         self._update_positions_wanted()
@@ -1581,7 +1584,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         return remove
 
     def _update_positions_wanted(self) -> None:
-        """Rebuild the set of devices to solve: those with a position entity, and history's while it records."""
+        """Rebuild the set of devices to solve for entities, the live map and position history."""
         wanted = set(self._position_consumers)
         if self.history_recorder is not None:
             wanted.update(self._history_devices)
@@ -1593,16 +1596,14 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
         Runs after area selection, whenever trilateration is enabled. Only a
         tracked (create_sensor) device in ``_positions_wanted`` is solved: one
-        with an enabled Position, Position area or map tracker entity, or
-        chosen for the position history while it records. The Position sensors
-        and map trackers are disabled by default, so turning trilateration on
-        costs nothing until one is enabled. A device is solved only if at least
-        one scanner is placed and it has an advert newer than at its last
-        solve; otherwise its previous fix ages, and after TRILAT_STALE_AFTER
-        seconds its status becomes "stale" (so fixes also go stale when every
-        placed scanner disappears). A device that stops being tracked or
-        wanted has its position cleared. The step is timed, with a
-        (rate-limited) warning if it overruns TRILAT_STEP_WARN.
+        with an enabled Position, Position area or map tracker entity, a live
+        map subscription, or a selection for position history while it records.
+        A device is solved only if at least one scanner is placed and it has
+        an advert newer than at its last solve. Otherwise its previous fix
+        becomes stale after TRILAT_STALE_AFTER seconds, even if every placed
+        scanner disappears. A device that stops being tracked or wanted has
+        its position cleared. The step is timed, with a (rate-limited)
+        warning if it overruns TRILAT_STEP_WARN.
         """
         started = time.perf_counter()
         anchors = self._trilat_anchors

@@ -1,6 +1,7 @@
 {
   "domain": "bermuda",
   "name": "Bermuda BLE Trilateration",
+  "after_dependencies": ["frontend", "http", "panel_custom", "websocket_api"],
   "bluetooth": [
     {
       "connectable": false,

@@ -209,6 +209,8 @@ DOCS[CONF_SMOOTHING_SAMPLES] = (
 # Trilateration (experimental, opt-in). See TRILATERATION_PLAN.md and positioning.py.
 CONF_TRILAT_ENABLED, DEFAULT_TRILAT_ENABLED = "trilat_enabled", False
 DOCS[CONF_TRILAT_ENABLED] = "Estimate an x/y position for tracked devices from placed scanners (experimental)."
+CONF_MAP_PANEL, DEFAULT_MAP_PANEL = "map_panel", False
+DOCS[CONF_MAP_PANEL] = "Show Bermuda map in the sidebar for administrators when trilateration is enabled."
 CONF_SCANNER_POSITIONS = "scanner_positions"
 # {scanner address: {"x": metres, "y": metres, "unique_id": scanner unique_id}}, in one
 # global frame for all floors. The unique_id lets a position follow its scanner after

@@ -10,6 +10,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
+from custom_components.bermuda.const import CONF_MAP_PANEL
 from custom_components.bermuda.const import CONF_SAVE_AND_CLOSE
 from custom_components.bermuda.const import CONF_SCANNER_POSITIONS
 from custom_components.bermuda.const import CONF_TRILAT_ENABLED
@@ -108,6 +109,7 @@ async def test_form_shows_saved_positions_and_preview(hass: HomeAssistant):
         "Upstairs": None,
     }
     assert _default(result, CONF_TRILAT_ENABLED) is False
+    assert _default(result, CONF_MAP_PANEL) is False
     rows = _preview_rows(result)
     assert rows["Scanner A"] == ["Lounge", "Ground", "placed"]
     assert rows["Upstairs"] == ["Bedroom", "First", "unplaced"]
@@ -126,6 +128,26 @@ async def test_submit_previews_without_saving(hass: HomeAssistant):
     assert _default(result)["Scanner B"] == {"x": 4.5, "y": 0.0}
     assert _default(result, CONF_TRILAT_ENABLED) is True
     assert _preview_rows(result)["Scanner B"][2] == "placed"
+
+
+async def test_map_panel_preview_and_save(hass: HomeAssistant):
+    """Preview retains the selected checkbox and saves it only on Save and Close."""
+    flow = await _flow(hass, {})
+    submitted = {**_submit({}), CONF_MAP_PANEL: True}
+    preview = await flow.async_step_trilat_positions(user_input=submitted)
+    assert _default(preview, CONF_MAP_PANEL) is True
+    assert CONF_MAP_PANEL not in flow.options
+    saved = await flow.async_step_trilat_positions(user_input={**submitted, CONF_SAVE_AND_CLOSE: True})
+    assert saved["type"] == FlowResultType.CREATE_ENTRY
+    assert saved["data"][CONF_MAP_PANEL] is True
+    assert saved["data"][CONF_TRILAT_ENABLED] is True
+
+
+async def test_map_panel_saved_setting_can_be_cleared(hass: HomeAssistant):
+    flow = await _flow(hass, {CONF_MAP_PANEL: True})
+    assert _default(await flow.async_step_trilat_positions(), CONF_MAP_PANEL) is True
+    result = await flow.async_step_trilat_positions(user_input={**_submit({}, save=True), CONF_MAP_PANEL: False})
+    assert result["data"][CONF_MAP_PANEL] is False
 
 
 async def test_per_floor_warning_below_three_placed_scanners(hass: HomeAssistant):
@@ -192,9 +214,10 @@ async def test_deleted_and_renamed_rows_keep_saved_positions(hass: HomeAssistant
 
 async def test_save_without_positions_field_keeps_everything(hass: HomeAssistant):
     saved = {SCANNER_A: {"x": 1, "y": 1, "unique_id": SCANNER_A}, OFFLINE: {"x": 2, "y": 2}}
-    flow = await _flow(hass, {CONF_SCANNER_POSITIONS: saved})
+    flow = await _flow(hass, {CONF_SCANNER_POSITIONS: saved, CONF_MAP_PANEL: True})
     result = await flow.async_step_trilat_positions(user_input={CONF_TRILAT_ENABLED: True, CONF_SAVE_AND_CLOSE: True})
     assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_MAP_PANEL] is True
     assert result["data"][CONF_SCANNER_POSITIONS] == {
         SCANNER_A: {"x": 1.0, "y": 1.0, "unique_id": SCANNER_A},
         OFFLINE: {"x": 2, "y": 2},
@@ -277,4 +300,5 @@ async def test_trilat_positions_through_the_options_flow(hass: HomeAssistant, se
     )
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert setup_bermuda_entry.options[CONF_TRILAT_ENABLED] is True
+    assert setup_bermuda_entry.options[CONF_MAP_PANEL] is False
     assert setup_bermuda_entry.options[CONF_SCANNER_POSITIONS] == {}
