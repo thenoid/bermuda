@@ -1,0 +1,420 @@
+"""Tests for the pure-math trilateration solver (custom_components/bermuda/trilateration.py)."""
+
+from __future__ import annotations
+
+import math
+import random
+import statistics
+import time
+
+import pytest
+
+from custom_components.bermuda import trilateration as tri
+from custom_components.bermuda.trilateration import Fix, Obs, SmoothState
+
+# Bermuda's default attenuation and max velocity.
+N_ATT = 3.0
+V_MAX = 3.0
+
+CORNERS = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)]
+GRID_12 = [(float(x), float(y)) for x in (0, 6, 12, 18) for y in (0, 5, 10)]
+
+
+def _obs(anchors, px, py, *, scale=None, age=0.0):
+    """Noise-free observations of a device at (px, py); ``scale`` multiplies each range."""
+    scale = scale or [1.0] * len(anchors)
+    return [Obs(ax, ay, math.hypot(px - ax, py - ay) * s, age) for (ax, ay), s in zip(anchors, scale, strict=True)]
+
+
+def _noisy_obs(rng, anchors, px, py, sigma_db=6.0, n=N_ATT):
+    """Observations with log-normal range noise d * exp(N(0, sigma ln10 / 10n))."""
+    s = sigma_db * math.log(10) / (10 * n)
+    return [Obs(ax, ay, math.hypot(px - ax, py - ay) * math.exp(rng.gauss(0, s)), 0.0) for ax, ay in anchors]
+
+
+def _in_box(x, y, anchors, margin=0.0):
+    xs = [a[0] for a in anchors]
+    ys = [a[1] for a in anchors]
+    return min(xs) - margin <= x <= max(xs) + margin and min(ys) - margin <= y <= max(ys) + margin
+
+
+def _p(values, q):
+    values = sorted(values)
+    return values[int(q * len(values))]
+
+
+# --- exact recovery -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("truth", [(3.0, 4.0), (6.0, 5.0), (10.5, 1.5), (1.0, 9.0), (11.0, 8.0)])
+def test_exact_recovery_four_corners(truth):
+    """Noise-free ranges: LM lands within 5 cm, the centroid stays inside the hull."""
+    obs = _obs(CORNERS, *truth)
+    lsq = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert (lsq.method, lsq.status, lsq.n) == (tri.METHOD_LSQ, tri.STATUS_OK, 4)
+    assert math.hypot(lsq.x - truth[0], lsq.y - truth[1]) <= 0.05
+    assert lsq.accuracy is not None
+    assert lsq.accuracy > 0
+
+    cen = tri.solve(obs, n_att=N_ATT, v_max=V_MAX)
+    assert (cen.method, cen.status, cen.iterations) == (tri.METHOD_CENTROID, tri.STATUS_OK, 0)
+    assert _in_box(cen.x, cen.y, CORNERS)
+    assert cen.accuracy >= tri.CENTROID_MIN_ACCURACY
+
+
+def test_three_anchors_never_use_lsq():
+    """LM needs at least 4 anchors; with 3 the centroid is returned even when asked for lsq."""
+    obs = _obs(CORNERS[:3], 8.0, 3.0)
+    fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert (fix.method, fix.status, fix.n, fix.iterations) == (tri.METHOD_CENTROID, tri.STATUS_OK, 3, 0)
+
+
+def test_invalid_attenuation_skips_lsq():
+    obs = _obs(CORNERS, 4.0, 4.0)
+    fix = tri.solve(obs, n_att=0, v_max=V_MAX, use_lsq=True)
+    assert fix.method == tri.METHOD_CENTROID
+
+
+# --- noise regression bars ------------------------------------------------------------------
+
+
+def test_lognormal_noise_regression_bars():
+    """sigma = 6 dB, 500 trials in the 4-corner layout. Regression bars, not accuracy claims."""
+    rng = random.Random(0)
+    err_lsq, err_cen = [], []
+    for _ in range(500):
+        px, py = rng.uniform(0, 12), rng.uniform(0, 10)
+        obs = _noisy_obs(rng, CORNERS, px, py)
+        lsq = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+        cen = tri.solve(obs, n_att=N_ATT, v_max=V_MAX)
+        err_lsq.append(math.hypot(lsq.x - px, lsq.y - py))
+        err_cen.append(math.hypot(cen.x - px, cen.y - py))
+        assert _in_box(cen.x, cen.y, CORNERS)
+        assert _in_box(lsq.x, lsq.y, CORNERS, tri.LM_BBOX_MARGIN)
+    assert statistics.median(err_lsq) <= 2.5
+    assert _p(err_cen, 0.9) <= 5.0
+
+
+def test_many_anchors_with_a_few_bad_ranges():
+    """A 12-anchor floor with two badly wrong ranges per solve: LM beats the centroid.
+
+    This is the reference home's shape (3-5 scanners per room, a dozen per
+    floor), where the Huber loss keeps a couple of bad proxies from dragging
+    the fit.
+    """
+    rng = random.Random(7)
+    err_lsq, err_cen, lsq_used = [], [], 0
+    for _ in range(300):
+        px, py = rng.uniform(0, 18), rng.uniform(0, 10)
+        obs = _noisy_obs(rng, GRID_12, px, py, sigma_db=3.0)
+        for i in rng.sample(range(len(obs)), 2):
+            o = obs[i]
+            obs[i] = Obs(o.x, o.y, o.d * rng.choice((3.0, 1 / 3)), o.age)
+        lsq = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+        cen = tri.solve(obs, n_att=N_ATT, v_max=V_MAX)
+        lsq_used += lsq.method == tri.METHOD_LSQ
+        err_lsq.append(math.hypot(lsq.x - px, lsq.y - py))
+        err_cen.append(math.hypot(cen.x - px, cen.y - py))
+    assert lsq_used >= 0.9 * 300
+    assert statistics.median(err_lsq) < statistics.median(err_cen)
+    assert statistics.median(err_lsq) <= 1.5
+    assert _p(err_lsq, 0.9) <= 4.0
+
+
+def test_many_anchors_exact_and_cheap():
+    """16 anchors recover exactly, and a solve stays well under a millisecond-scale budget."""
+    anchors = [(float(x), float(y)) for x in (0, 5, 10, 15) for y in (0, 4, 8, 12)]
+    obs = _obs(anchors, 7.3, 5.1)
+    start = time.perf_counter()
+    for _ in range(50):
+        fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    per_solve = (time.perf_counter() - start) / 50
+    assert fix.method == tri.METHOD_LSQ
+    assert fix.n == 16
+    assert math.hypot(fix.x - 7.3, fix.y - 5.1) <= 0.05
+    assert per_solve < 0.01  # generous: about 0.1 ms on a laptop
+
+
+# --- gating ---------------------------------------------------------------------------------
+
+
+def test_two_anchors_are_insufficient():
+    fix = tri.solve(_obs(CORNERS[:2], 5.0, 5.0), n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert fix == Fix(None, None, None, 2, tri.METHOD_NONE, tri.STATUS_INSUFFICIENT)
+
+
+def test_no_anchors_does_not_raise():
+    assert tri.solve([], n_att=N_ATT, v_max=V_MAX) == Fix(None, None, None, 0, tri.METHOD_NONE, tri.STATUS_INSUFFICIENT)
+    # min_anchors=0 must still not divide by zero.
+    assert tri.solve([], n_att=N_ATT, v_max=V_MAX, min_anchors=0).status == tri.STATUS_INSUFFICIENT
+
+
+def test_unusable_observations_are_dropped():
+    good = _obs(CORNERS[:3], 4.0, 4.0)
+    bad = [
+        Obs(math.nan, 0.0, 1.0, 0.0),
+        Obs(0.0, math.inf, 1.0, 0.0),
+        Obs(1.0, 1.0, -1.0, 0.0),
+        Obs(1.0, 1.0, math.nan, 0.0),
+        Obs(1.0, 1.0, 2.0, math.nan),
+        Obs(1.0, 1.0, 2.0, 0.0, weight_mult=0.0),
+        Obs(1.0, 1.0, 2.0, 0.0, weight_mult=math.inf),
+    ]
+    fix = tri.solve(good[:2] + bad, n_att=N_ATT, v_max=V_MAX)
+    assert (fix.n, fix.status) == (2, tri.STATUS_INSUFFICIENT)
+    fix = tri.solve(good + bad, n_att=N_ATT, v_max=V_MAX)
+    assert (fix.n, fix.status) == (3, tri.STATUS_OK)
+
+
+def test_min_anchors_is_respected():
+    obs = _obs(CORNERS, 4.0, 4.0)
+    assert tri.solve(obs, n_att=N_ATT, v_max=V_MAX, min_anchors=5).status == tri.STATUS_INSUFFICIENT
+
+
+@pytest.mark.parametrize(
+    "anchors",
+    [
+        [(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (15.0, 0.0)],  # a hallway
+        [(0.0, 0.0), (5.0, 0.4), (10.0, -0.3), (15.0, 0.2)],  # nearly a line
+        [(2.0, 2.0), (2.0, 2.0), (2.0, 2.0)],  # one spot
+    ],
+)
+def test_collinear_anchors(anchors):
+    """Collinear anchors give a centroid with inflated accuracy and never try LM."""
+    obs = _obs(anchors, 6.0, 3.0)
+    fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert (fix.method, fix.status, fix.iterations) == (tri.METHOD_CENTROID, tri.STATUS_COLLINEAR, 0)
+    _, hi = tri.anchor_spread(obs)
+    assert fix.accuracy >= math.sqrt(hi) / 2
+    assert fix.accuracy >= tri.CENTROID_MIN_ACCURACY
+    assert _in_box(fix.x, fix.y, anchors)
+
+
+def test_anchor_spread():
+    lo, hi = tri.anchor_spread([Obs(0, 0, 1, 0), Obs(4, 0, 1, 0), Obs(4, 2, 1, 0), Obs(0, 2, 1, 0)])
+    assert lo == pytest.approx(1.0)  # half-height of the rectangle, squared
+    assert hi == pytest.approx(4.0)
+    assert tri.anchor_spread([]) == (0.0, 0.0)
+    assert tri.anchor_spread([Obs(1, 1, 1, 0, weight_mult=0.0)]) == (0.0, 0.0)
+
+
+# --- robustness -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("factor", [10.0, 0.1])
+@pytest.mark.parametrize("truth", [(3.0, 3.0), (6.0, 5.0), (9.0, 8.0)])
+def test_single_outlier_range(truth, factor):
+    """One range off by 10x: the centroid stays in the hull; LM falls back or stays in the box."""
+    anchors = [*CORNERS, (6.0, 0.0), (6.0, 10.0)]
+    scale = [1.0] * len(anchors)
+    scale[1] = factor
+    obs = _obs(anchors, *truth, scale=scale)
+    cen = tri.solve(obs, n_att=N_ATT, v_max=V_MAX)
+    assert _in_box(cen.x, cen.y, anchors)
+    lsq = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert lsq.method == tri.METHOD_CENTROID or _in_box(lsq.x, lsq.y, anchors, tri.LM_BBOX_MARGIN)
+
+
+def test_huber_loss_limits_outlier_pull(monkeypatch):
+    """With one range 10x too long, the Huber loss keeps LM nearer the truth than plain least squares."""
+    anchors = [*CORNERS, (6.0, 0.0), (6.0, 10.0)]
+    obs = _obs(anchors, 6.0, 5.0, scale=[1.0, 10.0, 1.0, 1.0, 1.0, 1.0])
+    robust = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    monkeypatch.setattr(tri, "LM_HUBER_C", math.inf)
+    plain = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert robust.method == plain.method == tri.METHOD_LSQ
+    assert math.hypot(robust.x - 6.0, robust.y - 5.0) < 0.5 * math.hypot(plain.x - 6.0, plain.y - 5.0)
+
+
+@pytest.mark.parametrize("truth", [(0.0, 0.0), (12.0, 10.0), (12.0, 0.0)])
+def test_zero_range_and_on_anchor(truth):
+    """A device on an anchor (d = 0) must not divide by zero anywhere."""
+    obs = _obs(CORNERS, *truth)
+    for use_lsq in (False, True):
+        fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=use_lsq)
+        assert fix.status == tri.STATUS_OK
+        assert all(math.isfinite(v) for v in (fix.x, fix.y, fix.accuracy))
+        assert math.hypot(fix.x - truth[0], fix.y - truth[1]) < (0.3 if use_lsq else 1.0)
+    zero = [Obs(0, 0, 0.0, 0.0), Obs(12, 0, 0.0, 0.0), Obs(12, 10, 0.0, 0.0), Obs(0, 10, 0.0, 5.0)]
+    fix = tri.solve(zero, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert all(math.isfinite(v) for v in (fix.x, fix.y, fix.accuracy))
+
+
+def test_stale_observations_weigh_less():
+    fresh = Obs(0, 0, 4.0, 0.0)
+    stale = Obs(0, 0, 4.0, 10.0)
+    assert tri._centroid_weight(stale, V_MAX) < tri._centroid_weight(fresh, V_MAX)
+    # Without velocity, age is irrelevant.
+    assert tri._centroid_weight(stale, 0.0) == tri._centroid_weight(fresh, 0.0)
+
+    # Device near anchor 0, but anchor 0's reading is old: the fix moves away from it.
+    truth = (2.0, 2.0)
+    obs = _obs(CORNERS, *truth)
+    aged = [Obs(o.x, o.y, o.d, 20.0) if i == 0 else o for i, o in enumerate(obs)]
+    for use_lsq in (False, True):
+        now = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=use_lsq)
+        old = tri.solve(aged, n_att=N_ATT, v_max=V_MAX, use_lsq=use_lsq)
+        if not use_lsq:
+            assert math.hypot(old.x, old.y) > math.hypot(now.x, now.y)
+
+    # With a wrong stale range, the LM fit trusts the fresh anchors.
+    scale = [3.0, 1.0, 1.0, 1.0]
+    wrong = _obs(CORNERS, *truth, scale=scale)
+    wrong_fresh = tri.solve(wrong, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    wrong_stale = tri.solve(
+        [Obs(o.x, o.y, o.d, 20.0) if i == 0 else o for i, o in enumerate(wrong)],
+        n_att=N_ATT,
+        v_max=V_MAX,
+        use_lsq=True,
+    )
+    assert math.hypot(wrong_stale.x - 2, wrong_stale.y - 2) < math.hypot(wrong_fresh.x - 2, wrong_fresh.y - 2)
+
+
+def test_weight_mult_scales_influence():
+    obs = _obs(CORNERS, 3.0, 3.0)
+    base = tri.solve(obs, n_att=N_ATT, v_max=V_MAX)
+    damped = tri.solve(
+        [Obs(o.x, o.y, o.d, o.age, 0.5) if i == 0 else o for i, o in enumerate(obs)], n_att=N_ATT, v_max=V_MAX
+    )
+    assert math.hypot(damped.x, damped.y) > math.hypot(base.x, base.y)
+
+
+# --- LM behaviour ---------------------------------------------------------------------------
+
+
+def test_warm_start_converges_fast():
+    """A device walking 0.3 m per solve: warm-starting from the last fix converges in <= 4 iterations."""
+    rng = random.Random(42)
+    px, py = 2.0, 2.0
+    prev = tri.solve(_noisy_obs(rng, GRID_12, px, py, sigma_db=1.0), n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    warm_total = cold_total = 0
+    for _ in range(40):
+        px, py = px + 0.3, py + 0.15
+        obs = _noisy_obs(rng, GRID_12, px, py, sigma_db=1.0)
+        cold = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+        warm = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True, prev=prev)
+        assert warm.method == tri.METHOD_LSQ
+        assert warm.iterations <= 4
+        assert math.hypot(warm.x - cold.x, warm.y - cold.y) < 0.1
+        warm_total += warm.iterations
+        cold_total += cold.iterations
+        prev = warm
+    assert warm_total < cold_total
+
+
+def test_warm_start_forms():
+    obs = _obs(CORNERS, 5.0, 6.0)
+    cold = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    for prev in (
+        (5.0, 6.0),
+        Fix(5.0, 6.0, 1.0, 4, tri.METHOD_LSQ, tri.STATUS_OK),
+        Fix(None, None, None, 0, tri.METHOD_NONE, tri.STATUS_INSUFFICIENT),  # ignored
+        (math.nan, 1.0),  # ignored
+        (500.0, 500.0),  # far outside the anchors: ignored
+    ):
+        warm = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True, prev=prev)
+        assert warm.method == tri.METHOD_LSQ
+        assert math.hypot(warm.x - 5.0, warm.y - 6.0) <= 0.05
+        assert warm.iterations <= cold.iterations
+    on_target = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True, prev=(5.0, 6.0))
+    assert on_target.iterations == 1
+
+
+def test_not_converged_falls_back_to_centroid(monkeypatch):
+    obs = _obs(CORNERS, 2.0, 7.0)
+    monkeypatch.setattr(tri, "LM_MAX_ITER", 1)
+    fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    cen = tri.solve(obs, n_att=N_ATT, v_max=V_MAX)
+    assert (fix.method, fix.status, fix.iterations) == (tri.METHOD_CENTROID, tri.STATUS_NOT_CONVERGED, 1)
+    assert (fix.x, fix.y, fix.accuracy) == (cen.x, cen.y, cen.accuracy)
+
+
+def test_lsq_outside_the_box_falls_back_to_centroid():
+    """Ranges consistent with a spot far outside the anchors: LM goes there, the centroid is kept."""
+    obs = _obs(CORNERS, 16.0, 5.0)
+    res = tri.lm_refine(obs, (10.0, 5.0), n_att=N_ATT, sigma0=tri.SIGMA0_DB, v_max=V_MAX)
+    assert res.converged
+    assert not _in_box(res.x, res.y, CORNERS, tri.LM_BBOX_MARGIN)
+    fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    cen = tri.solve(obs, n_att=N_ATT, v_max=V_MAX)
+    assert (fix.method, fix.status) == (tri.METHOD_CENTROID, tri.STATUS_OK)
+    assert fix.iterations > 0
+    assert (fix.x, fix.y, fix.accuracy) == (cen.x, cen.y, cen.accuracy)
+
+
+def test_lm_accuracy_grows_when_ranges_disagree():
+    """Ranges that no single point explains well give a wider accuracy radius."""
+    anchors = [*CORNERS, (6.0, 0.0), (6.0, 10.0)]
+    clean = tri.solve(_obs(anchors, 6.0, 5.0), n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    messy = tri.solve(
+        _obs(anchors, 6.0, 5.0, scale=[2.5, 0.4, 2.5, 0.4, 1.0, 1.0]), n_att=N_ATT, v_max=V_MAX, use_lsq=True
+    )
+    assert clean.method == messy.method == tri.METHOD_LSQ
+    assert messy.accuracy > 2 * clean.accuracy
+
+
+def test_lm_refine_with_non_finite_start():
+    res = tri.lm_refine(_obs(CORNERS, 3.0, 3.0), (math.nan, math.nan), n_att=N_ATT, sigma0=tri.SIGMA0_DB, v_max=V_MAX)
+    assert not res.converged
+    assert res.accuracy is None
+
+
+def test_lm_accuracy_shrinks_with_more_anchors():
+    few = tri.solve(_obs(CORNERS, 6.0, 5.0), n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    many = tri.solve(
+        _obs([*CORNERS, (6.0, 0.0), (6.0, 10.0), (0.0, 5.0), (12.0, 5.0)], 6.0, 5.0),
+        n_att=N_ATT,
+        v_max=V_MAX,
+        use_lsq=True,
+    )
+    assert many.accuracy < few.accuracy
+
+
+def test_results_are_frozen():
+    fix = tri.solve(_obs(CORNERS, 1.0, 1.0), n_att=N_ATT, v_max=V_MAX)
+    with pytest.raises(AttributeError):
+        fix.x = 3.0  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        Obs(0, 0, 1, 0).d = 2  # type: ignore[misc]
+
+
+# --- display smoothing ----------------------------------------------------------------------
+
+
+def test_smooth_ema():
+    state = tri.smooth(None, 10.0, 0.0, 100.0, "ground")
+    assert state == SmoothState(10.0, 0.0, 100.0, "ground")
+    state = tri.smooth(state, 0.0, 10.0, 101.0, "ground")
+    assert state.x == pytest.approx(0.65 * 10.0)
+    assert state.y == pytest.approx(0.35 * 10.0)
+    assert state.stamp == 101.0
+    # Repeated identical fixes converge on the fix.
+    for i in range(30):
+        state = tri.smooth(state, 0.0, 10.0, 102.0 + i, "ground")
+    assert state.x == pytest.approx(0.0, abs=1e-4)
+    assert state.y == pytest.approx(10.0, abs=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("stamp", "floor"),
+    [
+        (131.0, "ground"),  # more than 30 s since the last fix
+        (101.0, "upstairs"),  # floor changed
+        (101.0, None),  # floor lost
+        (99.0, "ground"),  # clock went backwards
+    ],
+)
+def test_smooth_resets(stamp, floor):
+    state = SmoothState(10.0, 10.0, 100.0, "ground")
+    assert tri.smooth(state, 0.0, 0.0, stamp, floor) == SmoothState(0.0, 0.0, stamp, floor)
+
+
+def test_smooth_keeps_state_at_the_gap_limit():
+    state = SmoothState(10.0, 10.0, 100.0, None)
+    out = tri.smooth(state, 0.0, 0.0, 130.0, None, alpha=0.5)
+    assert (out.x, out.y) == (5.0, 5.0)
+
+
+def test_decrement_of_a_singular_matrix_is_infinite():
+    assert tri._decrement(0.0, 0.0, 0.0, 1.0, 1.0) == math.inf
+    assert tri._decrement(2.0, 0.0, 2.0, 2.0, 0.0) == pytest.approx(1.0)
