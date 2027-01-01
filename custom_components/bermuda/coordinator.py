@@ -68,6 +68,12 @@ from .const import (
     CONF_DEVICES,
     CONF_DEVTRACK_TIMEOUT,
     CONF_FLOOR_VOTE,
+    CONF_GEO_ENABLED,
+    CONF_GEO_LATITUDE,
+    CONF_GEO_LONGITUDE,
+    CONF_GEO_ROTATION,
+    CONF_GEO_SCALE,
+    CONF_GEO_Y_DOWN,
     CONF_HISTORY_BACKEND,
     CONF_HISTORY_DEVICES,
     CONF_HISTORY_INFLUX_BUCKET,
@@ -89,6 +95,10 @@ from .const import (
     DEFAULT_ATTENUATION,
     DEFAULT_DEVTRACK_TIMEOUT,
     DEFAULT_FLOOR_VOTE,
+    DEFAULT_GEO_ENABLED,
+    DEFAULT_GEO_ROTATION,
+    DEFAULT_GEO_SCALE,
+    DEFAULT_GEO_Y_DOWN,
     DEFAULT_HISTORY_BACKEND,
     DEFAULT_HISTORY_INFLUX_VERIFY_SSL,
     DEFAULT_HISTORY_MAX_SIZE_MB,
@@ -312,6 +322,12 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self.options[CONF_HISTORY_INFLUX_BUCKET] = ""
         self.options[CONF_HISTORY_INFLUX_TOKEN] = ""
         self.options[CONF_HISTORY_INFLUX_VERIFY_SSL] = DEFAULT_HISTORY_INFLUX_VERIFY_SSL
+        self.options[CONF_GEO_ENABLED] = DEFAULT_GEO_ENABLED
+        self.options[CONF_GEO_LATITUDE] = None  # None: use HA's home location
+        self.options[CONF_GEO_LONGITUDE] = None
+        self.options[CONF_GEO_ROTATION] = DEFAULT_GEO_ROTATION
+        self.options[CONF_GEO_Y_DOWN] = DEFAULT_GEO_Y_DOWN
+        self.options[CONF_GEO_SCALE] = DEFAULT_GEO_SCALE
 
         if hasattr(entry, "options"):
             # Firstly, on some calls (specifically during reload after settings changes)
@@ -341,6 +357,12 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     CONF_HISTORY_INFLUX_BUCKET,
                     CONF_HISTORY_INFLUX_TOKEN,
                     CONF_HISTORY_INFLUX_VERIFY_SSL,
+                    CONF_GEO_ENABLED,
+                    CONF_GEO_LATITUDE,
+                    CONF_GEO_LONGITUDE,
+                    CONF_GEO_ROTATION,
+                    CONF_GEO_Y_DOWN,
+                    CONF_GEO_SCALE,
                 ):
                     self.options[key] = val
 

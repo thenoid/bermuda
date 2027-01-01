@@ -9,6 +9,7 @@ from typing import Final
 
 from homeassistant.const import Platform
 
+from . import geo
 from .log_spam_less import BermudaLogSpamLess
 
 NAME = "Bermuda BLE Trilateration"
@@ -250,6 +251,20 @@ CONF_HISTORY_INFLUX_VERIFY_SSL, DEFAULT_HISTORY_INFLUX_VERIFY_SSL = "history_inf
 DOCS[CONF_HISTORY_INFLUX_URL] = "InfluxDB (v2 write API) base URL, eg http://influxdb.local:8086."
 # Option keys whose values must never be logged or dumped.
 HISTORY_SECRET_KEYS: Final = (CONF_HISTORY_INFLUX_TOKEN,)
+
+# Map output (opt-in, off by default): a separate latitude/longitude device_tracker per
+# device, fed by trilateration. See geo.py for the frame conventions and device_tracker.py.
+CONF_GEO_ENABLED, DEFAULT_GEO_ENABLED = "geo_enabled", False
+DOCS[CONF_GEO_ENABLED] = "Also publish each estimated position as latitude/longitude, for HA's map (experimental)."
+# Latitude/longitude of the frame's (0, 0). Unset (None, the default) uses HA's home location.
+CONF_GEO_LATITUDE = "geo_latitude"
+CONF_GEO_LONGITUDE = "geo_longitude"
+CONF_GEO_ROTATION, DEFAULT_GEO_ROTATION = "geo_rotation", geo.DEFAULT_ROTATION
+DOCS[CONF_GEO_ROTATION] = "Compass bearing of 'up' on the floorplan, in degrees clockwise from true north."
+CONF_GEO_Y_DOWN, DEFAULT_GEO_Y_DOWN = "geo_y_down", geo.DEFAULT_Y_DOWN
+DOCS[CONF_GEO_Y_DOWN] = "True if y grows down the floorplan (image-style), False if it grows up."
+CONF_GEO_SCALE, DEFAULT_GEO_SCALE = "geo_scale", geo.DEFAULT_SCALE
+DOCS[CONF_GEO_SCALE] = "Metres per unit of the scanner positions (1 when they are in metres)."
 
 # Defaults
 DEFAULT_NAME = DOMAIN
