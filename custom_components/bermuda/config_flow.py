@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import voluptuous as vol
@@ -32,6 +33,7 @@ from .const import (
     CONF_REF_POWER,
     CONF_RSSI_OFFSETS,
     CONF_SAVE_AND_CLOSE,
+    CONF_SCANNER_IDENTITIES,
     CONF_SCANNER_INFO,
     CONF_SCANNERS,
     CONF_SMOOTHING_SAMPLES,
@@ -49,6 +51,7 @@ from .const import (
     NAME,
     PROJECT_URL,
 )
+from .scanner_identity import merge_scanner_values, normalise_address, remap_to_current_scanners
 from .util import mac_redact, rssi_to_metres
 
 if TYPE_CHECKING:
@@ -471,41 +474,41 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
 
         Distances are recalculated and displayed each time the user presses
         Submit, and they check "Save and Close" to save the config.
-        """
-        if user_input is not None:
-            if user_input[CONF_SAVE_AND_CLOSE]:
-                # Convert the name-based dict to use MAC addresses
-                rssi_offset_by_address = {}
-                for address in self.coordinator.scanner_list:
-                    scanner_name = self.coordinator.devices[address].name
-                    val = user_input[CONF_SCANNER_INFO][scanner_name]
-                    # Clip to keep in sensible range, fixes #497
-                    rssi_offset_by_address[address] = max(min(val, 127), -127)
 
-                self.options.update({CONF_RSSI_OFFSETS: rssi_offset_by_address})
+        Saving merges into the saved offsets: scanners that are offline, or rows
+        the user deleted or renamed, keep their saved value. Non-numeric values
+        are reported as a form error rather than raising.
+        """
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            submitted = user_input.get(CONF_SCANNER_INFO, {})
+            offsets_by_name = self._parse_rssi_offsets(submitted)
+            if offsets_by_name is None:
+                errors[CONF_SCANNER_INFO] = "invalid_rssi_offset"
+                # Show the user what they typed, so they can correct it.
+                self._last_scanner_info = submitted if isinstance(submitted, dict) else None
+            elif user_input.get(CONF_SAVE_AND_CLOSE):
+                self._save_rssi_offsets(offsets_by_name)
                 # Per previous step, returning elsewhere in the flow after updating the entry doesn't
                 # seem to work, so we'll just save and close the flow.
-                # # Let's update the options - but we don't want to call create entry as that will close the flow.
-                # self.hass.config_entries.async_update_entry(self.config_entry, options=self.options)
-                # # Reset last device so that the next step doesn't think it exists.
-                # self._last_device = None
-                # self._last_scanner_info = None
-                # return await self.async_step_init()
-
-                # Save the config entry and close the flow.
                 return await self._update_options()
+            else:
+                # It's a refresh, basically...
+                self._last_scanner_info = offsets_by_name
+            self._last_device = user_input.get(CONF_DEVICES)
 
-            # It's a refresh, basically...
-            self._last_scanner_info = user_input[CONF_SCANNER_INFO]
-            self._last_device = user_input[CONF_DEVICES]
-
-        saved_rssi_offsets = self.options.get(CONF_RSSI_OFFSETS, {})
+        # Saved offsets follow their scanner if its address has changed.
+        saved_offsets = remap_to_current_scanners(
+            self.options.get(CONF_RSSI_OFFSETS) or {},
+            self._current_scanners(),
+            unique_ids=self.options.get(CONF_SCANNER_IDENTITIES) or {},
+        )
         rssi_offset_dict = {}
 
         # Sorted by name so the list is stable and a given scanner is easy to find.
         for scanner in self._scanner_addresses_by_name():
             scanner_name = self.coordinator.devices[scanner].name
-            rssi_offset_dict[scanner_name] = saved_rssi_offsets.get(scanner, 0)
+            rssi_offset_dict[scanner_name] = saved_offsets.get(normalise_address(scanner), 0)
         scanner_info_default = (
             rssi_offset_dict
             if not self._last_scanner_info
@@ -528,10 +531,11 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 data_schema=vol.Schema(data_schema),
                 description_placeholders={"suffix": "After you click Submit, the new distances will be shown here."},
             )
+        device = None
         if isinstance(self._last_device, str):
             device = self._get_bermuda_device_from_registry(self._last_device)
         results_str = ""
-        if device is not None and isinstance(self._last_scanner_info, dict):
+        if device is not None and not errors and isinstance(self._last_scanner_info, dict):
             results = {}
             # Gather new estimates for distances using rssi hist and the new offset.
             for scanner in self._scanner_addresses_by_name():
@@ -570,7 +574,63 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             step_id="calibration2_scanners",
             data_schema=vol.Schema(data_schema),
             description_placeholders={"suffix": results_str},
+            errors=errors,
         )
+
+    def _current_scanners(self) -> list:
+        """Return the current scanner devices (those in the coordinator's scanner list)."""
+        return [
+            device for address in self.coordinator.scanner_list if (device := self.coordinator.devices.get(address))
+        ]
+
+    def _parse_rssi_offsets(self, submitted) -> dict[str, float | int] | None:
+        """
+        Validate the submitted {scanner name: offset} rows for the current scanners.
+
+        Returns the offsets clipped to +/-127 (fixes #497), keyed by scanner name, or
+        None if the submission is not a mapping or any current scanner's value is not
+        a finite number. Rows for names that are not current scanners are ignored, and
+        scanners without a row are simply absent.
+        """
+        if not isinstance(submitted, dict):
+            return None
+        names = {device.name for device in self._current_scanners()}
+        offsets: dict[str, float | int] = {}
+        for name, raw in submitted.items():
+            if name not in names:
+                continue
+            if isinstance(raw, bool):
+                return None
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(val):
+                return None
+            val = max(min(val, 127), -127)
+            offsets[name] = int(val) if val.is_integer() else val
+        return offsets
+
+    def _save_rssi_offsets(self, offsets_by_name: dict[str, float | int]) -> None:
+        """
+        Merge validated offsets into self.options, keyed by scanner address.
+
+        Offsets for scanners that are offline or have no row are kept. A scanner's
+        offset saved under an older address is re-keyed to its current address, and
+        the scanner's unique_id is recorded in CONF_SCANNER_IDENTITIES so the offset
+        can be found again if the address changes later.
+        """
+        scanners = self._current_scanners()
+        updates = {
+            device.address: offsets_by_name[device.name] for device in scanners if device.name in offsets_by_name
+        }
+        merged, identities = merge_scanner_values(
+            self.options.get(CONF_RSSI_OFFSETS) or {},
+            updates,
+            scanners,
+            unique_ids=self.options.get(CONF_SCANNER_IDENTITIES) or {},
+        )
+        self.options.update({CONF_RSSI_OFFSETS: merged, CONF_SCANNER_IDENTITIES: identities})
 
     def _scanner_addresses_by_name(self) -> list[str]:
         """Return the scanner addresses, sorted (case-insensitively) by scanner name."""
