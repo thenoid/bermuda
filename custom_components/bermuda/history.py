@@ -11,8 +11,9 @@ through the same recorder.
 
 The Home Assistant recorder never stores x/y; this module is the opt-in place
 for that data. The first backend is :class:`SqliteHistoryBackend` (stdlib
-``sqlite3``, a file in the HA config directory). Other backends (InfluxDB) only
-need to implement :class:`HistoryBackend`.
+``sqlite3``, a file in the HA config directory); the InfluxDB backend lives in
+``history_influx.py``. Both implement :class:`HistoryBackend`. How the
+coordinator builds and feeds them from the options is in ``history_wiring.py``.
 
 Threading model of the SQLite backend
 -------------------------------------
@@ -73,7 +74,7 @@ if TYPE_CHECKING:
 
     from homeassistant.core import CALLBACK_TYPE
 
-# Recorder defaults. These become user options in a later wave.
+# Recorder defaults. Only the backend, the devices and the SQLite limits are user options.
 DEFAULT_FLUSH_INTERVAL = 5.0  # s between periodic flushes
 DEFAULT_BATCH_SIZE = 500  # samples per backend write; a full batch also triggers an early flush
 DEFAULT_MAX_BUFFER = 20_000  # samples held in memory at most; the oldest are dropped beyond this
@@ -215,6 +216,15 @@ class HistoryBackend(ABC):
     async def async_record_layout(self, entries: Sequence[LayoutEntry]) -> bool:
         """Persist a scanner-layout snapshot. Optional: the default discards it."""
         return True
+
+    def begin_shutdown(self) -> None:  # noqa: B027 - an optional hook, deliberately not abstract
+        """
+        Called just before the final flush in :meth:`PositionHistoryRecorder.async_stop`.
+
+        A backend that retries slow writes (eg over the network) should fail
+        fast from now on, so stopping Home Assistant is not held up. Optional:
+        the default does nothing.
+        """
 
     @abstractmethod
     async def async_stop(self) -> None:
@@ -853,6 +863,7 @@ class PositionHistoryRecorder:
         if self._unsub_timer is not None:
             self._unsub_timer()
             self._unsub_timer = None
+        self.backend.begin_shutdown()
         task, self._flush_task = self._flush_task, None
         try:
             if task is not None and not task.done():

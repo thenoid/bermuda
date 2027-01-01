@@ -8,10 +8,9 @@ where you really were.
 It takes about an hour per floor. You only need to do it once, then again
 after a big change (new scanners, moved scanners, new calibration).
 
-> **Status:** the position history file and the evaluation script exist now.
-> The option that turns history on and the **Bermuda "record marker"
-> service** arrive in the next update. The service name and fields below are
-> what is planned and may still change slightly.
+> **Before you start:** this needs a Bermuda version with the **Position
+> history** option and the **bermuda.record_marker** action. If you don't see
+> "Position history" in Bermuda's options, update Bermuda first.
 
 ---
 
@@ -54,10 +53,19 @@ after a big change (new scanners, moved scanners, new calibration).
 
 ## Step 2: turn on position history
 
-In Bermuda's options, set **Position history** to **SQLite file**, and
-choose **only the devices you will test** (your phone, your watch). Bermuda
-then writes the position of those devices, plus the raw distance to each
-scanner, to:
+1. In Home Assistant go to **Settings > Devices & services > Bermuda** and
+   tap **Configure**.
+2. Choose **Position history**.
+3. Set **Position history** to **SQLite file**.
+4. In **Devices to record**, pick **only the devices you will test** (your
+   phone, your watch). The list shows the devices Bermuda tracks. Nothing is
+   recorded until you pick at least one.
+5. Leave **Keep history for** at 7 days and **Maximum file size** at 1024 MB
+   unless you have a reason to change them.
+6. Tap **Submit**. Bermuda reloads and starts recording.
+
+Bermuda then writes the position of those devices, plus the raw distance to
+each scanner, to:
 
 ```
 <your HA config folder>/bermuda/position_history.sqlite
@@ -82,46 +90,167 @@ Two safety limits keep the file in check:
 
 Turn history off again when you are done if you don't need it.
 
+### Using InfluxDB instead (optional)
+
+If you already run InfluxDB 2.x or 3.x (for example with Grafana), Bermuda
+can write there instead. In item 3 of the list above choose **InfluxDB** and fill in:
+
+- **InfluxDB URL**, for example `http://192.168.1.10:8086`;
+- **organisation** (InfluxDB 2.x; InfluxDB 3 ignores it) and **bucket** (it
+  must already exist);
+- an **API token** with write access to that bucket. After you save it, the
+  token is never shown again; leave the field empty later to keep it;
+- untick **Verify SSL certificate** only for an `https` server with a
+  self-signed certificate.
+
+Bermuda checks these settings when you tap Submit and tells you if the
+server can't be reached, the token is refused or the bucket doesn't exist.
+Nothing is saved until the check passes.
+
+The data lands in four measurements: `bermuda_position` (the dot),
+`bermuda_range` (the distance to each scanner), `bermuda_marker` (your
+markers) and `bermuda_scanner` (where the scanners are). The evaluation
+script in steps 4 to 6 reads only the SQLite file, so for the walkthrough
+itself SQLite is the easier choice.
+
 ## Step 3: walk the spots
+
+You tell Bermuda "I am standing at this spot now" with the
+**bermuda.record_marker** action. Set up one button per spot before you
+start (see below), so on the day you only tap buttons.
 
 For each spot:
 
 1. Walk to the spot and hold the device the way you normally carry it (in a
    pocket, on your wrist...). Try not to stand between the device and most
    of the scanners any more than you normally would.
-2. Call the **Bermuda "record marker"** service with that spot's details.
-   It is planned to look like this:
-
-   ```yaml
-   action: bermuda.record_marker
-   data:
-     label: sofa
-     floor_id: first_floor
-     x: 3.2
-     y: 4.5
-     area_id: living_room
-     duration: 90          # optional: seconds you will stand here
-     device: my_phone      # optional: only needed if you test several devices at once
-   ```
-
-3. **Stand still for 90 seconds.** The first 10 seconds or so are ignored
-   (Bermuda's smoothing needs a moment to catch up after you move).
+2. Tap the spot's button. It records a marker that starts now and lasts
+   `duration_s` seconds.
+3. **Stand still until the time is up** (90 seconds in the examples). The
+   first 10 seconds or so are ignored (Bermuda's smoothing needs a moment to
+   catch up after you move).
 4. Move on to the next spot and repeat.
 
-Between spots you can record a marker with just a label, such as
-`label: walking`, and no position or area. That tells the script "I was
-moving here, don't score this".
+The action's fields:
 
-A marker without a `duration` lasts until you record the next one, but
+| Field        | Needed? | What to put |
+|--------------|---------|-------------|
+| `label`      | yes     | a short name for the spot, e.g. `sofa` |
+| `x`, `y`     | for a spot | the spot's position in metres (give both or neither) |
+| `floor`      | for a spot | the floor's id or name, e.g. `first_floor` or `First Floor` |
+| `area`       | optional | the HA area's id or name, e.g. `living_room` or `Living Room`; used to check the Area sensor |
+| `duration_s` | recommended | how many seconds you will stand there, starting now |
+| `device`     | optional | only if you test several devices at once: the device's address or name |
+| `note`       | optional | anything, e.g. `phone in pocket` |
+
+If Position history is off, the action fails with "Position history is off"
+instead of silently doing nothing. A misspelt floor, area or device name is
+also reported as an error, so a wrong name can't spoil the results.
+
+### One button per spot
+
+The easiest way is a dashboard with one button per spot:
+
+1. Open a dashboard, tap the pencil (**Edit dashboard**), then **Add card**.
+2. Pick **Manual** (at the bottom of the list).
+3. Paste this, change the spots to yours, and tap **Save**:
+
+```yaml
+type: grid
+columns: 2
+square: false
+cards:
+  - type: button
+    name: Sofa
+    icon: mdi:sofa
+    tap_action:
+      action: perform-action
+      perform_action: bermuda.record_marker
+      data:
+        label: sofa
+        x: 3.2
+        y: 4.5
+        floor: first_floor
+        area: living_room
+        duration_s: 90
+  - type: button
+    name: Kitchen island
+    icon: mdi:countertop
+    tap_action:
+      action: perform-action
+      perform_action: bermuda.record_marker
+      data:
+        label: kitchen island
+        x: 9.0
+        y: 7.1
+        floor: first_floor
+        area: kitchen
+        duration_s: 90
+  - type: button
+    name: Walking
+    icon: mdi:walk
+    tap_action:
+      action: perform-action
+      perform_action: bermuda.record_marker
+      data:
+        label: walking
+```
+
+Copy a `- type: button` block for each of your spots.
+
+**Optional: a script that tells you when to move on.** Instead of calling
+the action straight from the button, a script can record the marker, wait,
+and then send a notification to your phone. Go to **Settings > Automations &
+scenes > Scripts > Create script**, open the three-dot menu, choose **Edit
+in YAML**, and paste:
+
+```yaml
+alias: "Marker: sofa"
+icon: mdi:sofa
+sequence:
+  - action: bermuda.record_marker
+    data:
+      label: sofa
+      x: 3.2
+      y: 4.5
+      floor: first_floor
+      area: living_room
+      duration_s: 90
+  - delay:
+      seconds: 90
+  # Change this to your phone's notify action (Developer tools > Actions lists them).
+  - action: notify.mobile_app_my_phone
+    data:
+      message: "Sofa done, move to the next spot"
+mode: single
+```
+
+Then point the button at the script:
+
+```yaml
+type: button
+name: Sofa
+icon: mdi:sofa
+tap_action:
+  action: perform-action
+  perform_action: script.marker_sofa
+```
+
+(`script.marker_sofa` is the script's entity id; check it on the script's
+settings page.)
+
+### Between spots and at the end
+
+Between spots you can tap the **Walking** button (a marker with just a
+label, no position or area). That tells the script "I was moving here,
+don't score this".
+
+A marker without a `duration_s` lasts until you record the next one, but
 **never longer than 5 minutes** (so one forgotten marker can't count hours
 of you being elsewhere). Two habits keep the results clean:
 
-- give every spot a `duration`; or
-- when you finish the last spot, record one more `label: walking` (or
-  `label: done`) marker with no position.
-
-**Tip:** make a Home Assistant script for each spot (one tap each in the app),
-so you don't have to type numbers while walking around.
+- give every spot a `duration_s`; or
+- when you finish the last spot, tap **Walking** once more.
 
 If Bermuda tracks several test devices, either carry them all and leave
 `device` out, or do one device at a time and set `device` on each marker.

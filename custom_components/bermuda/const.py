@@ -226,6 +226,31 @@ TRILAT_DEADBAND_M: Final = 0.5  # m. Minimum move for the position entity to pub
 TRILAT_STALE_AFTER: Final = float(DISTANCE_TIMEOUT)  # s without a fresh solve before status is "stale"
 TRILAT_STEP_WARN: Final = 0.05  # s. Warn if one cycle's position step takes longer than this
 
+# Position history (opt-in, off by default). See history.py and docs/trilateration-walkthrough.md.
+CONF_HISTORY_BACKEND = "history_backend"
+HISTORY_BACKEND_OFF: Final = "off"
+HISTORY_BACKEND_SQLITE: Final = "sqlite"
+HISTORY_BACKEND_INFLUXDB: Final = "influxdb"
+HISTORY_BACKENDS: Final = (HISTORY_BACKEND_OFF, HISTORY_BACKEND_SQLITE, HISTORY_BACKEND_INFLUXDB)
+DEFAULT_HISTORY_BACKEND = HISTORY_BACKEND_OFF
+DOCS[CONF_HISTORY_BACKEND] = "Where to record estimated positions and raw ranges: off, an SQLite file or InfluxDB."
+# Device addresses to record. Empty (the default) records no device: with hundreds of
+# devices, recording everything would reach the size cap within days.
+CONF_HISTORY_DEVICES = "history_devices"
+DOCS[CONF_HISTORY_DEVICES] = "Devices whose positions are recorded to the position history."
+CONF_HISTORY_RETENTION_DAYS, DEFAULT_HISTORY_RETENTION_DAYS = "history_retention_days", 7
+DOCS[CONF_HISTORY_RETENTION_DAYS] = "SQLite history: samples older than this many days are deleted."
+CONF_HISTORY_MAX_SIZE_MB, DEFAULT_HISTORY_MAX_SIZE_MB = "history_max_size_mb", 1024
+DOCS[CONF_HISTORY_MAX_SIZE_MB] = "SQLite history: the oldest samples are deleted once the file reaches this size."
+CONF_HISTORY_INFLUX_URL = "history_influx_url"
+CONF_HISTORY_INFLUX_ORG = "history_influx_org"
+CONF_HISTORY_INFLUX_BUCKET = "history_influx_bucket"
+CONF_HISTORY_INFLUX_TOKEN = "history_influx_token"  # noqa: S105 - the option's name, not a secret
+CONF_HISTORY_INFLUX_VERIFY_SSL, DEFAULT_HISTORY_INFLUX_VERIFY_SSL = "history_influx_verify_ssl", True
+DOCS[CONF_HISTORY_INFLUX_URL] = "InfluxDB (v2 write API) base URL, eg http://influxdb.local:8086."
+# Option keys whose values must never be logged or dumped.
+HISTORY_SECRET_KEYS: Final = (CONF_HISTORY_INFLUX_TOKEN,)
+
 # Defaults
 DEFAULT_NAME = DOMAIN
 
