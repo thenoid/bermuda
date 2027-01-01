@@ -381,6 +381,13 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self._trilat_anchors: dict[str, positioning.Anchor] = {}
         self._trilat_state: dict[str, positioning.TrilatState] = {}
         self.trilat_last_step_duration: float | None = None  # seconds
+        # Only devices whose position is used are solved (see _refresh_positions):
+        # how many enabled Position, Position area and map tracker entities each
+        # device has (they register themselves when added to HA and unregister when
+        # removed or disabled), plus the position history devices while the recorder
+        # runs. _positions_wanted is rebuilt on those changes, never per cycle.
+        self._position_consumers: dict[str, int] = {}
+        self._positions_wanted: frozenset[str] = frozenset()
         # Room shapes (CONF_ROOM_POLYGONS) by floor, for the Position area sensor, and
         # each tracked device's room hysteresis. Shapes of deleted areas are left out, and
         # a shape without its own floor takes its area's. Options changes reload the entry.
@@ -1556,24 +1563,65 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             )
         self._record_history_layout()
 
+    @callback
+    def async_add_position_consumer(self, address: str) -> Callable[[], None]:
+        """
+        Count an enabled entity that shows ``address``'s position, so the device is solved.
+
+        Called by the Position, Position area and map tracker entities when they
+        are added to Home Assistant (a disabled entity is never added). Returns
+        the callback that uncounts it, for the entity's removal.
+        """
+        self._position_consumers[address] = self._position_consumers.get(address, 0) + 1
+        self._update_positions_wanted()
+        removed = False
+
+        @callback
+        def remove() -> None:
+            nonlocal removed
+            if removed:
+                return
+            removed = True
+            count = self._position_consumers.get(address, 0) - 1
+            if count > 0:
+                self._position_consumers[address] = count
+            else:
+                self._position_consumers.pop(address, None)
+            self._update_positions_wanted()
+
+        return remove
+
+    def _update_positions_wanted(self) -> None:
+        """Rebuild the set of devices to solve: those with a position entity, and history's while it records."""
+        wanted = set(self._position_consumers)
+        if self.history_recorder is not None:
+            wanted.update(self._history_devices)
+        self._positions_wanted = frozenset(wanted)
+
     def _refresh_positions(self, nowstamp: float) -> None:
         """
-        Estimate x/y for tracked devices from their ranges to placed scanners.
+        Estimate x/y for the tracked devices whose position is used, from their ranges to placed scanners.
 
-        Runs after area selection, whenever trilateration is enabled. A device
-        is solved only if at least one scanner is placed and it has an advert
-        newer than at its last solve; otherwise its previous fix ages, and after
-        TRILAT_STALE_AFTER seconds its status becomes "stale" (so fixes also go
-        stale when every placed scanner disappears). A device that stops being
-        tracked has its position cleared. The step is timed, with a
+        Runs after area selection, whenever trilateration is enabled. Only a
+        tracked (create_sensor) device in ``_positions_wanted`` is solved: one
+        with an enabled Position, Position area or map tracker entity, or
+        chosen for the position history while it records. The Position sensors
+        and map trackers are disabled by default, so turning trilateration on
+        costs nothing until one is enabled. A device is solved only if at least
+        one scanner is placed and it has an advert newer than at its last
+        solve; otherwise its previous fix ages, and after TRILAT_STALE_AFTER
+        seconds its status becomes "stale" (so fixes also go stale when every
+        placed scanner disappears). A device that stops being tracked or
+        wanted has its position cleared. The step is timed, with a
         (rate-limited) warning if it overruns TRILAT_STEP_WARN.
         """
         started = time.perf_counter()
         anchors = self._trilat_anchors
         state_by_device = self._trilat_state
         solved = tracked = 0
-        for address, device in self.devices.items():
-            if not device.create_sensor:
+        for address in self._positions_wanted:
+            device = self.devices.get(address)
+            if device is None or not device.create_sensor:
                 continue
             tracked += 1
             state = state_by_device.get(address)
@@ -1588,11 +1636,11 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             ):
                 device.position_status = positioning.STATUS_STALE
         if len(state_by_device) > tracked:
-            # Forget devices that were pruned, and clear those no longer tracked, so
-            # status_histogram and dump_devices do not show a frozen fix.
+            # Forget devices that were pruned, and clear those no longer tracked or
+            # wanted, so status_histogram and dump_devices do not show a frozen fix.
             for address in list(state_by_device):
                 device = self.devices.get(address)
-                if device is None or not device.create_sensor:
+                if device is None or not device.create_sensor or address not in self._positions_wanted:
                     del state_by_device[address]
                     if device is not None:
                         positioning.clear_fix(device)
@@ -1609,11 +1657,12 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
     def _refresh_position_areas(self, nowstamp: float) -> None:
         """
-        Place each tracked device's published fix in a drawn room (the Position area sensor).
+        Place each solved device's published fix in a drawn room (the Position area sensor).
 
-        Runs after _refresh_positions when room shapes are saved. Reads the
-        position only and never changes the device's Area or Floor. Devices that
-        are pruned or no longer tracked lose their room state. Its time is added
+        Runs after _refresh_positions when room shapes are saved, for the same
+        devices (``_positions_wanted``). Reads the position only and never
+        changes the device's Area or Floor. Devices that are pruned, or no
+        longer tracked or wanted, lose their room state. Its time is added
         to trilat_last_step_duration, and the (rate-limited) TRILAT_STEP_WARN
         warning covers the two steps together.
         """
@@ -1621,8 +1670,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         placed = 0
         state_by_device = self._room_state
         tracked = 0
-        for address, device in self.devices.items():
-            if not device.create_sensor:
+        for address in self._positions_wanted:
+            device = self.devices.get(address)
+            if device is None or not device.create_sensor:
                 continue
             tracked += 1
             state = state_by_device.get(address)
@@ -1634,7 +1684,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         if len(state_by_device) > tracked:
             for address in list(state_by_device):
                 device = self.devices.get(address)
-                if device is None or not device.create_sensor:
+                if device is None or not device.create_sensor or address not in self._positions_wanted:
                     del state_by_device[address]
                     if device is not None:
                         positioning.clear_position_area(device)
@@ -1707,6 +1757,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             # The backend has logged why.
             return False
         self.history_recorder = recorder
+        self._update_positions_wanted()  # the history devices are solved now
         self._history_idle_since = None
         self._history_idle_warned = False
         self._history_unsub_stop = self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self._async_history_on_stop)
@@ -1724,6 +1775,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             self._history_unsub_stop()
             self._history_unsub_stop = None
         recorder, self.history_recorder = self.history_recorder, None
+        self._update_positions_wanted()
         if recorder is not None:
             await recorder.async_stop()
 

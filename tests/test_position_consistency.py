@@ -113,7 +113,11 @@ async def test_one_stale_rule_for_every_entity_and_the_coordinator(hass: HomeAss
     assert positioning.fix_is_stale(device.position_stamp, clock.now) is not expected
     # The coordinator marks the same fix stale at the same moment.
     coordinator = SimpleNamespace(
-        devices={DEVICE_ADDRESS: device}, _trilat_anchors={}, _trilat_state={}, trilat_last_step_duration=None
+        devices={DEVICE_ADDRESS: device},
+        _trilat_anchors={},
+        _trilat_state={},
+        trilat_last_step_duration=None,
+        _positions_wanted=frozenset({DEVICE_ADDRESS}),
     )
     BermudaDataUpdateCoordinator._refresh_positions(coordinator, clock.now)
     assert (device.position_status == positioning.STATUS_STALE) is not expected

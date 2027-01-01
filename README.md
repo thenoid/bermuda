@@ -195,6 +195,12 @@ While trilateration is enabled, each tracked device gets a **Position**
 sensor (for example `sensor.my_phone_position`), **disabled by default**.
 Enable it on the devices you want on a floorplan.
 
+Bermuda only works out positions for devices that use them: those with an
+enabled Position sensor, Position area sensor or map position tracker, and
+those chosen for the [position history](#position-history) while it is on.
+So turning trilateration on costs nothing for the devices you leave alone,
+and their positions are not in `bermuda.dump_devices` either.
+
 - The **state** is the estimated accuracy in metres (to the nearest 0.5 m), or
   `unknown` when there is no usable position.
 - The **attributes** are:

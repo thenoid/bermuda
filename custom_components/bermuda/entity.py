@@ -236,6 +236,17 @@ class BermudaViewEntity[ViewT: ShownView](BermudaEntity):
         self._published_view: ViewT | None = None
         self._published_view_stamp: float = 0.0
 
+    async def async_added_to_hass(self) -> None:
+        """
+        Tell the coordinator this device's position is used, for as long as the entity exists.
+
+        Only devices with such an entity (or chosen for the position history)
+        are solved. A disabled entity is never added, and disabling one removes
+        it, so this follows the entity registry without reading it every cycle.
+        """
+        await super().async_added_to_hass()
+        self.async_on_remove(self.coordinator.async_add_position_consumer(self.address))
+
     def _build_view(self, nowstamp: float) -> ViewT:
         """The view of the device now (``nowstamp`` is monotonic, as the device's stamps)."""
         raise NotImplementedError

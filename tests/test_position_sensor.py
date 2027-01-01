@@ -78,6 +78,7 @@ def _coordinator(hass, devices, options=None):
         scanner_list=set(),
         get_scanners=[],
         sensor_created=lambda address: None,
+        async_add_position_consumer=lambda address: lambda: None,  # no solving here
     )
 
 

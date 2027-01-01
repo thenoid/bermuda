@@ -235,7 +235,14 @@ def test_room_layout_marks_rooms_with_scanners():
 
 
 def _stand_in_coordinator(devices):
-    return SimpleNamespace(devices=devices, _rooms=_rooms(), _room_state={}, trilat_last_step_duration=None)
+    # Every device's position is wanted (as if each had an enabled Position entity).
+    return SimpleNamespace(
+        devices=devices,
+        _rooms=_rooms(),
+        _room_state={},
+        trilat_last_step_duration=None,
+        _positions_wanted=frozenset(devices),
+    )
 
 
 def test_refresh_position_areas_places_tracked_devices_and_never_touches_area():
@@ -338,6 +345,26 @@ def test_refresh_position_areas_forgets_untracked_and_pruned_devices():
     assert device.position_area_confidence is None
 
 
+def test_refresh_position_areas_skips_and_forgets_devices_whose_position_is_not_wanted():
+    device = BermudaDevice(DEVICE_ADDRESS, MagicMock())
+    device.create_sensor = True
+    for key, value in _fix().items():
+        setattr(device, key, value)
+    coordinator = _stand_in_coordinator({DEVICE_ADDRESS: device})
+    coordinator._positions_wanted = frozenset()
+    BermudaDataUpdateCoordinator._refresh_position_areas(coordinator, T0)
+    assert device.position_area_id is None
+    assert coordinator._room_state == {}
+
+    coordinator._positions_wanted = frozenset({DEVICE_ADDRESS})
+    BermudaDataUpdateCoordinator._refresh_position_areas(coordinator, T0)
+    assert device.position_area_id == "kitchen"
+    coordinator._positions_wanted = frozenset()  # its Position area sensor was disabled
+    BermudaDataUpdateCoordinator._refresh_position_areas(coordinator, T0 + 1)
+    assert coordinator._room_state == {}
+    assert device.position_area_id is None
+
+
 def test_clear_fix_clears_the_position_area():
     device = _device(position_area_id="kitchen", position_area_confidence=0.9)
     positioning.clear_fix(device)
@@ -377,6 +404,7 @@ def _coordinator(hass, devices, options=None):
         scanner_list=set(),
         get_scanners=[],
         sensor_created=lambda address: None,
+        async_add_position_consumer=lambda address: lambda: None,  # no solving here
     )
 
 
