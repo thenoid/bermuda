@@ -1,0 +1,308 @@
+# Experimental, opt-in trilateration: an estimated x/y position per device
+
+> Draft upstream PR description. The work is on one branch but is meant to be
+> split into smaller PRs; the suggested order is at the end.
+
+## Summary
+
+This adds an **experimental, opt-in** estimated position for each tracked
+device. The user enters each scanner's x/y position in metres, and Bermuda
+computes a rough x/y from the device's distances to the placed scanners on its
+floor. The position is published as a disabled-by-default **Position** sensor
+(state = accuracy in metres; `x`, `y`, `floor_id`, `floor_name`, `anchors`,
+`method`, `status` as attributes), for floorplan cards.
+
+Optional extras, each off by default and each built on the position:
+
+- **Floor vote**: choose the floor from how well each floor's *group* of
+  scanners hears the device, instead of the single nearest scanner.
+- **Calibration helper**: actions that fit the attenuation and per-scanner RSSI
+  offsets from RSSI captured at measured spots.
+- **Room shapes**: per-area outlines, and a separate **Position area** sensor
+  that can name rooms without a scanner.
+- **Map position tracker**: a separate latitude/longitude `device_tracker` for
+  HA's map, leaving the existing tracker untouched (#761).
+- **Position history**: an SQLite file or InfluxDB, with a `record_marker`
+  action and an offline evaluation script for measuring accuracy.
+
+Two smaller changes affect every user (see [Behaviour changes](#behaviour-changes-for-existing-users)):
+per-scanner RSSI offsets now follow a scanner whose address changes, and the
+Calibration 2 save no longer drops offsets of offline scanners.
+
+## Why
+
+Users ask for "where in the room", and for a dot on a floorplan. Bermuda
+already computes a distance from each scanner to each device, and the
+original `trilateration.py` prototype on the old `agittins-trilat` branch
+(scikit-learn/scipy, run as a script) showed the idea. This is a
+dependency-free implementation that fits the existing update loop, and it is
+honest about accuracy: it is a rough dot, not better room tracking.
+
+Expected accuracy (simulations, to be confirmed by field data): about 2-2.5 m
+median and about 5 m at the 90th percentile with 4 scanners on a floor, after
+calibration, with a static bias of about 1.8 m that averaging does not remove.
+In rooms that have a scanner, the room from the position is about as often
+right as the existing nearest-scanner Area. The real gain is rooms with no
+scanner, through room shapes.
+
+## Opt-in, default off, and no change for existing users
+
+- Every new option defaults to off or empty: `trilat_enabled` False,
+  `scanner_positions` {}, `room_polygons` {}, `floor_vote` False,
+  `history_backend` "off", `history_devices` [], `geo_enabled` False.
+- With trilateration off, the position step does not run, no Position,
+  Position area or Map position entities are created, and entities created
+  earlier are removed from the registry when the option is turned off again.
+- The area race was extracted into `area_selection.py` as a pure refactor,
+  pinned first by characterization tests
+  (`tests/test_area_selection.py`), before the floor vote was added behind its
+  option. With `floor_vote` off the race is the same code path as before.
+- The existing device tracker (a `BaseScannerEntity`, see #761) is unchanged
+  and still has no coordinates; the map output is a separate entity.
+- The HA recorder never stores coordinates: `x`, `y` and `anchors` (Position
+  sensor) and `latitude`, `longitude` and `gps_accuracy` (Map position) are
+  `_unrecorded_attributes`. The Position sensor has no `state_class`.
+
+## No new dependencies
+
+`manifest.json` `requirements` stays `[]`. Everything is stdlib (`math`,
+`sqlite3`, `dataclasses`, ...). InfluxDB is written with line protocol over
+HA's shared aiohttp session; there is no client library. numpy is not used,
+so nothing heavy is imported on the event loop.
+
+## Architecture
+
+Pure modules (no Home Assistant imports, importable by the offline script):
+
+- `trilateration.py`: the solver. A 1/d²-weighted centroid is the default. A
+  log-domain Levenberg-Marquardt refinement (Marquardt damping, Huber loss,
+  restarts on the circle of the shortest range) is tried with 4 or more
+  well-spread anchors and kept only at a true minimum that is no worse than
+  the centroid and inside the anchors' bounding box + 2 m. Also the display
+  EMA. Statuses: `ok`, `collinear`, `insufficient_anchors`, `not_converged`.
+- `scanner_identity.py`: resolves address-keyed per-scanner settings onto the
+  current scanners: exact address, then the stored `unique_id`, then any
+  stored identity against the scanner's address, `unique_id`, BLE or WiFi MAC.
+  Merges edits without dropping offline scanners.
+- `calibration.py`: robust fit of the global attenuation and per-scanner RSSI
+  offsets (with shrinkage for scanners heard at few spots, and leave-one-out
+  cross-validation of the resulting position error).
+- `rooms.py`: polygon parsing and validation, and the room classifier: the
+  share of the fix's accuracy circle inside each room, with a 0.3 m edge
+  tolerance and hysteresis (switch at once on a clear margin, or after 3
+  consecutive fixes).
+- `geo.py`: local metres to latitude/longitude on a tangent plane (anchor,
+  rotation, y-down, scale).
+
+Home Assistant side:
+
+- `positioning.py`: glue between Bermuda devices and the solver. Builds the
+  anchors from `scanner_positions` via `scanner_identity`, collects one range
+  per placed scanner (freshest advert within 6 s, the same max_radius filter
+  as the area race, a rotation guard for fresh MACs, down-weighting of
+  USB/BlueZ scanners), gates to the floor of the device's Area, solves,
+  smooths and writes plain values onto the device. Also the Position area
+  update.
+- `area_selection.py`: the area race, moved out of `coordinator.py`, plus the
+  floor vote.
+- `coordinator.py`: a position step after area selection, only when
+  `trilat_enabled`; a 50 ms step-time warning; the new options in the
+  defaults and the options whitelist; `record_marker`; history start/stop;
+  masking of location options and `position_*` fields in redacted dumps;
+  RSSI offsets resolved onto scanner devices when the scanner list changes.
+- `sensor.py`: `BermudaSensorPosition` and `BermudaSensorPositionArea`, with
+  their own Euclidean-deadband rate limit (the existing `_cached_ratelimit`
+  is biased for signed coordinates). Also a fix for the per-scanner distance
+  sensors' attributes.
+- `device_tracker.py`: `BermudaGeoTracker` (the Map position tracker).
+- `history.py`, `history_influx.py`, `history_wiring.py`: a backend-agnostic
+  recorder that buffers on the event loop and flushes in batches (every 5 s)
+  through the executor (SQLite) or async HTTP (InfluxDB), with retention, a
+  size cap, marker queueing and a bounded shutdown flush.
+- `calibration_capture.py`: the calibration actions and their persistent
+  store (an HA `Store`, removed with the config entry).
+- `config_flow.py`: the new options steps; the Calibration 2 save now merges.
+- `scripts/trilat_eval.py`: offline evaluation of a history file against the
+  markers, with `--replay` to re-solve with other settings.
+
+## What is added
+
+**Options menu entries** (Bermuda > Configure):
+
+| Menu entry | Options (defaults) |
+|---|---|
+| Global Options | `floor_vote` (False) |
+| Trilateration: scanner positions | `trilat_enabled` (False), `scanner_positions` ({}) |
+| Room shapes (Position area) | `room_polygons` ({}) |
+| Position history | `history_backend` ("off"), `history_devices` ([]), `history_retention_days` (7), `history_max_size_mb` (1024), `history_influx_url`, `history_influx_org`, `history_influx_bucket`, `history_influx_token`, `history_influx_verify_ssl` (True) |
+| Map output (latitude/longitude) | `geo_enabled` (False), `geo_latitude` / `geo_longitude` (None: HA's home location), `geo_rotation` (0), `geo_y_down` (True), `geo_scale` (1) |
+
+Plus `scanner_identities` ({}), written alongside `rssi_offsets`. All keys are
+in the coordinator's defaults and its options whitelist.
+
+**Entities** (all disabled by default, all per tracked device):
+
+- `sensor.<device>_position` (translation key `position`), created while
+  `trilat_enabled`.
+- `sensor.<device>_position_area` (`position_area`), created while
+  `trilat_enabled` and at least one room shape is saved.
+- `device_tracker.<device>_map_position` (`geo`), created while
+  `trilat_enabled` and `geo_enabled`.
+
+**Actions** (all admin-only; scripts and automations are unaffected):
+
+- `bermuda.record_marker`: a ground-truth marker in the position history.
+- `bermuda.calibration_capture`, `bermuda.calibration_status`,
+  `bermuda.calibration_solve` (`apply: true` saves), `bermuda.calibration_clear`.
+
+**Diagnostics** gain `trilateration` (counts only) and `position_history`
+(backend kind and counters, no URL, token or positions).
+
+**Docs**: a README "Position (trilateration)" section, `docs/calibration.md`
+and `docs/trilateration-walkthrough.md`. Only `translations/en.json` has the
+new strings; other languages fall back to English.
+
+## Behaviour changes for existing users
+
+These apply whether or not trilateration is enabled:
+
+- **RSSI offsets follow a scanner whose address changes.** Offsets are still
+  saved as `rssi_offsets` `{address: number}` (so a downgrade still reads
+  them), with each scanner's `unique_id` in the new `scanner_identities`
+  option. When no scanner has the saved address, the offset is matched by
+  `unique_id` and the scanner's BLE/WiFi MACs. An ESPHome proxy that switched
+  to reporting its BLE MAC in 2025.3 had its offset silently ignored; after
+  this change that old offset applies again, which changes its distances.
+  Bermuda logs this once at INFO per scanner, naming the stored address and
+  suggesting a re-save.
+- **Calibration 2 save merges** into the saved offsets instead of rebuilding
+  them from the scanners that are online: offline scanners keep their
+  offsets, a deleted or renamed row no longer raises `KeyError`, and a
+  non-numeric value is a form error instead of an exception.
+- **Per-scanner distance sensors** now return their `area_*` attributes. The
+  old `hasattr(advert, "source")` check was always false.
+- CI: test requirements are re-resolved against HA's
+  `package_constraints.txt` (upstream CI failed because a newer habluetooth
+  dropped a function the pytest fixtures patch), and the workflow can be run
+  by hand.
+
+## Migration and compatibility
+
+- No config entry migration. New keys are read with defaults, and older
+  Bermuda versions ignore them.
+- `scanner_positions` is `{address: {"x", "y", "unique_id"}}`, resolved with
+  the same fallback as the offsets, so positions also survive an address
+  change. Offline scanners keep their saved positions and offsets on every
+  save.
+- The calibration captures are stored in HA's `.storage` per config entry
+  and deleted when the entry is removed.
+- The SQLite history lives at `<config>/bermuda/position_history.sqlite`
+  (schema version 1); it is only created when the SQLite backend is chosen.
+
+## Testing
+
+- The suite grows from 78 to 784 tests, all passing with the CI flags
+  (`--timeout=9 -n auto`). New tests are deterministic (seeded where random)
+  and each finishes well under the timeout.
+- Characterization tests for the area race were written and passing before
+  `area_selection.py` was extracted, and pass unchanged after it, so the
+  extraction and the floor vote (off) are shown not to change which scanner
+  wins, the diagnostic text or the side effects.
+- The floor vote is tested on the motivating case (a device in a room whose
+  floor below has a scanner straight underneath it), on stairs flapping, and
+  through a real `BermudaDevice`.
+- Solver tests cover collinear layouts, too few anchors, saddles, LM falling
+  back to the centroid, and bad parameters never raising.
+- The options flow is walked through HA's flow manager. `tests/test_translations.py`
+  checks that every step, field, error, exception, entity translation key and
+  service has text in `en.json`, and that no `en.json` key is left for
+  something that does not exist.
+- The new options have tests that they reach `coordinator.options` (the
+  whitelist silently drops unknown keys).
+- History: SQLite batching, retention, the size cap, shutdown, bad data, the
+  InfluxDB check and chunked writes (against a fake server), marker queueing,
+  and the evaluation script on generated files.
+- Not yet done: the field walkthrough below on a real install.
+
+## Known limitations
+
+- Accuracy is a few metres, and a static bias remains for a device that is
+  not moving. Pitch it as a rough dot on a floorplan.
+- Floors with fewer than 3 placed scanners get no position
+  (`insufficient_anchors`). A line of scanners gives `collinear`, with an
+  inflated accuracy.
+- There is no z. Each floor is solved on its own, gated by the floor of the
+  device's Area, so a wrong Area near the stairs gives a wrong-floor position
+  (the floor vote is meant to reduce that).
+- The position never drives the Area or Floor sensors. Only the floor vote,
+  when enabled, changes them.
+- Calibration cannot separate a device's reference power from a common shift
+  of every scanner's offset. It fits the offsets, keeps the device's ref
+  power, and warns when all offsets moved by about the same amount.
+- Saving any option reloads the entry, which resets smoothing and the
+  solver's warm start.
+- Only one RSSI per device and scanner reaches Bermuda per cycle, so the
+  ranges are noisy; USB/BlueZ scanners get a synthetic timestamp and are
+  down-weighted.
+
+**Tuning constants that need field data** (in `const.py`, `trilateration.py`,
+`area_selection.py` and `rooms.py`; module constants, not options):
+
+| Constant | Value | Question for field data |
+|---|---|---|
+| `TRILAT_MAX_AD_AGE` | 6 s | Freshness window. Must stay above the ~3 s synthetic age of USB/BlueZ stamps. |
+| `TRILAT_MIN_ANCHORS` / `TRILAT_LSQ_MIN_ANCHORS` | 3 / 4 | When to publish, and when to try LM. |
+| `TRILAT_SIGMA0_DB` | 6 dB | Base RSSI noise in the LM weights. |
+| `TRILAT_EMA_ALPHA` / `TRILAT_DEADBAND_M` | 0.35 / 0.5 m | Display smoothing and publish threshold. |
+| `TRILAT_STALE_AFTER` | 30 s | When a fix reads as `stale`. |
+| Centroid vs LM default | centroid | Promote LM only if `--replay` shows it wins on field data. |
+| Range input | `rssi_distance` | vs the geometric mean of `hist_distance` (`--range hist`); both are recorded. |
+| `FLOOR_VOTE_TOP_K`, `_WEIGHTS`, `_MISSING_FACTOR`, `_MARGIN`, `_CYCLES` | 3, (3, 2, 1), 3×, 10 %, 3 | Floor vote scoring and hysteresis. |
+| `EDGE_TOLERANCE`, `SWITCH_MARGIN`, `SWITCH_FIXES` | 0.3 m, 0.15, 3 | Room classifier tolerance and hysteresis. |
+| `TRILAT_STEP_WARN` | 50 ms | Step-time warning on slower hosts. |
+
+## Field walkthrough checklist
+
+Before promoting anything out of "experimental", on at least one real install:
+
+- [ ] Place all scanners; check the options preview shows at least 3 placed
+      scanners on each floor to be tested.
+- [ ] Calibrate: capture about 5-10 spots per floor, run
+      `calibration_solve`, compare `current` with `proposed_cross_validated`,
+      and apply.
+- [ ] Turn on Position history (SQLite) for one or two test devices only.
+- [ ] Walk about 10 marked spots per floor with `record_marker` and a
+      `duration_s`: next to scanners, mid-room, rooms without a scanner, near
+      stairs and outside walls.
+- [ ] Run `scripts/trilat_eval.py --device ...` and `--replay`, and record the
+      overall median, p90, "in radius", "room ok" and "floor ok".
+- [ ] Compare `floor_vote` off against on for "floor ok", especially at spots
+      above a scanner on the floor below.
+- [ ] Compare `replay-centroid` with `replay-lsq`, and `--range hist` with the
+      default, to decide the defaults above.
+- [ ] With room shapes drawn, compare "pos room ok" with "room ok" for rooms
+      with and without a scanner.
+- [ ] Enable a Map position tracker and check rotation and y direction by
+      walking along the x axis.
+- [ ] Check the log for the 50 ms position-step warning and for INFO lines
+      about RSSI offsets matched by fallback.
+- [ ] Confirm the diagnostics download and `dump_devices` with `redact: true`
+      contain no coordinates, scanner positions, room shapes or map anchor.
+
+## Suggested PR split
+
+1. CI constraints fix; per-scanner distance sensor attributes fix.
+2. Characterization tests for the area race, then the `area_selection.py`
+   extraction (no behaviour change).
+3. `scanner_identity.py`, RSSI offsets following their scanner, and the
+   Calibration 2 merge-on-save fix.
+4. Solver, positioning, the trilateration options step and the Position
+   sensor.
+5. Floor vote.
+6. Position history (SQLite), `record_marker`, `scripts/trilat_eval.py` and
+   the walkthrough; then the InfluxDB backend.
+7. Calibration helper.
+8. Room shapes and the Position area sensor.
+9. Map position tracker.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
