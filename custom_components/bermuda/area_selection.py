@@ -42,8 +42,8 @@ The floor vote (``CONF_FLOOR_VOTE``, default off)
 -------------------------------------------------
 
 Without it the floor is a by-product of the single winning scanner, so one
-scanner straight through the floor (the Basement Theater's proxy 3 m below the
-First Floor Living Room) can beat the three Living Room proxies 4-6 m away
+scanner straight through the floor (a basement den's proxy 3 m below a
+ground-floor living room) can beat the three living room proxies 4-6 m away
 across the room. The floor vote (TRILATERATION_PLAN.md, section 0, decision 4)
 picks the floor first, from how well each floor's *group* of scanners hears the
 device, and then runs the unchanged race among that floor's scanners only.
@@ -68,8 +68,8 @@ runs exactly as without the option.
   ``FLOOR_VOTE_ROSTER_MAX_AGE`` (60) seconds, so an offline proxy does not count),
   and never fewer than the floor's scanners with an advert (with an area, fresh
   or not) for this device. Without a roster (direct calls, tests) only the
-  latter are counted. Counting from the adverts alone would let a 7-proxy
-  Basement heard only by its 2 Theater proxies pose as a 2-proxy floor.
+  latter are counted. Counting from the adverts alone would let a 6-proxy
+  basement heard only by its 2 den proxies pose as a 2-proxy floor.
 - Each floor with at least one heard scanner is scored from its best
   ``k = min(FLOOR_VOTE_TOP_K, known)`` distances, as a weighted mean with rank
   weights ``FLOOR_VOTE_WEIGHTS`` (nearest weighs most). Lower is better. Floors
@@ -86,25 +86,25 @@ same number of ranks: as many as the floor with fewer ranks has
 ``score_on(k)``). A floor's own ``score`` uses all its ``min(3, known)``
 ranks, and the 2nd and 3rd nearest of a big floor can only be farther than its
 nearest, so comparing a 3-rank score with a 2- or 1-rank one would favour small
-floors for being small: the 2-proxy Garages at 2.0 and 3.0 m (2.40) beat a
-First Floor heard at 1.5, 4 and 6 m (3.08) although the nearest proxy is on the
-First Floor. On 2 ranks that is 2.40 vs 2.50, inside the margin below.
+floors for being small: a 2-proxy garage at 2.0 and 3.0 m (2.40) would beat a
+first floor heard at 1.5, 4 and 6 m (3.08) although the nearest proxy is on the
+first floor. On 2 ranks that is 2.40 vs 2.50, inside the margin below.
 
-So a small floor is not penalised for scanners it does not have (the Garages
-are compared on 2 distances, a one-scanner shed on 1), and not favoured either.
+So a small floor is not penalised for scanners it does not have (the garage
+is compared on 2 distances, a one-scanner shed on 1), and not favoured either.
 Big floors are not favoured for being big: at most their best 3 count. A floor
 is only penalised for scanners it has that are *not* hearing the device, which
-is exactly the one-theater-proxy-through-the-floor case (a 7-proxy Basement
+is exactly the one-den-proxy-through-the-floor case (a 6-proxy basement
 heard by one proxy is padded on ranks 2 and 3, which a 3+ proxy floor compares
-it on). Weighting the nearest scanner most keeps sparse groups (Outside: 6
+it on). Weighting the nearest scanner most keeps sparse groups (outside: a few
 proxies around the house, a device in the yard is usually near only one or two)
 competitive with dense indoor floors.
 
 Floor A *beats* floor B when A scores more than ``FLOOR_VOTE_MARGIN`` (10%)
 below B on their common ranks (``beats``). Because the number of ranks depends
 on the pair, the scores are not one ladder and "beats" is not transitive: a
-1-scanner Shed can beat a 12-scanner First Floor on 1 rank, the 2-scanner
-Garages beat the Shed on 1 rank, and the First Floor beat the Garages on 2
+1-scanner shed can beat a 10-scanner first floor on 1 rank, a 2-scanner
+garage beats the shed on 1 rank, and the first floor beats the garage on 2
 ranks. Moving to whichever floor beats the current one would then go round
 that circle for ever on constant readings. So the vote compares each floor
 with one *reference* floor (``choose_floor``) and only moves to a floor that
@@ -119,7 +119,7 @@ The reference is the current floor, or, without one, the floor of the nearest
 heard scanner, which is what the plain race would follow. Starting from there
 and asking the group evidence to overturn it by a clear margin means the vote
 only departs from the plain race when several scanners agree, as in the
-theater case (First Floor 4.67 vs Basement 5.42, on 3 ranks: 14% better).
+den case (First Floor 4.67 vs Basement 5.42, on 3 ranks: 14% better).
 
 *Hysteresis* (``FLOOR_VOTE_MARGIN``, ``FLOOR_VOTE_CYCLES``). The *current* floor
 is the incumbent advert's floor. It is *beaten* in a refresh when there is a
@@ -128,7 +128,7 @@ best floor is found from the nearest floor as reference, and is the nearest
 floor itself if no unbeaten floor beats it). After ``FLOOR_VOTE_CYCLES`` (3)
 consecutive beaten refreshes (about 3 s at the usual 1.05 s update interval) the
 floor changes to that refresh's best floor. The streak counts beatings by *any*
-floor, so two floors taking turns at being best (the Garages and Outside at the
+floor, so two floors taking turns at being best (the garage and outside at the
 garage door) still unseat a floor they both clearly beat. A refresh that is not
 beaten resets the streak, so a device on the stairs whose scores wobble around
 each other stays put. While the current floor is held but nothing on it is
@@ -147,12 +147,12 @@ usual advantages (percentage and historical hysteresis).
 ``device.diag_floor_vote``. Its summary text is built only when it is read
 (``dump_devices`` shows it as text, and a recorded switch uses it), not on every
 refresh of every device. The summary reads eg
-``First Floor* 4.67 (3/12), Basement 5.33 (3/7); challenger Basement 1/3``:
+``First Floor* 4.67 (3/10), Basement 5.33 (3/6); challenger Basement 1/3``:
 the chosen floor (marked ``*``; a held current floor with nothing heard shows
 as ``Name* -``) and then the others in the order they compare with it (lowest
 ``score_ratio`` first), each with heard/known scanners, then any challenger's
 streak. A floor compared with the chosen one on fewer ranks than either has
-also shows both compared scores, eg ``Garages 2.40 (2/2) [top 2: 2.40 vs
+also shows both compared scores, eg ``Garage 2.40 (2/2) [top 2: 2.40 vs
 2.50]``. When a switch is recorded, the full summary is also kept in
 ``device.diag_area_switch_floors``, which the Area Switch Diagnostic sensor
 shows as its ``floor_vote`` attribute (it only changes on a switch, so it adds no
@@ -814,7 +814,7 @@ class FloorVote:
 
     def summary(self, limit: int | None = None) -> str:
         """
-        Summarise the vote, eg ``First Floor* 4.67 (3/12), Basement 5.33 (3/7); challenger Basement 1/3``.
+        Summarise the vote, eg ``First Floor* 4.67 (3/10), Basement 5.33 (3/6); challenger Basement 1/3``.
 
         The chosen floor comes first. A chosen floor with nothing heard (it can
         only be the current floor, held during the streak) is shown as
@@ -825,7 +825,7 @@ class FloorVote:
         not comparable across floors of different sizes). ``limit`` keeps that
         many floors, the chosen one included. A floor compared on fewer ranks
         than either floor shows gets the compared scores too, eg
-        ``Garages 2.40 (2/2) [top 2: 2.40 vs 2.50]``.
+        ``Garage 2.40 (2/2) [top 2: 2.40 vs 2.50]``.
         """
         scores = self.scores
         chosen = self.chosen

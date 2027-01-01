@@ -142,14 +142,14 @@ def test_field_formatting_and_points_without_fields():
 def test_sample_lines_position_and_ranges():
     sample = _sample(
         ranges=(("sc 01", 2.34567, 0.123), RangeObs("sc:02", 4.0, 1.0, 0.5, -70.04, 3.21)),
-        device_name="Rocky's Phone",
+        device_name="Alex's Phone",
         x=1.23456,
         accuracy=None,
     )
     position, first, second = sample_lines(sample)
     stamp = int(T0 * 1000)
     assert position == (
-        r"bermuda_position,device=aa:bb:cc:dd:ee:01,floor=ground,method=centroid,name=Rocky's\ Phone,status=ok"
+        r"bermuda_position,device=aa:bb:cc:dd:ee:01,floor=ground,method=centroid,name=Alex's\ Phone,status=ok"
         f' x=1.235,y=2.0,anchors=3i,area="living_room" {stamp}'
     )
     assert first == rf"bermuda_range,device=aa:bb:cc:dd:ee:01,scanner=sc\ 01 distance=2.346,age=0.12,weight=1.0 {stamp}"

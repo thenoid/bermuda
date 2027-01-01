@@ -392,7 +392,7 @@ async def test_record_marker_resolves_names_and_duration(hass: HomeAssistant):
     _entry, coordinator = await _setup(hass, {CONF_HISTORY_DEVICES: [TRACKED.upper()]})
     device = coordinator._get_or_create_device(TRACKED)
     device.create_sensor = True
-    device.name = "Rocky Phone"
+    device.name = "Alex Phone"
     backend = await _start_fake(hass, coordinator)
 
     with patch("custom_components.bermuda.coordinator.time.time", return_value=T0):
@@ -406,7 +406,7 @@ async def test_record_marker_resolves_names_and_duration(hass: HomeAssistant):
                 "floor": "First Floor",
                 "area": "living room",
                 "duration_s": 60,
-                "device": "rocky phone",
+                "device": "alex phone",
                 "note": "phone in pocket",
             },
             blocking=True,
@@ -667,7 +667,7 @@ async def test_unusable_backend_leaves_history_off(hass: HomeAssistant, tmp_path
 async def test_token_never_in_diagnostics_dump_or_logs(hass: HomeAssistant, aioclient_mock, caplog):
     aioclient_mock.post(INFLUX_WRITE, status=401)
     # Distinctive values, so a hit anywhere in the documents below means they leaked.
-    org, bucket = "rocky@example.org", "bucket-x7q"
+    org, bucket = "robin@example.org", "bucket-x7q"
     with caplog.at_level(logging.DEBUG):
         entry, coordinator = await _setup(
             hass, INFLUX_OPTIONS | {CONF_HISTORY_INFLUX_ORG: org, CONF_HISTORY_INFLUX_BUCKET: bucket}

@@ -693,8 +693,8 @@ async def test_update_cycle_ages_fixes_to_stale_without_placed_scanners(hass: Ho
 
 # --- floor vote and trilateration together ---------------------------------------------
 
-# The floor vote's motivating house (tests/test_floor_vote.py): a device in the First
-# Floor Living Room, with a Basement Theater proxy 3 m straight below it.
+# The floor vote's motivating house (tests/test_floor_vote.py): a device in a
+# first-floor living room, with a basement den proxy 3 m straight below it.
 # name: (floor, area, x, y, current distance to the device)
 HOUSE = {
     "living 1": ("first", "Living Room", 2.0, 2.0, 4.0),
@@ -703,8 +703,8 @@ HOUSE = {
     "kitchen": ("first", "Kitchen", 12.0, 4.0, 9.0),
     "dining": ("first", "Dining", 12.0, 10.0, 11.0),
     "office": ("first", "Office", 2.0, 14.0, 14.0),
-    "theater 1": ("basement", "Theater", 4.0, 3.0, 3.0),
-    "theater 2": ("basement", "Theater", 8.0, 3.0, 7.0),
+    "den 1": ("basement", "Den", 4.0, 3.0, 3.0),
+    "den 2": ("basement", "Den", 8.0, 3.0, 7.0),
     "gym": ("basement", "Gym", 12.0, 10.0, 9.5),
     "rec room": ("basement", "Rec Room", 2.0, 10.0, 10.0),
 }
@@ -747,7 +747,7 @@ async def _house(hass: HomeAssistant, options: dict):
 
 async def test_floor_vote_and_trilateration_together(hass: HomeAssistant):
     """
-    The living-room-above-theater case through a real update cycle with both options on.
+    The living-room-above-den case through a real update cycle with both options on.
 
     The floor vote puts the device in the Living Room, and the position floor gate
     follows the voted floor (via area_advert): only First Floor anchors are used.
@@ -770,13 +770,13 @@ async def test_floor_vote_and_trilateration_together(hass: HomeAssistant):
     assert 2.0 <= device.position_y <= 14.0
 
 
-async def test_without_the_floor_vote_the_position_follows_the_theater(hass: HomeAssistant):
-    """The contrast: the old race picks the Theater, and the position is solved from Basement anchors."""
+async def test_without_the_floor_vote_the_position_follows_the_den(hass: HomeAssistant):
+    """The contrast: the old race picks the Den, and the position is solved from Basement anchors."""
     coordinator, device, scanners, floors = await _house(hass, {CONF_MAX_RADIUS: 20.0, CONF_TRILAT_ENABLED: True})
     _run_real_cycle(coordinator)
 
-    assert device.area_name == "Theater"
-    assert device.area_advert.scanner_device is scanners["theater 1"]
+    assert device.area_name == "Den"
+    assert device.area_advert.scanner_device is scanners["den 1"]
     assert device.position_floor_id == floors["basement"].floor_id
     basement = {s.address for name, s in scanners.items() if HOUSE[name][0] == "basement"}
     assert {item[0] for item in device.position_ranges} == basement

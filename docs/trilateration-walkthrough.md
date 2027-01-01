@@ -51,7 +51,7 @@ The options and entities used here are described in the README's
    |-----------------|--------------|------|------|-------------------|
    | sofa            | first_floor  | 3.2  | 4.5  | living_room       |
    | kitchen island  | first_floor  | 9.0  | 7.1  | kitchen           |
-   | foyer           | first_floor  | 6.0  | 0.8  | front_foyer       |
+   | hallway         | first_floor  | 6.0  | 0.8  | hallway           |
 
    - **Floor** is the HA floor id (Settings > Areas, labels & zones > Floors).
    - **Area** is the HA area id where that spot is, e.g. `living_room`. It is
@@ -82,16 +82,16 @@ each scanner, to:
 
 **How big it gets.** Each device adds roughly:
 
-| The device...                  | 12 scanners in range | 36 scanners in range |
+| The device...                  | 10 scanners in range | 30 scanners in range |
 |--------------------------------|----------------------|----------------------|
 | sits still (one row per 30 s)  | about 2 MB per day   | about 6 MB per day   |
 | keeps moving (one row per 2 s) | about 30 MB per day  | about 90 MB per day  |
 
-A walk like the one below adds only a few MB. Left recording, a couple of
-devices can reach the 256 MB limit within a week, after which the oldest rows
-make room; raise the limit if you want to keep more. Recording **every**
-device is a different story: a few hundred devices can add several GB per
-day, so don't do that.
+A walk like the one below adds only a few MB. A couple of test devices for
+a week usually comes to tens of MB, since a phone sits still most of the day;
+if it grows past the size limit below, the oldest rows go first (raise the
+limit if you want to keep more). Recording **every** device is a different
+story: a few hundred devices can add several GB per day, so don't do that.
 
 The two limits from item 5 above (rows older than **7 days**, and the oldest
 rows once the file reaches **256 MB**) keep the file in check; your markers

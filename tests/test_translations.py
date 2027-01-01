@@ -1,11 +1,31 @@
 """
 translations/en.json covers what the code uses, and holds nothing for things that no longer exist.
 
-The options flow is walked through Home Assistant's own flow manager, so the
-step ids, form fields and description placeholders checked are the ones a
-user really sees. Error codes, exception and issue keys are read from the
-source (ast), entity translation keys from the entity classes, and services
-from what the integration registers and from services.yaml.
+Each check goes both ways (everything used has text, and every text is used):
+
+- Options and config flow steps: both flows are walked through Home
+  Assistant's own flow manager, so the step ids, form fields and description
+  placeholders checked are the ones a user really sees. Every shown step has a
+  title and a label for each field, every placeholder in its text is filled,
+  and ``en.json`` has no step, ``data`` or ``data_description`` entry the flow
+  never shows.
+- Flow errors and aborts, read from the source (ast): in config_flow.py,
+  ``errors[...] = ...`` and ``self._errors[...] = ...``, ``errors = {...}``
+  dict literals, ``errors={...}`` keyword arguments and
+  ``async_abort(reason=...)``, each counted for the config flow when inside
+  the ConfigFlow class and for the options flow otherwise, plus the
+  ``ERROR_*`` codes of rooms.py and history_influx.py (options flow).
+- ``translation_key=`` arguments (exceptions, repair issues and selector
+  option labels), read from the source.
+- Entity translation keys of the set-up platforms: the class attribute
+  ``_attr_translation_key`` and ``self._attr_translation_key = ...`` in the
+  class's methods (eg ``__init__``). A key needs a name unless the class sets
+  its own name.
+- Services: what the integration registers, services.yaml and en.json list
+  the same services and fields.
+
+A test at the end runs the source scanners on a small made-up module, so a
+form of key they are meant to find cannot silently stop being found.
 
 Keys that are already unused upstream (before trilateration) are listed in
 the ``UPSTREAM_*`` allow-lists below rather than removed, because the other
@@ -19,8 +39,10 @@ import importlib
 import inspect
 import json
 import re
+import textwrap
 from pathlib import Path
 
+from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import area_registry as ar
@@ -40,6 +62,12 @@ EN = json.loads((PACKAGE / "translations" / "en.json").read_text(encoding="utf-8
 UPSTREAM_OPTION_ERRORS = {"some_active", "no_scanners", "no_devices"}  # init shows these as literal text
 UPSTREAM_STEP_FIELDS = {("globalopts", "configured_devices")}  # the field moved to selectdevices
 UPSTREAM_ENTITY_KEYS = {("sensor", "distance"), ("sensor", "area")}  # these sensors set their own names
+# The config flow template's leftovers: the user step has no fields and sets no errors.
+UPSTREAM_CONFIG_FIELDS = {("user", "username"), ("user", "password")}
+UPSTREAM_CONFIG_ERRORS = {"auth"}
+# Calibration 1 passes a sentence where HA expects an error code (errors={"err_scanner_no_record": "..."}),
+# so there is no en.json key for it; the frontend shows a code it cannot translate as it is.
+UPSTREAM_LITERAL_ERRORS = {"The selected scanner hasn't (yet) seen this device."}
 PLACEHOLDER = re.compile(r"\{(\w+)\}")
 
 
@@ -154,25 +182,99 @@ def _translation_keys_in_code() -> dict[str, set[str]]:
     return sections
 
 
-def _option_error_codes_in_code() -> set[str]:
-    """Every error code the options flow can set: ``errors[...] = ...`` in config_flow, and the error modules' codes."""
-    codes = set()
-    package_constants = _package_constants()
-    for name, tree in _source_trees():
-        constants = package_constants | _string_constants(tree)
+def _is_errors_target(node: ast.AST) -> bool:
+    """``errors`` or ``self._errors`` (the name HA's flow templates use)."""
+    return (isinstance(node, ast.Name) and node.id == "errors") or (
+        isinstance(node, ast.Attribute) and node.attr in {"errors", "_errors"}
+    )
+
+
+def _flow_functions(tree: ast.Module):
+    """``(flow, function)`` for every function: "config" inside a ConfigFlow class, otherwise "options"."""
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            bases = {getattr(base, "attr", None) or getattr(base, "id", None) for base in node.bases}
+            flow = "config" if "ConfigFlow" in bases else "options"
+            for func in ast.walk(node):
+                if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    yield flow, func
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for func in ast.walk(node):
+                if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    yield "options", func
+
+
+def _flow_codes_in_code(trees=None) -> dict[str, dict[str, set[str]]]:
+    """
+    Every error code and abort reason each flow can show, by flow ("config", "options") and kind ("error", "abort").
+
+    Errors: ``errors[...] = ...`` (also ``self._errors``), ``errors = {...}``
+    and ``errors={...}`` in config_flow.py, plus the error modules' ``ERROR_*``
+    codes. Aborts: ``async_abort(reason=...)`` in config_flow.py.
+    """
+    trees = list(_source_trees() if trees is None else trees)
+    constants: dict[str, str] = {}
+    for _name, tree in trees:
+        constants |= _string_constants(tree)
+    codes = {flow: {"error": set(), "abort": set()} for flow in ("config", "options")}
+    for name, tree in trees:
         if name in {"rooms.py", "history_influx.py"}:
-            codes |= {value for key, value in _string_constants(tree).items() if key.startswith("ERROR_")}
+            codes["options"]["error"] |= {
+                value for key, value in _string_constants(tree).items() if key.startswith("ERROR_")
+            }
         if name != "config_flow.py":
             continue
-        for func in ast.walk(tree):
+        seen: set[int] = set()  # nested functions are walked twice
+        for flow, func in _flow_functions(tree):
+            for node in ast.walk(func):
+                if id(node) in seen:
+                    continue
+                seen.add(id(node))
+                values: list[ast.AST] = []
+                kind = "error"
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Subscript) and _is_errors_target(target.value):
+                            values.append(node.value)
+                        elif _is_errors_target(target) and isinstance(node.value, ast.Dict):
+                            values.extend(node.value.values)
+                elif isinstance(node, ast.Call):
+                    for keyword in node.keywords:
+                        if keyword.arg == "errors" and isinstance(keyword.value, ast.Dict):
+                            values.extend(keyword.value.values)
+                        elif keyword.arg == "reason" and getattr(node.func, "attr", None) == "async_abort":
+                            kind = "abort"
+                            values.append(keyword.value)
+                for value in values:
+                    codes[flow][kind] |= _resolve(value, tree, func, constants)
+    return codes
+
+
+def _instance_attr_strings(tree: ast.Module, attr: str, constants: dict[str, str] | None = None) -> dict[str, set[str]]:
+    """
+    By class name: the strings ``self._attr_<attr> = ...`` assigns in the class's methods (eg ``__init__``).
+
+    A class whose value cannot be resolved (eg an f-string) is listed with an empty set.
+    """
+    constants = (constants or {}) | _string_constants(tree)
+    found: dict[str, set[str]] = {}
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        for func in cls.body:
             if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             for node in ast.walk(func):
-                if isinstance(node, ast.Assign) and any(
-                    isinstance(t, ast.Subscript) and getattr(t.value, "id", None) == "errors" for t in node.targets
-                ):
-                    codes |= _resolve(node.value, tree, func, constants)
-    return codes
+                if not isinstance(node, ast.Assign):
+                    continue
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and target.attr == f"_attr_{attr}"
+                        and getattr(target.value, "id", None) == "self"
+                    ):
+                        found.setdefault(cls.name, set()).update(_resolve(node.value, tree, func, constants))
+    return found
 
 
 async def test_options_steps_fields_and_placeholders(hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry):
@@ -181,36 +283,70 @@ async def test_options_steps_fields_and_placeholders(hass: HomeAssistant, setup_
     steps = EN["options"]["step"]
     seen_fields: dict[str, set[str]] = {"init": set()}
     for form in [menu, *forms]:
-        step_id = form["step_id"]
-        assert step_id in steps, f"options step {step_id!r} has no text in en.json"
-        text = steps[step_id]
-        assert text.get("title"), f"options step {step_id!r} has no title"
-        is_form = form["type"] == FlowResultType.FORM
-        fields = {str(key) for key in form["data_schema"].schema} if is_form and form.get("data_schema") else set()
-        seen_fields.setdefault(step_id, set()).update(fields)
-        missing = fields - set(text.get("data", {}))
-        assert not missing, f"options step {step_id!r}: fields without a label: {sorted(missing)}"
-        wanted = set(PLACEHOLDER.findall(text.get("title", "") + text.get("description", "")))
-        given = set(form.get("description_placeholders") or {})
-        assert wanted <= given, f"options step {step_id!r}: placeholders not filled: {sorted(wanted - given)}"
+        _check_form("options", form, seen_fields)
     assert set(menu["menu_options"]) <= set(steps)
-    # No text for steps or fields that no longer exist.
-    assert set(steps) == set(seen_fields), "en.json has options steps the flow never shows"
+    _assert_no_orphan_steps("options", steps, seen_fields, UPSTREAM_STEP_FIELDS)
+
+
+def _check_form(flow: str, form: dict, seen_fields: dict[str, set[str]]) -> None:
+    """A shown step has a title, a label for each field and every placeholder filled; record its fields."""
+    steps = EN[flow]["step"]
+    step_id = form["step_id"]
+    assert step_id in steps, f"{flow} step {step_id!r} has no text in en.json"
+    text = steps[step_id]
+    assert text.get("title"), f"{flow} step {step_id!r} has no title"
+    is_form = form["type"] == FlowResultType.FORM  # a menu's data_schema is only next_step_id
+    fields = {str(key) for key in form["data_schema"].schema} if is_form and form.get("data_schema") else set()
+    seen_fields.setdefault(step_id, set()).update(fields)
+    missing = fields - set(text.get("data", {}))
+    assert not missing, f"{flow} step {step_id!r}: fields without a label: {sorted(missing)}"
+    wanted = set(PLACEHOLDER.findall(text.get("title", "") + text.get("description", "")))
+    given = set(form.get("description_placeholders") or {})
+    assert wanted <= given, f"{flow} step {step_id!r}: placeholders not filled: {sorted(wanted - given)}"
+
+
+def _assert_no_orphan_steps(flow: str, steps: dict, seen_fields: dict[str, set[str]], allowed: set) -> None:
+    """No text for steps or fields that no longer exist."""
+    assert set(steps) == set(seen_fields), f"en.json has {flow} steps the flow never shows"
     for step_id, text in steps.items():
         for part in ("data", "data_description"):
-            orphans = {f for f in text.get(part, {}) if (step_id, f) not in UPSTREAM_STEP_FIELDS}
+            orphans = {f for f in text.get(part, {}) if (step_id, f) not in allowed}
             orphans -= seen_fields[step_id]
-            assert not orphans, f"options step {step_id!r} {part} has text for unknown fields: {sorted(orphans)}"
-    assert set(EN["config"]["step"]) == {"user"}
+            assert not orphans, f"{flow} step {step_id!r} {part} has text for unknown fields: {sorted(orphans)}"
+
+
+async def test_config_flow_steps_errors_and_aborts(hass: HomeAssistant):
+    """The config flow both ways: its steps, fields, placeholders, errors and abort reasons."""
+    manager = hass.config_entries.flow
+    form = await manager.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+    assert form["type"] == FlowResultType.FORM, form
+    seen_fields: dict[str, set[str]] = {}
+    _check_form("config", form, seen_fields)
+    manager.async_abort(form["flow_id"])
+    _assert_no_orphan_steps("config", EN["config"]["step"], seen_fields, UPSTREAM_CONFIG_FIELDS)
+
+    codes = _flow_codes_in_code()
+    errors = set(EN["config"].get("error", {}))
+    assert codes["config"]["error"] - errors == set(), "config errors without text in en.json"
+    assert errors - codes["config"]["error"] - UPSTREAM_CONFIG_ERRORS == set(), "en.json config errors no code sets"
+    assert codes["config"]["abort"] == set(EN["config"].get("abort", {}))
+    assert codes["options"]["abort"] == set(EN["options"].get("abort", {}))
+
+    # And a real abort: a second Bermuda entry is refused with a translated reason.
+    MockConfigEntry(domain=DOMAIN).add_to_hass(hass)
+    aborted = await manager.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+    assert aborted["type"] == FlowResultType.ABORT
+    assert aborted["reason"] in EN["config"]["abort"]
 
 
 def test_options_errors_have_text_and_none_are_orphaned():
     """Every error code the options flow can show has text, and every error text is still used."""
-    codes = _option_error_codes_in_code()
+    codes = _flow_codes_in_code()["options"]["error"]
     # Codes that cannot be read from the source, because they are data: PolygonError.code, check.error.
     assert {"room_degenerate", "influx_rejected", "geo_anchor_incomplete", "room_floor_required"} <= codes
+    assert UPSTREAM_LITERAL_ERRORS <= codes, "the errors={...} literal in calibration1_global was not found"
     errors = set(EN["options"]["error"])
-    assert codes - errors == set(), "options errors without text in en.json"
+    assert codes - errors - UPSTREAM_LITERAL_ERRORS == set(), "options errors without text in en.json"
     assert errors - codes - UPSTREAM_OPTION_ERRORS == set(), "en.json options errors that no code sets"
     assert "{influx_message}" in EN["options"]["error"]["influx_rejected"]
 
@@ -235,18 +371,37 @@ def _class_attr(cls: type, name: str):
 def test_entity_translation_keys_have_names():
     """Each entity translation_key has a name, unless the class sets its own name; nothing else is listed."""
     used = set()
+    instance_keys: dict[str, set[str]] = {}
+    instance_names: dict[str, set[str]] = {}
+    constants = _package_constants()
+    for filename, tree in _source_trees():
+        module_name = f"custom_components.bermuda.{filename.removesuffix('.py')}"
+        for cls, keys in _instance_attr_strings(tree, "translation_key", constants).items():
+            assert keys, f"could not resolve self._attr_translation_key in {filename} {cls}"
+            instance_keys[f"{module_name}.{cls}"] = keys
+        for cls, names in _instance_attr_strings(tree, "name", constants).items():
+            instance_names[f"{module_name}.{cls}"] = names
+
+    def sets_own_name(cls: type) -> bool:
+        return any(
+            _class_attr(base, "name") is not None or f"{base.__module__}.{base.__name__}" in instance_names
+            for base in cls.__mro__
+            if base.__module__.startswith("custom_")
+        )
+
     for platform in map(str, PLATFORMS):  # the platforms the integration sets up
         module = importlib.import_module(f"custom_components.bermuda.{platform}")
         for _name, cls in inspect.getmembers(module, inspect.isclass):
-            key = _class_attr(cls, "translation_key")
-            if cls.__module__ != module.__name__ or key is None:
+            if cls.__module__ != module.__name__:
                 continue
-            if any(
-                _class_attr(base, "name") is not None for base in cls.__mro__ if base.__module__.startswith("custom_")
-            ):
-                continue  # an explicit _attr_name wins over the translation
-            used.add((platform, key))
-            assert EN["entity"].get(platform, {}).get(key, {}).get("name"), f"{platform}.{key} has no name"
+            keys = set(instance_keys.get(f"{cls.__module__}.{cls.__name__}", set()))
+            if (key := _class_attr(cls, "translation_key")) is not None:
+                keys.add(key)
+            if not keys or sets_own_name(cls):
+                continue  # no key, or an explicit name wins over the translation
+            for key in keys:
+                used.add((platform, key))
+                assert EN["entity"].get(platform, {}).get(key, {}).get("name"), f"{platform}.{key} has no name"
     assert {("sensor", "position"), ("sensor", "position_area"), ("device_tracker", "geo")} <= used
     listed = {(platform, key) for platform, keys in EN["entity"].items() for key in keys}
     assert listed - used - UPSTREAM_ENTITY_KEYS == set(), "en.json entity names that no entity uses"
@@ -264,3 +419,38 @@ async def test_services_match_services_yaml_and_en_json(hass: HomeAssistant, set
         assert fields == set(text.get("fields", {})), service
         for field in fields:
             assert text["fields"][field].get("name"), f"{service}.{field}"
+
+
+def test_the_source_scanners_find_every_form_they_look_for():
+    """The ast scanners above, run on a made-up module that uses each form once."""
+    tree = ast.parse(
+        textwrap.dedent(
+            """
+            MADE_UP_CODE = "from_a_constant"
+
+            class Flow(config_entries.ConfigFlow, domain="x"):
+                async def async_step_user(self, user_input=None):
+                    self._errors["base"] = "config_subscript"
+                    return self.async_abort(reason="config_abort")
+
+            class Options(OptionsFlowWithConfigEntry):
+                async def async_step_init(self, user_input=None):
+                    errors = {"base": "dict_assignment"}
+                    errors["field"] = MADE_UP_CODE
+                    if user_input:
+                        return self.async_abort(reason="options_abort")
+                    return self.async_show_form(step_id="init", errors={"other": "dict_keyword"})
+
+            class Sensor(BermudaEntity):
+                _attr_translation_key = "class_key"
+
+                def __init__(self, kind):
+                    self._attr_translation_key = "instance_key" if kind else "other_instance_key"
+            """
+        )
+    )
+    assert _flow_codes_in_code([("config_flow.py", tree)]) == {
+        "config": {"error": {"config_subscript"}, "abort": {"config_abort"}},
+        "options": {"error": {"dict_assignment", "from_a_constant", "dict_keyword"}, "abort": {"options_abort"}},
+    }
+    assert _instance_attr_strings(tree, "translation_key") == {"Sensor": {"instance_key", "other_instance_key"}}
