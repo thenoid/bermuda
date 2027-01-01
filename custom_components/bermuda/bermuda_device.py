@@ -30,6 +30,7 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import floor_registry as fr
 from homeassistant.util import slugify
 
+from .area_selection import FloorVote
 from .bermuda_advert import BermudaAdvert
 from .const import (
     _LOGGER,
@@ -149,8 +150,9 @@ class BermudaDevice:
         self.last_seen: float = 0  # stamp from most recent scanner spotting. monotonic_time_coarse
         self.diag_area_switch: str | None = None  # saves output of AreaTests
         # Floor vote (CONF_FLOOR_VOTE, see area_selection.py). Only used while the option is on.
-        self.diag_floor_vote: str | None = None  # latest per-floor scores, for dump_devices
-        self.diag_floor_vote_short: str | None = None  # the best few of those, for the diag text's floors line
+        # The latest vote (area_selection.FloorVote); its text is built only when read,
+        # and to_dict() dumps it as that text.
+        self.diag_floor_vote: FloorVote | None = None
         self.diag_area_switch_floors: str | None = None  # diag_floor_vote as of the last recorded switch
         self.floor_vote_challenger: str | None = None  # latest floor beating the current one, if any
         self.floor_vote_streak: int = 0  # consecutive cycles the current floor has been beaten
@@ -953,6 +955,9 @@ class BermudaDevice:
                 for advert in self.adverts.values():
                     advertout[f"{advert.device_address}__{advert.scanner_address}"] = advert.to_dict()
                 out[var] = advertout
+                continue
+            if isinstance(val, FloorVote):
+                out[var] = str(val)
                 continue
             if val is self.area_advert:
                 # A BermudaAdvert, which is not JSON-serialisable. It is already

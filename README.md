@@ -292,9 +292,13 @@ several scanners in the room the device is really in. **Floor vote
 (experimental)** in **Global Options** (off by default) changes that:
 
 - Bermuda first scores each floor by its nearest few heard scanners together
-  (the nearest 3, weighted towards the nearest).
-- It only changes floor when another floor scores clearly better (by 10 %)
-  for 3 updates in a row, so it does not flap on the stairs.
+  (the nearest 3, weighted towards the nearest). Two floors are compared on as
+  many scanners as the smaller one has, so a floor with only one or two
+  scanners (a garage, a shed) is neither penalised nor favoured for its size.
+- It starts from the floor of the nearest scanner (or the current floor) and
+  only moves to another floor when that floor scores clearly better (by 10 %),
+  and, once it has a floor, only after 3 updates in a row, so it does not flap
+  on the stairs.
 - It then picks the Area among that floor's scanners as usual.
 
 Unlike the rest of this section, the floor vote **does** change the Area and
