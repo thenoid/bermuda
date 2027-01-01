@@ -561,8 +561,12 @@ async def test_unusable_backend_leaves_history_off(hass: HomeAssistant, tmp_path
 
 async def test_token_never_in_diagnostics_dump_or_logs(hass: HomeAssistant, aioclient_mock, caplog):
     aioclient_mock.post(INFLUX_WRITE, status=401)
+    # Distinctive values, so a hit anywhere in the documents below means they leaked.
+    org, bucket = "rocky@example.org", "bucket-x7q"
     with caplog.at_level(logging.DEBUG):
-        entry, coordinator = await _setup(hass, INFLUX_OPTIONS)
+        entry, coordinator = await _setup(
+            hass, INFLUX_OPTIONS | {CONF_HISTORY_INFLUX_ORG: org, CONF_HISTORY_INFLUX_BUCKET: bucket}
+        )
         device = coordinator._get_or_create_device(TRACKED)
         device.create_sensor = True
         recorder = coordinator.history_recorder
@@ -578,10 +582,14 @@ async def test_token_never_in_diagnostics_dump_or_logs(hass: HomeAssistant, aioc
             text = json.dumps(dump, default=str)
             assert TOKEN not in text
             assert history_wiring.MASKED in text
+            # The server's address, organisation and bucket go only into an unredacted dump.
+            leaked = [value for value in ("influx.test", org, bucket) if value in text]
+            assert leaked == ([] if redact else ["influx.test", org, bucket])
     assert diagnostics["position_history"]["backend"] == "influxdb"
     assert diagnostics["position_history"]["running"] is False
-    assert TOKEN not in json.dumps(diagnostics, default=str)
-    assert INFLUX_URL not in json.dumps(diagnostics["position_history"])
+    # The whole diagnostics document, not just its position_history part.
+    text = json.dumps(diagnostics, default=str)
+    assert not [value for value in (TOKEN, INFLUX_URL, "influx.test", org, bucket) if value in text]
     assert "refused the token" in caplog.text
     assert TOKEN not in caplog.text
     # Masking works on copies: the live options keep the token.

@@ -276,6 +276,11 @@ DOCS[CONF_GEO_SCALE] = "Metres per unit of the scanner positions (1 when they ar
 # Option keys that locate the home or describe its layout (the map anchor is the home's
 # GPS position). Masked in redacted dumps and diagnostics: redact_data() leaves numbers alone.
 LOCATION_OPTION_KEYS: Final = (CONF_GEO_LATITUDE, CONF_GEO_LONGITUDE, CONF_SCANNER_POSITIONS, CONF_ROOM_POLYGONS)
+# The InfluxDB server's address, organisation (often an email address or a name) and bucket.
+# Not secrets, but masked in redacted dumps and diagnostics too: those get posted publicly.
+HISTORY_SERVER_KEYS: Final = (CONF_HISTORY_INFLUX_URL, CONF_HISTORY_INFLUX_ORG, CONF_HISTORY_INFLUX_BUCKET)
+# Every option key a redacted dump or the diagnostics masks (the secrets are masked always).
+REDACTED_OPTION_KEYS: Final = LOCATION_OPTION_KEYS + HISTORY_SERVER_KEYS
 
 # Defaults
 DEFAULT_NAME = DOMAIN
