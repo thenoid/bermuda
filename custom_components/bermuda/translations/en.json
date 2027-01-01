@@ -27,12 +27,14 @@
       "history_invalid_number": "Enter a number in the allowed range.",
       "history_invalid_backend": "Choose Off, SQLite file or InfluxDB.",
       "influx_invalid_url": "Enter the InfluxDB address as a full URL, for example `http://192.168.1.10:8086`.",
+      "influx_org_required": "Enter the InfluxDB organisation. InfluxDB 2.x needs it for every write; for InfluxDB 3 any value will do.",
       "influx_bucket_required": "Enter the InfluxDB bucket to write to.",
       "influx_token_required": "Enter an InfluxDB API token with write access to the bucket.",
       "influx_cannot_connect": "Could not reach InfluxDB at that URL. Check the address and port, and that InfluxDB is running. Nothing was saved.",
       "influx_invalid_auth": "InfluxDB refused the token. It needs write access to the bucket. Nothing was saved.",
       "influx_not_found": "InfluxDB does not know that organisation or bucket. Check both names. Nothing was saved.",
-      "influx_ssl": "The TLS/SSL check failed. Check the URL, or untick 'Verify SSL' for a self-signed certificate. Nothing was saved."
+      "influx_ssl": "The TLS/SSL check failed. Check the URL, or untick 'Verify SSL' for a self-signed certificate. Nothing was saved.",
+      "influx_rejected": "InfluxDB refused the check write ({influx_message}). Check the organisation and bucket. Nothing was saved."
     },
     "step": {
       "init": {
@@ -111,7 +113,7 @@
       },
       "position_history": {
         "title": "Position history",
-        "description": "Record the estimated positions of chosen devices, with the raw distance to each scanner, so you can check how accurate they are (see the marked-spot walkthrough in Bermuda's docs) or chart them. Home Assistant's own history never stores positions. Needs trilateration to be set up.\n\n- **SQLite file** writes to `{path}`. Old rows are deleted after the retention time, and the oldest rows once the file reaches its size limit.\n- **InfluxDB** writes to an InfluxDB 2.x or 3.x server. The settings are checked when you submit.\n\nNothing is recorded until you choose devices. Each device adds about 2-90 MB per day, so only choose the few you want to test. The InfluxDB token is {token_state}; leave the token field empty to keep it.",
+        "description": "Record the estimated positions of chosen devices, with the raw distance to each scanner, so you can check how accurate they are (see the marked-spot walkthrough in Bermuda's docs) or chart them. Home Assistant's own history never stores positions. Needs trilateration to be set up.\n\n- **SQLite file** writes to `{path}`. Old rows are deleted after the retention time, and the oldest rows once the file reaches its size limit.\n- **InfluxDB** writes to an InfluxDB 2.x or 3.x server. The settings are checked when you submit by writing one `bermuda_check` point.\n\nNothing is recorded until you choose devices. Each device adds about 2-90 MB per day, so only choose the few you want to test. The InfluxDB token is {token_state}; leave the token field empty to keep it. Choosing Off removes the saved token.",
         "data": {
           "history_backend": "Position history",
           "history_devices": "Devices to record",
@@ -121,6 +123,7 @@
           "history_influx_org": "InfluxDB organisation",
           "history_influx_bucket": "InfluxDB bucket",
           "history_influx_token": "InfluxDB API token",
+          "history_influx_clear_token": "Remove the saved token",
           "history_influx_verify_ssl": "Verify SSL certificate"
         },
         "data_description": {
@@ -128,10 +131,11 @@
           "history_devices": "Only these devices are recorded. Leave empty to record only markers.",
           "history_retention_days": "Rows older than this are deleted automatically. Markers are kept.",
           "history_max_size_mb": "When the file reaches this size, the oldest rows are deleted to make room.",
-          "history_influx_url": "For example `http://192.168.1.10:8086`.",
-          "history_influx_org": "The organisation name (or ID) in InfluxDB 2.x. InfluxDB 3 ignores it.",
+          "history_influx_url": "For example `http://192.168.1.10:8086`. Empty the field to clear it.",
+          "history_influx_org": "The organisation name (or ID) in InfluxDB 2.x, required. InfluxDB 3 ignores it, so any value will do.",
           "history_influx_bucket": "The bucket (database) to write to. It must already exist.",
           "history_influx_token": "An API token with write access to the bucket. It is never shown again; leave empty to keep the saved token.",
+          "history_influx_clear_token": "Tick to delete the saved token (it is also deleted when Position history is Off).",
           "history_influx_verify_ssl": "Untick only for an https server with a self-signed certificate."
         }
       }
@@ -175,7 +179,7 @@
     },
     "record_marker": {
       "name": "Record marker",
-      "description": "Writes a ground-truth marker into Bermuda's position history: 'I am standing at this spot now'. Used to measure how accurate the estimated positions are. Needs Position history to be on.",
+      "description": "Writes a ground-truth marker into Bermuda's position history: 'I am standing at this spot now'. Used to measure how accurate the estimated positions are. Needs Position history to be on, and an administrator (or an automation or script). If the history does not answer within a few seconds the marker is queued and written with the next flush; the response then says `queued`.",
       "fields": {
         "label": {
           "name": "Label",

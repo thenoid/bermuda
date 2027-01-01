@@ -28,6 +28,7 @@ from custom_components.bermuda.const import (
     CONF_HISTORY_BACKEND,
     CONF_HISTORY_DEVICES,
     CONF_HISTORY_INFLUX_BUCKET,
+    CONF_HISTORY_INFLUX_CLEAR_TOKEN,
     CONF_HISTORY_INFLUX_ORG,
     CONF_HISTORY_INFLUX_TOKEN,
     CONF_HISTORY_INFLUX_URL,
@@ -41,7 +42,8 @@ from custom_components.bermuda.const import (
 )
 from custom_components.bermuda.coordinator import BermudaDataUpdateCoordinator
 from custom_components.bermuda.diagnostics import async_get_config_entry_diagnostics
-from custom_components.bermuda.history import PositionHistoryRecorder, RangeObs, SqliteHistoryBackend
+from custom_components.bermuda.coordinator import HISTORY_IDLE_GRACE
+from custom_components.bermuda.history import HistoryDataError, PositionHistoryRecorder, RangeObs, SqliteHistoryBackend
 from custom_components.bermuda.history_influx import InfluxHistoryBackend
 
 from .const import MOCK_CONFIG
@@ -251,6 +253,78 @@ async def test_no_devices_chosen_records_nothing(hass: HomeAssistant, caplog):
     await coordinator.async_stop_history()
 
 
+def _idle_cycle(coordinator, nowstamp):
+    """One update cycle with the expensive steps stubbed out."""
+    with (
+        patch.object(coordinator, "_refresh_areas_by_min_distance"),
+        patch.object(coordinator, "_refresh_positions"),
+        patch.object(coordinator, "_refresh_trilat_anchors"),
+        patch("custom_components.bermuda.coordinator.monotonic_time_coarse", return_value=nowstamp),
+    ):
+        coordinator._async_update_data_internal()
+
+
+def _idle_warnings(caplog):
+    return [r for r in caplog.records if r.levelno == logging.WARNING and "no positions are recorded" in r.message]
+
+
+async def test_history_warns_once_when_trilateration_is_off(hass: HomeAssistant, caplog):
+    _entry, coordinator = await _setup(hass, {CONF_HISTORY_DEVICES: [TRACKED.upper()]})
+    coordinator._waitingfor_load_manufacturer_ids = False
+    coordinator._scanner_init_pending = False
+    await _start_fake(hass, coordinator)
+    with caplog.at_level(logging.WARNING):
+        for i in range(5):
+            _idle_cycle(coordinator, 1000.0 + i * 30)
+    (warning,) = _idle_warnings(caplog)
+    assert "trilateration is turned off" in warning.message
+    assert "1 devices" in warning.message
+    await coordinator.async_stop_history()
+
+
+async def test_history_warns_once_when_no_scanner_is_placed(hass: HomeAssistant, caplog):
+    _entry, coordinator = await _setup(hass, {CONF_TRILAT_ENABLED: True, CONF_HISTORY_DEVICES: [TRACKED.upper()]})
+    coordinator._waitingfor_load_manufacturer_ids = False
+    coordinator._scanner_init_pending = False
+    await _start_fake(hass, coordinator)
+    assert coordinator._trilat_anchors == {}
+    with caplog.at_level(logging.WARNING):
+        _idle_cycle(coordinator, 1000.0)
+        _idle_cycle(coordinator, 1000.0 + HISTORY_IDLE_GRACE / 2)
+        assert _idle_warnings(caplog) == [], "scanners may still be connecting after a restart"
+        for i in range(4):
+            _idle_cycle(coordinator, 1001.0 + HISTORY_IDLE_GRACE + i)
+    (warning,) = _idle_warnings(caplog)
+    assert "no scanner has a position" in warning.message
+    # Fixed (scanners placed): no warning; it comes back only if the problem does.
+    coordinator._trilat_anchors = {"aa:00:00:00:00:01": object()}
+    _idle_cycle(coordinator, 2000.0)
+    assert coordinator._history_idle_warned is False
+    await coordinator.async_stop_history()
+
+
+async def test_history_idle_warning_not_logged_without_devices_or_when_working(hass: HomeAssistant, caplog):
+    _entry, coordinator = await _setup(hass)
+    coordinator._waitingfor_load_manufacturer_ids = False
+    coordinator._scanner_init_pending = False
+    await _start_fake(hass, coordinator)  # no devices chosen: only markers, as the info log says
+    with caplog.at_level(logging.WARNING):
+        _idle_cycle(coordinator, 1000.0 + HISTORY_IDLE_GRACE * 2)
+    assert _idle_warnings(caplog) == []
+    await coordinator.async_stop_history()
+
+    # Devices chosen, trilateration on and scanners placed: all is well, nothing to warn about.
+    coordinator.options[CONF_TRILAT_ENABLED] = True
+    coordinator._history_devices = frozenset({TRACKED})
+    await _start_fake(hass, coordinator)
+    coordinator._trilat_anchors = {"aa:00:00:00:00:01": object()}
+    with caplog.at_level(logging.WARNING):
+        _idle_cycle(coordinator, 1000.0)
+        _idle_cycle(coordinator, 1000.0 + HISTORY_IDLE_GRACE * 2)
+    assert _idle_warnings(caplog) == []
+    await coordinator.async_stop_history()
+
+
 async def test_layout_recorded_at_start_and_when_anchors_change(hass: HomeAssistant):
     _entry, coordinator = await _setup(hass, {CONF_TRILAT_ENABLED: True, CONF_SCANNER_POSITIONS: POSITIONS})
     for address in CORNERS:
@@ -354,17 +428,38 @@ async def test_record_marker_validation(hass: HomeAssistant, data, key):
     await coordinator.async_stop_history()
 
 
-async def test_record_marker_when_not_saved_or_not_running(hass: HomeAssistant):
+async def test_record_marker_when_queued_refused_or_not_running(hass: HomeAssistant):
     _entry, coordinator = await _setup(hass)
     backend = await _start_fake(hass, coordinator)
 
+    # Saved at once.
+    response = await hass.services.async_call(
+        DOMAIN, "record_marker", {"label": "a"}, blocking=True, return_response=True
+    )
+    assert response["status"] == "saved"
+    assert "warning" not in response
+
+    # Not written now (eg InfluxDB down): queued for the next flush, and the caller is told.
+    backend.marker_fail_next = 1
+    response = await hass.services.async_call(
+        DOMAIN, "record_marker", {"label": "b"}, blocking=True, return_response=True
+    )
+    assert response["status"] == "queued"
+    assert "queued" in response["warning"]
+    assert coordinator.history_recorder.pending_markers == 1
+    await coordinator.history_recorder.async_flush()
+    assert [m.label for m in backend.markers] == ["a", "b"]
+
+    # Refused outright (bad data): an error, nothing queued.
     async def refuse(_marker):
-        return False
+        msg = "refused"
+        raise HistoryDataError(msg)
 
     backend.async_record_marker = refuse
     with pytest.raises(HomeAssistantError) as err:
-        await hass.services.async_call(DOMAIN, "record_marker", {"label": "a"}, blocking=True)
+        await hass.services.async_call(DOMAIN, "record_marker", {"label": "c"}, blocking=True)
     assert err.value.translation_key == "marker_not_saved"
+    assert coordinator.history_recorder.pending_markers == 0
 
     coordinator.options[CONF_HISTORY_BACKEND] = "sqlite"
     backend._available = False  # eg disabled after an error
@@ -602,21 +697,91 @@ async def test_options_step_influx_validation_error(hass: HomeAssistant, aioclie
     assert url_key.description["suggested_value"] == INFLUX_URL
 
 
+async def test_options_step_influx_400_shows_the_servers_message(hass: HomeAssistant, aioclient_mock):
+    async def answer(method, url, data):
+        body = '{"code":"invalid","message":"Please provide either orgID or org"}'
+        return AiohttpClientMockResponse(method, url, status=400, text=body)
+
+    aioclient_mock.post(INFLUX_WRITE, side_effect=answer)
+    flow = await _flow(hass, {})
+    user_input = _form_input(**{k: v for k, v in INFLUX_OPTIONS.items() if k != CONF_HISTORY_DEVICES})
+    result = await flow.async_step_position_history(user_input)
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {"base": "influx_rejected"}
+    assert result["description_placeholders"]["influx_message"] == "HTTP 400: Please provide either orgID or org"
+    assert flow.options.get(CONF_HISTORY_BACKEND) is None  # nothing saved
+
+
+def _saved_influx_options():
+    return {k: v for k, v in INFLUX_OPTIONS.items() if k != CONF_HISTORY_DEVICES}
+
+
+async def test_options_step_clearing_a_field_clears_the_saved_value(hass: HomeAssistant):
+    """An emptied text field is left out of the form's input: it must clear the saved value, not keep it."""
+    flow = await _flow(hass, _saved_influx_options())
+    result = await flow.async_step_position_history(_form_input(**{CONF_HISTORY_BACKEND: "sqlite"}))
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_HISTORY_INFLUX_URL] == ""
+    assert result["data"][CONF_HISTORY_INFLUX_ORG] == ""
+    assert result["data"][CONF_HISTORY_INFLUX_BUCKET] == ""
+    assert result["data"][CONF_HISTORY_INFLUX_TOKEN] == TOKEN, "the token is only removed on request or with Off"
+
+
+async def test_options_step_clear_saved_token(hass: HomeAssistant, aioclient_mock):
+    flow = await _flow(hass, _saved_influx_options() | {CONF_HISTORY_BACKEND: "sqlite"})
+    result = await flow.async_step_position_history()
+    schema = result["data_schema"].schema
+    clear_key = next(k for k in schema if k == CONF_HISTORY_INFLUX_CLEAR_TOKEN)
+    assert clear_key.default() is False
+    keep = _form_input(**{CONF_HISTORY_BACKEND: "sqlite"}) | {
+        k: INFLUX_OPTIONS[k] for k in (CONF_HISTORY_INFLUX_URL, CONF_HISTORY_INFLUX_ORG, CONF_HISTORY_INFLUX_BUCKET)
+    }
+    result = await flow.async_step_position_history(keep | {CONF_HISTORY_INFLUX_CLEAR_TOKEN: True})
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert CONF_HISTORY_INFLUX_TOKEN not in result["data"]
+    assert CONF_HISTORY_INFLUX_CLEAR_TOKEN not in result["data"], "a form field, never saved"
+    assert result["data"][CONF_HISTORY_INFLUX_URL] == INFLUX_URL
+
+    # With InfluxDB chosen, clearing the token without typing a new one is a form error.
+    flow = await _flow(hass, _saved_influx_options())
+    influx = _form_input(**_saved_influx_options())
+    del influx[CONF_HISTORY_INFLUX_TOKEN]
+    result = await flow.async_step_position_history(influx | {CONF_HISTORY_INFLUX_CLEAR_TOKEN: True})
+    assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: "influx_token_required"}
+    assert aioclient_mock.call_count == 0
+
+    # No saved token: no checkbox.
+    flow = await _flow(hass, {})
+    result = await flow.async_step_position_history()
+    assert CONF_HISTORY_INFLUX_CLEAR_TOKEN not in result["data_schema"].schema
+
+
+async def test_options_step_off_removes_the_token(hass: HomeAssistant):
+    flow = await _flow(hass, _saved_influx_options())
+    result = await flow.async_step_position_history(_form_input(**{CONF_HISTORY_BACKEND: "off"}))
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_HISTORY_BACKEND] == "off"
+    assert CONF_HISTORY_INFLUX_TOKEN not in result["data"]
+    # ...even if one was typed in.
+    flow = await _flow(hass, {})
+    result = await flow.async_step_position_history(_form_input(**{CONF_HISTORY_INFLUX_TOKEN: "typed"}))
+    assert CONF_HISTORY_INFLUX_TOKEN not in result["data"]
+
+
 async def test_options_step_influx_missing_fields(hass: HomeAssistant, aioclient_mock):
     flow = await _flow(hass, {})
     result = await flow.async_step_position_history(
         _form_input(**{CONF_HISTORY_BACKEND: "influxdb", CONF_HISTORY_INFLUX_URL: "influx:8086"})
     )
     assert result["errors"] == {CONF_HISTORY_INFLUX_URL: "influx_invalid_url"}
-    result = await flow.async_step_position_history(
-        _form_input(**{CONF_HISTORY_BACKEND: "influxdb", CONF_HISTORY_INFLUX_URL: INFLUX_URL})
-    )
+    influx = {CONF_HISTORY_BACKEND: "influxdb", CONF_HISTORY_INFLUX_URL: INFLUX_URL}
+    result = await flow.async_step_position_history(_form_input(**influx))
+    assert result["errors"] == {CONF_HISTORY_INFLUX_ORG: "influx_org_required"}
+    influx[CONF_HISTORY_INFLUX_ORG] = "home"
+    result = await flow.async_step_position_history(_form_input(**influx))
     assert result["errors"] == {CONF_HISTORY_INFLUX_BUCKET: "influx_bucket_required"}
-    result = await flow.async_step_position_history(
-        _form_input(
-            **{CONF_HISTORY_BACKEND: "influxdb", CONF_HISTORY_INFLUX_URL: INFLUX_URL, CONF_HISTORY_INFLUX_BUCKET: "b"}
-        )
-    )
+    influx[CONF_HISTORY_INFLUX_BUCKET] = "b"
+    result = await flow.async_step_position_history(_form_input(**influx))
     assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: "influx_token_required"}
     assert aioclient_mock.call_count == 0
 

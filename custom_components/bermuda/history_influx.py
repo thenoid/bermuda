@@ -19,6 +19,8 @@ Measurements (all timestamps in ms):
     ``duration_s``. The point's time is the marker's start.
 ``bermuda_scanner``
     the scanner layout: tags ``scanner``, ``name``, ``floor``; fields ``x``, ``y``.
+``bermuda_check``
+    one point (field ``ok``) each time the options flow checks the settings.
 
 Empty or missing tags and fields are left out. InfluxDB overwrites a point
 that has the same measurement, tags and time, so writing a batch again after
@@ -32,7 +34,20 @@ Failures:
   samples with a rate-limited warning if its buffer fills up);
 * HTTP 401/403 (bad token), 404 (unknown org or bucket) and TLS errors
   disable the backend with one clear log message, until Bermuda is reloaded;
-* any other 4xx means the data itself was refused: only that batch is lost.
+* any other 4xx means the data itself was refused: only the request that got
+  it is lost. A batch is sent in chunks of whole samples, so the other chunks
+  of the batch are still written and only the samples of the refused chunk
+  are counted as rejected.
+
+Markers are written with a single short request (no in-place retries), so
+``record_marker`` answers within a few seconds; the recorder queues a marker
+that could not be written and sends it with the next flush.
+
+Once Home Assistant is stopping (:meth:`InfluxHistoryBackend.begin_shutdown`)
+nothing is retried any more, and all writes together get at most
+``SHUTDOWN_BUDGET`` seconds, a request already in flight (or a retry already
+waiting) included; whatever is not written by then is dropped by the recorder
+with a log line.
 
 The token is never logged, and log messages show the URL without any
 credentials or query string.
@@ -41,9 +56,11 @@ credentials or query string.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import time
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import aiohttp
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -65,6 +82,8 @@ MEASUREMENT_LAYOUT = "bermuda_scanner"
 WRITE_PATH = "/api/v2/write"
 DEFAULT_TIMEOUT = 10.0  # s per request
 SHUTDOWN_TIMEOUT = 5.0  # s per request once Home Assistant is stopping (no retries then)
+SHUTDOWN_BUDGET = 5.0  # s all writes together may take once Home Assistant is stopping
+MARKER_TIMEOUT = 3.0  # s for a marker's single request
 DEFAULT_RETRY_DELAYS: tuple[float, ...] = (1.0, 4.0)  # s to wait before the 2nd and 3rd attempt
 DEFAULT_MAX_LINES = 5000  # lines per request, as InfluxDB recommends
 
@@ -74,6 +93,11 @@ ERROR_CANNOT_CONNECT = "influx_cannot_connect"
 ERROR_INVALID_AUTH = "influx_invalid_auth"
 ERROR_NOT_FOUND = "influx_not_found"
 ERROR_SSL = "influx_ssl"
+ERROR_ORG_REQUIRED = "influx_org_required"
+ERROR_REJECTED = "influx_rejected"
+
+# The point the config-flow check writes (see async_validate_influx).
+MEASUREMENT_CHECK = "bermuda_check"
 
 # Escaping, as in the official client libraries.
 _ESCAPE_MEASUREMENT = str.maketrans({"\\": "\\\\", ",": r"\,", " ": r"\ ", "\n": r"\n", "\r": r"\r", "\t": r"\t"})
@@ -273,6 +297,8 @@ class InfluxHistoryBackend(HistoryBackend):
         timeout: float = DEFAULT_TIMEOUT,
         retry_delays: Sequence[float] = DEFAULT_RETRY_DELAYS,
         max_lines: int = DEFAULT_MAX_LINES,
+        shutdown_budget: float = SHUTDOWN_BUDGET,
+        marker_timeout: float = MARKER_TIMEOUT,
     ) -> None:
         self._hass = hass
         self._url = url.strip()
@@ -289,7 +315,13 @@ class InfluxHistoryBackend(HistoryBackend):
         self._session: aiohttp.ClientSession | None = None
         self._available = False
         self._shutting_down = False
-        self.rejected = 0  # lines refused by the server (bad data)
+        self._shutdown_budget = shutdown_budget
+        self._marker_timeout = marker_timeout
+        # Loop time by which every write must be over, once shutting down.
+        self._deadline: float | None = None
+        # The timeout scopes of the writes in progress, cut short by begin_shutdown().
+        self._scopes: set[asyncio.Timeout] = set()
+        self.rejected = 0  # samples the server refused, or that could not be encoded
 
     def __repr__(self) -> str:
         """Identify the backend without its token."""
@@ -310,11 +342,25 @@ class InfluxHistoryBackend(HistoryBackend):
             self._session = async_get_clientsession(self._hass, verify_ssl=self._verify_ssl)
         self._available = True
         self._shutting_down = False
+        self._deadline = None
         _LOGGER.debug("Position history: recording to InfluxDB at %s, bucket %s", self._log_url, self._bucket)
         return True
 
     def begin_shutdown(self) -> None:
+        """
+        Fail fast from now on: no more retries, and every write ends within ``SHUTDOWN_BUDGET`` seconds.
+
+        A request or a retry back-off already in progress is cut short at the
+        deadline too, so stopping Home Assistant is never held up for long.
+        """
+        if self._shutting_down:
+            return
         self._shutting_down = True
+        self._deadline = self._hass.loop.time() + self._shutdown_budget
+        for scope in self._scopes:
+            when = scope.when()
+            if when is None or when > self._deadline:
+                scope.reschedule(self._deadline)
 
     async def async_stop(self) -> None:
         # The session is Home Assistant's shared one: never close it here.
@@ -330,24 +376,30 @@ class InfluxHistoryBackend(HistoryBackend):
             )
         self._available = False
 
-    async def _post_once(self, body: bytes) -> tuple[_Outcome, str]:
+    async def _post_once(self, body: bytes, request_timeout: float | None = None) -> tuple[_Outcome, str]:
         """One write request. Returns the outcome and a short description for the log."""
         assert self._session is not None  # noqa: S101 - set by async_start
-        timeout = SHUTDOWN_TIMEOUT if self._shutting_down else self._timeout
+        timeout = self._timeout if request_timeout is None else request_timeout
+        if self._shutting_down:
+            timeout = min(timeout, SHUTDOWN_TIMEOUT)
         try:
-            async with self._session.post(
-                self._write_url,
-                params=self._params,
-                data=body,
-                headers=self._headers,
-                timeout=aiohttp.ClientTimeout(total=timeout),
-            ) as resp:
+            # asyncio's timeout as well as aiohttp's: it bounds the whole exchange, reply included.
+            async with (
+                asyncio.timeout(timeout),
+                self._session.post(
+                    self._write_url,
+                    params=self._params,
+                    data=body,
+                    headers=self._headers,
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                ) as resp,
+            ):
                 status = resp.status
                 if 200 <= status < 300:
                     return _Outcome.OK, ""
                 try:
                     detail = (await resp.text())[:200]
-                except (aiohttp.ClientError, TimeoutError, UnicodeDecodeError):
+                except (aiohttp.ClientError, UnicodeDecodeError):
                     detail = ""
         except TimeoutError:
             return _Outcome.RETRY, f"timed out after {timeout:.0f} s"
@@ -370,31 +422,100 @@ class InfluxHistoryBackend(HistoryBackend):
             return _Outcome.RETRY, f"HTTP {status} {detail}".strip()
         return _Outcome.BAD_DATA, f"HTTP {status} {detail}".strip()
 
-    async def _write(self, lines: Sequence[str]) -> bool:
-        """Write lines in chunks; True once all are written. Raises HistoryDataError if the data is refused."""
-        for start in range(0, len(lines), self._max_lines):
-            chunk = lines[start : start + self._max_lines]
-            if not await self._write_chunk("\n".join(chunk).encode("utf-8"), len(chunk)):
-                return False
+    def _chunks(self, groups: Sequence[Sequence[str]]) -> list[tuple[list[str], int]]:
+        """
+        Pack groups of lines (one group per sample) into chunks of at most ``max_lines`` lines.
+
+        A group is never split, so a refused chunk maps onto whole samples;
+        a group longer than ``max_lines`` gets a chunk of its own. Returns
+        ``(lines, groups in the chunk)`` pairs.
+        """
+        chunks: list[tuple[list[str], int]] = []
+        lines: list[str] = []
+        count = 0
+        for group in groups:
+            if lines and len(lines) + len(group) > self._max_lines:
+                chunks.append((lines, count))
+                lines, count = [], 0
+            lines.extend(group)
+            count += 1
+        if lines:
+            chunks.append((lines, count))
+        return chunks
+
+    async def _write_groups(self, groups: Sequence[Sequence[str]]) -> bool:
+        """
+        Write groups of lines in chunks; True once every chunk is written or refused.
+
+        A chunk the server refuses (4xx) is logged and counted in
+        :attr:`rejected` (by group), and the remaining chunks are still sent.
+        Returns False (write everything again later) on a transient failure or
+        once the backend is disabled.
+        """
+        for lines, count in self._chunks(groups):
+            try:
+                if not await self._write_chunk("\n".join(lines).encode("utf-8"), len(lines)):
+                    return False
+            except HistoryDataError as err:
+                self.rejected += count
+                _LOGGER_SPAM_LESS.warning(
+                    f"history_refused_{self._log_url}",
+                    "Position history: %s; those %d samples are skipped (%d rejected so far)",
+                    err,
+                    count,
+                    self.rejected,
+                )
         return True
 
-    async def _write_chunk(self, body: bytes, count: int) -> bool:
-        attempts = 1 if self._shutting_down else len(self._retry_delays) + 1
+    def _time_left(self) -> float | None:
+        """Seconds left before the shutdown deadline, or None while not shutting down."""
+        if self._deadline is None:
+            return None
+        return self._deadline - self._hass.loop.time()
+
+    async def _write_chunk(
+        self, body: bytes, count: int, *, retry: bool = True, request_timeout: float | None = None
+    ) -> bool:
+        """
+        Send one request body, retrying transient failures unless ``retry`` is False or HA is stopping.
+
+        Returns True once written and False if not (transient, or the backend
+        was disabled). Raises HistoryDataError if the server refused the data.
+        Once shutting down the whole call, retries included, ends by the
+        shutdown deadline (see :meth:`begin_shutdown`).
+        """
+        left = self._time_left()
+        if left is not None and left <= 0:
+            self._log_shutdown_drop(count)
+            return False
         detail = ""
-        for attempt in range(attempts):
-            if attempt:
-                await asyncio.sleep(self._retry_delays[attempt - 1])
-            if not self._available:
-                return False
-            outcome, detail = await self._post_once(body)
-            if outcome is _Outcome.OK:
-                return True
-            if outcome is _Outcome.FATAL:
-                return False
-            if outcome is _Outcome.BAD_DATA:
-                self.rejected += count
-                msg = f"InfluxDB at {self._log_url} refused {count} lines ({detail})"
-                raise HistoryDataError(msg)
+        try:
+            async with asyncio.timeout_at(self._deadline) as scope:
+                self._scopes.add(scope)
+                try:
+                    attempt = 0
+                    while True:
+                        if not self._available:
+                            return False
+                        outcome, detail = await self._post_once(body, request_timeout)
+                        if outcome is _Outcome.OK:
+                            return True
+                        if outcome is _Outcome.FATAL:
+                            return False
+                        if outcome is _Outcome.BAD_DATA:
+                            msg = f"InfluxDB at {self._log_url} refused {count} lines ({detail})"
+                            raise HistoryDataError(msg)
+                        # Checked again after every attempt: begin_shutdown() may have run meanwhile.
+                        if not retry or self._shutting_down or attempt >= len(self._retry_delays):
+                            break
+                        await asyncio.sleep(self._retry_delays[attempt])
+                        attempt += 1
+                finally:
+                    self._scopes.discard(scope)
+        except TimeoutError:
+            # Only the shutdown deadline raises here: request timeouts are handled in _post_once.
+            self._log_shutdown_drop(count)
+            return False
         _LOGGER_SPAM_LESS.warning(
             f"history_influx_retry_{self._log_url}",
             "Position history: InfluxDB at %s is not accepting writes (%s); will try again",
@@ -403,16 +524,29 @@ class InfluxHistoryBackend(HistoryBackend):
         )
         return False
 
+    def _log_shutdown_drop(self, count: int) -> None:
+        _LOGGER_SPAM_LESS.warning(
+            f"history_influx_shutdown_{self._log_url}",
+            "Position history: InfluxDB at %s did not take the last %d lines within %.0f s of shutdown;"
+            " they are dropped",
+            self._log_url,
+            count,
+            self._shutdown_budget,
+        )
+
     async def async_record(self, samples: Sequence[PositionSample]) -> bool:
         if not self._available:
             return False
-        lines: list[str] = []
+        groups: list[list[str]] = []
         bad = 0
         for sample in samples:
             try:
-                lines.extend(sample_lines(sample))
+                lines = sample_lines(sample)
             except (HistoryDataError, TypeError, ValueError, AttributeError):
                 bad += 1
+                continue
+            if lines:
+                groups.append(lines)
         if bad:
             self.rejected += bad
             _LOGGER_SPAM_LESS.warning(
@@ -420,20 +554,55 @@ class InfluxHistoryBackend(HistoryBackend):
                 "Position history: skipped samples that could not be stored (%d so far)",
                 self.rejected,
             )
-        if not lines:
+        if not groups:
             return True
-        return await self._write(lines)
+        return await self._write_groups(groups)
 
     async def async_record_marker(self, marker: Marker) -> bool:
+        """One short request, never retried here: the recorder queues a marker that was not written."""
         if not self._available:
             return False
-        return await self._write([marker_line(marker)])
+        return await self._write_chunk(
+            marker_line(marker).encode("utf-8"), 1, retry=False, request_timeout=self._marker_timeout
+        )
 
     async def async_record_layout(self, entries: Sequence[LayoutEntry]) -> bool:
         if not self._available:
             return False
         lines = layout_lines(entries)
-        return await self._write(lines) if lines else True
+        for start in range(0, len(lines), self._max_lines):
+            chunk = lines[start : start + self._max_lines]
+            # A refused layout raises (the recorder offers those scanners again later).
+            if not await self._write_chunk("\n".join(chunk).encode("utf-8"), len(chunk)):
+                return False
+        return True
+
+
+class InfluxCheck(NamedTuple):
+    """Why the InfluxDB settings cannot be used: an error key (under options.error) and the server's message."""
+
+    error: str
+    message: str = ""
+
+
+def _server_message(text: str) -> str:
+    """The ``message`` of an InfluxDB JSON error body, else the body itself; short, on one line."""
+    message = text
+    try:
+        data = json.loads(text)
+    except ValueError:
+        pass
+    else:
+        if isinstance(data, dict) and isinstance(data.get("message"), str):
+            message = data["message"]
+    return " ".join(message.split())[:200]
+
+
+def check_line(ts: float | None = None) -> str:
+    """The one point the settings check writes: ``bermuda_check ok=true``, now."""
+    line = format_line(MEASUREMENT_CHECK, {}, {"ok": True}, time.time() if ts is None else ts)
+    assert line is not None  # noqa: S101 - the field is always there
+    return line
 
 
 async def async_validate_influx(
@@ -445,37 +614,59 @@ async def async_validate_influx(
     *,
     verify_ssl: bool = True,
     request_timeout: float = DEFAULT_TIMEOUT,
-) -> str | None:
+) -> InfluxCheck | None:
     """
-    Check the InfluxDB settings with one empty (zero-point) write. Returns None if usable, else an error key.
+    Check the InfluxDB settings by writing one point. Returns None if usable, else why not.
 
-    InfluxDB checks the token and the bucket before it looks at the body, so
-    an empty write that gets 2xx, or 400 for having no data, proves that the
-    server is reachable, the token is accepted and the bucket exists, without
-    writing anything.
+    The check writes a single ``bermuda_check ok=true`` point, exactly as the
+    history will be written (same endpoint, org, bucket, token and
+    precision), so only a 2xx answer counts as success. An empty write is not
+    used because the server answers it with HTTP 400, which cannot be told
+    apart from a real refusal (for example InfluxDB 2.x refusing a write that
+    names no organisation, which would then refuse every history write).
+
+    The organisation is required: InfluxDB 2.x needs it on every write
+    (InfluxDB 3 accepts any value and ignores it). A 400 (or other refusal)
+    comes back with the server's own message for the form.
     """
     if not is_valid_url(url):
-        return ERROR_INVALID_URL
+        return InfluxCheck(ERROR_INVALID_URL)
+    if not str(org or "").strip():
+        return InfluxCheck(ERROR_ORG_REQUIRED)
     session = async_get_clientsession(hass, verify_ssl=verify_ssl)
+    text = ""
     try:
         async with session.post(
             write_url(url),
             params={"org": org, "bucket": bucket, "precision": "ms"},
-            data=b"",
+            data=check_line().encode("utf-8"),
             headers={"Authorization": f"Token {token}", "Content-Type": "text/plain; charset=utf-8"},
             timeout=aiohttp.ClientTimeout(total=request_timeout),
         ) as resp:
             status = resp.status
+            if not 200 <= status < 300:
+                try:
+                    text = await resp.text()
+                except (aiohttp.ClientError, TimeoutError, UnicodeDecodeError):
+                    text = ""
     except aiohttp.ClientSSLError:
-        return ERROR_SSL
+        return InfluxCheck(ERROR_SSL)
     except (aiohttp.ClientError, TimeoutError) as err:
         _LOGGER.debug("InfluxDB check of %s failed: %s", safe_url(url), type(err).__name__)
-        return ERROR_CANNOT_CONNECT
-    if 200 <= status < 300 or status == 400:
+        return InfluxCheck(ERROR_CANNOT_CONNECT)
+    if 200 <= status < 300:
         return None
-    error = _VALIDATION_ERRORS.get(status, ERROR_CANNOT_CONNECT)
     _LOGGER.debug("InfluxDB check of %s: HTTP %s", safe_url(url), status)
-    return error
+    return _check_failure(status, text)
+
+
+def _check_failure(status: int, text: str) -> InfluxCheck:
+    """Why a non-2xx answer to the settings check means the settings cannot be used."""
+    message = _server_message(text) or f"HTTP {status}"
+    if 400 <= status < 500 and status not in _VALIDATION_ERRORS and status != 429:
+        # The server refused the write itself: every history write would be refused the same way.
+        return InfluxCheck(ERROR_REJECTED, f"HTTP {status}: {message}")
+    return InfluxCheck(_VALIDATION_ERRORS.get(status, ERROR_CANNOT_CONNECT), message)
 
 
 _VALIDATION_ERRORS = {401: ERROR_INVALID_AUTH, 403: ERROR_INVALID_AUTH, 404: ERROR_NOT_FOUND}
