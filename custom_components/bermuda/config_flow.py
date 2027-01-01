@@ -106,7 +106,14 @@ from .geo import (
     valid_scale,
 )
 from .history import default_sqlite_path
-from .history_influx import ERROR_INVALID_URL, async_validate_influx, is_valid_url
+from .history_influx import (
+    ERROR_BUCKET_REQUIRED,
+    ERROR_INVALID_URL,
+    ERROR_ORG_REQUIRED,
+    ERROR_TOKEN_REQUIRED,
+    async_validate_influx,
+    is_valid_url,
+)
 from .positioning import finite_float, resolve_positions
 from .rooms import PolygonError, format_points, make_room, overlapping, parse_points
 from .scanner_identity import (
@@ -508,11 +515,11 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 if not is_valid_url(values[CONF_HISTORY_INFLUX_URL]):
                     errors[CONF_HISTORY_INFLUX_URL] = ERROR_INVALID_URL
                 elif not values[CONF_HISTORY_INFLUX_ORG]:
-                    errors[CONF_HISTORY_INFLUX_ORG] = "influx_org_required"
+                    errors[CONF_HISTORY_INFLUX_ORG] = ERROR_ORG_REQUIRED
                 elif not values[CONF_HISTORY_INFLUX_BUCKET]:
-                    errors[CONF_HISTORY_INFLUX_BUCKET] = "influx_bucket_required"
+                    errors[CONF_HISTORY_INFLUX_BUCKET] = ERROR_BUCKET_REQUIRED
                 elif not token:
-                    errors[CONF_HISTORY_INFLUX_TOKEN] = "influx_token_required"
+                    errors[CONF_HISTORY_INFLUX_TOKEN] = ERROR_TOKEN_REQUIRED
                 elif check := await async_validate_influx(
                     self.hass,
                     values[CONF_HISTORY_INFLUX_URL],

@@ -61,7 +61,6 @@ from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass
 from datetime import timedelta
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -84,6 +83,7 @@ DEFAULT_MAX_INTERVAL = 30.0  # s, ...and at least this often while it keeps repo
 DEFAULT_DEADBAND_M = 0.5  # m, smaller moves (with no state change) are not recorded
 DEFAULT_MARKER_TIMEOUT = 5.0  # s record_marker waits for the backend before queueing the marker
 DEFAULT_MAX_PENDING_MARKERS = 200  # markers queued for the next flush at most
+SHUTDOWN_BUDGET = 5.0  # s async_stop waits for marker writes still in flight (InfluxDB gives all writes as long)
 
 # What PositionHistoryRecorder.async_record_marker did with a marker.
 MARKER_SAVED = "saved"  # written
@@ -165,7 +165,16 @@ class Marker:
 
 @dataclass(frozen=True, slots=True)
 class LayoutEntry:
-    """A scanner's placed position at a moment, so recorded ranges can be re-solved offline."""
+    """
+    A scanner's placed position at a moment, so recorded ranges can be re-solved offline.
+
+    Like :class:`RoomEntry`, rows are written as whole snapshots: every placed
+    scanner at that moment, all with the same ``ts``, so a scanner missing
+    from a later snapshot was removed. A snapshot with no scanners is one
+    entry with an empty ``scanner_address``. (Files written before snapshots
+    hold only the scanners that changed; see ``layout_snapshots`` in the
+    SQLite schema.)
+    """
 
     ts: float
     scanner_address: str
@@ -237,6 +246,17 @@ class HistoryBackend(ABC):
     @abstractmethod
     async def async_record_marker(self, marker: Marker) -> bool:
         """Persist one ground-truth marker."""
+
+    def unwritten(self, samples: Sequence[PositionSample]) -> Sequence[PositionSample]:
+        """
+        After :meth:`async_record` returned False for ``samples``: those still to be written.
+
+        The recorder puts back only these, so a backend that writes a batch in
+        parts can report that some of it was written (or refused, and counted
+        in its ``rejected``) before a transient failure. Optional: the default,
+        nothing was written, suits a backend that writes a batch all or nothing.
+        """
+        return samples
 
     async def async_record_layout(self, entries: Sequence[LayoutEntry]) -> bool:
         """Persist a scanner-layout snapshot. Optional: the default discards it."""
@@ -380,6 +400,10 @@ _ADDITIVE_TABLES = (
         has_scanner INTEGER
     )""",
     "CREATE INDEX IF NOT EXISTS idx_room_layout_area_ts ON room_layout (area_id, ts)",
+    # The times of whole scanner-layout snapshots (see LayoutEntry). scanner_layout rows at
+    # such a time are the complete layout then; rows at any other time (written by older
+    # versions, which recorded only the scanners that changed) update the layout before them.
+    "CREATE TABLE IF NOT EXISTS layout_snapshots (ts REAL PRIMARY KEY)",
 )
 
 # Upgrades from version N to N+1, keyed by N. Each is a sequence of SQL statements.
@@ -604,13 +628,18 @@ class SqliteHistoryStore:
         )
 
     def insert_layout(self, entries: Sequence[LayoutEntry]) -> None:
-        rows = [(e.ts, e.scanner_address, e.name, e.x, e.y, e.floor_id) for e in entries]
-        self._write(
-            lambda conn: conn.executemany(
+        """Insert layout snapshots (each distinct ``ts`` is one) and mark their times as snapshots."""
+        rows = [(e.ts, e.scanner_address, e.name, e.x, e.y, e.floor_id) for e in entries if e.scanner_address]
+        stamps = [(ts,) for ts in sorted({e.ts for e in entries})]
+
+        def txn(conn: sqlite3.Connection) -> None:
+            conn.executemany(
                 "INSERT INTO scanner_layout (ts, scanner_address, name, x, y, floor_id) VALUES (?,?,?,?,?,?)",
                 rows,
             )
-        )
+            conn.executemany("INSERT OR IGNORE INTO layout_snapshots (ts) VALUES (?)", stamps)
+
+        self._write(txn)
 
     def insert_rooms(self, entries: Sequence[RoomEntry]) -> None:
         rows = [
@@ -695,6 +724,7 @@ class SqliteHistoryBackend(HistoryBackend):
         self._clock = clock
         self._last_purge: float | None = None
         self._available = False
+        self._stopping = False  # async_stop has begun: a write that fails from now on is not an error
         self.rejected = 0  # samples skipped for bad content
         self.trimmed = 0  # samples deleted by the size cap
 
@@ -738,8 +768,13 @@ class SqliteHistoryBackend(HistoryBackend):
             # The record's content, not the file: lose only this record, keep history running.
             msg = f"could not {action} {self._store.path}: {type(err).__name__}: {err}"
             raise HistoryDataError(msg) from err
-        except sqlite3.Error as err:
-            if _is_busy(err):
+        except (sqlite3.Error, OSError) as err:
+            if self._stopping:
+                # A write that was already queued when async_stop closed the file: the recorder
+                # accounts for what it carried, so this is not a broken database.
+                _LOGGER.debug("Position history: could not %s %s while stopping: %s", action, self._store.path, err)
+                return False, None
+            if isinstance(err, sqlite3.Error) and _is_busy(err):
                 _LOGGER_SPAM_LESS.warning(
                     f"history_busy_{self._store.path}",
                     "Position history: database %s is busy (%s); will retry",
@@ -749,14 +784,12 @@ class SqliteHistoryBackend(HistoryBackend):
                 return False, None
             await self._disable(action, err)
             return False, None
-        except OSError as err:
-            await self._disable(action, err)
-            return False, None
         return True, result
 
     async def async_start(self) -> bool:
         if self._store.is_open:
             return self._available
+        self._stopping = False
         try:
             await self._hass.async_add_executor_job(self._store.open)
         except (sqlite3.Error, OSError, HistorySchemaError) as err:
@@ -815,6 +848,7 @@ class SqliteHistoryBackend(HistoryBackend):
 
     async def async_stop(self) -> None:
         self._available = False
+        self._stopping = True
         try:
             await self._hass.async_add_executor_job(self._store.close)
         except (sqlite3.Error, OSError) as err:  # pragma: no cover - closing a broken handle
@@ -849,7 +883,10 @@ class PositionHistoryRecorder:
     Markers: :meth:`async_record_marker` never waits for a flush in progress
     and waits at most ``marker_timeout`` seconds for the backend; a marker
     that is not written by then is queued (at most ``max_pending_markers``)
-    and written first by the next flush.
+    and written first by the next flush. :meth:`async_stop` waits up to
+    ``stop_timeout`` seconds for marker writes still in flight (and writes
+    any that failed transiently with the final flush); a marker still not
+    written after that is logged as dropped, by label.
 
     Samples a backend reports as rejected (its ``rejected`` counter; bad
     content, or a chunk the server refused) are counted as dropped, not
@@ -870,6 +907,7 @@ class PositionHistoryRecorder:
         devices: Iterable[str] | None = None,
         marker_timeout: float = DEFAULT_MARKER_TIMEOUT,
         max_pending_markers: int = DEFAULT_MAX_PENDING_MARKERS,
+        stop_timeout: float = SHUTDOWN_BUDGET,
     ) -> None:
         self._hass = hass
         self.backend = backend
@@ -881,11 +919,14 @@ class PositionHistoryRecorder:
         self._deadband = deadband_m
         self._buffer: deque[PositionSample] = deque()
         self._last: dict[str, PositionSample] = {}
-        self._layout: dict[str, tuple] = {}
+        self._layout: dict[str, tuple] | None = None  # the last snapshot queued
         self._layout_pending: list[LayoutEntry] = []
         self._markers: deque[Marker] = deque()
         self._marker_timeout = marker_timeout
         self._max_pending_markers = max(1, int(max_pending_markers))
+        # Marker writes that record_marker started and has not accounted for yet.
+        self._marker_tasks: dict[asyncio.Task, Marker] = {}
+        self._stop_timeout = stop_timeout
         self._rooms: dict[str, tuple] | None = None  # the last snapshot queued
         self._rooms_pending: list[RoomEntry] = []
         self._flush_lock = asyncio.Lock()
@@ -955,7 +996,9 @@ class PositionHistoryRecorder:
 
         Safe when a flush in progress has been cancelled (HA cancels background
         tasks at shutdown): the write it started is waited for, and its batch
-        is kept if that write did not succeed.
+        is kept if that write did not succeed. Marker writes still in flight
+        (answered "queued") are waited for too, at most ``stop_timeout``
+        seconds, before the backend is stopped.
         """
         self._running = False
         if self._unsub_timer is not None:
@@ -967,6 +1010,7 @@ class PositionHistoryRecorder:
             if task is not None and not task.done():
                 # asyncio.wait neither raises the task's CancelledError nor cancels it.
                 await asyncio.wait([task])
+            await self._wait_marker_tasks()
             await self.async_flush()
             if self._buffer:
                 _LOGGER.warning("Position history: %d samples could not be written before shutdown", len(self._buffer))
@@ -1039,25 +1083,33 @@ class PositionHistoryRecorder:
     @callback
     def record_layout(self, anchors: Mapping[str, Any], ts: float | None = None) -> bool:
         """
-        Offer the current scanner layout: ``{address: (x, y, floor_id[, name])}``.
+        Offer the whole current scanner layout: ``{address: (x, y, floor_id[, name])}``.
 
-        Only scanners whose position changed since the last call are queued.
-        Returns True if anything was queued.
+        When anything differs from the last snapshot (a scanner placed, moved,
+        renamed or removed, or the first call since start), every placed
+        scanner is queued as one snapshot (see :class:`LayoutEntry`), so
+        readers can tell removed scanners from unchanged ones, as for
+        :meth:`record_rooms`. Scanners without a finite x/y are left out.
+        Returns True if a snapshot was queued.
         """
         if not self.running:
             return False
-        stamp = time.time() if ts is None else ts
-        queued = False
+        snapshot: dict[str, tuple] = {}
         for address, value in anchors.items():
-            x, y, floor_id = value[0], value[1], value[2]
-            name = value[3] if len(value) > 3 else None
-            key = (x, y, floor_id, name)
-            if self._layout.get(address) == key or _finite_or_none(x) is None or _finite_or_none(y) is None:
+            x, y = _finite_or_none(value[0]), _finite_or_none(value[1])
+            if x is None or y is None:
                 continue
-            self._layout[address] = key
-            self._layout_pending.append(LayoutEntry(stamp, address, name, float(x), float(y), floor_id))
-            queued = True
-        return queued
+            snapshot[str(address)] = (x, y, value[2], value[3] if len(value) > 3 else None)
+        if snapshot == self._layout:
+            return False
+        self._layout = snapshot
+        stamp = time.time() if ts is None else ts
+        entries = [
+            LayoutEntry(stamp, address, name, x, y, floor_id)
+            for address, (x, y, floor_id, name) in sorted(snapshot.items())
+        ]
+        self._layout_pending.extend(entries or [LayoutEntry(stamp, "", None, 0.0, 0.0, None)])
+        return True
 
     @callback
     def record_rooms(self, rooms: Mapping[str, Any], ts: float | None = None) -> bool:
@@ -1091,6 +1143,28 @@ class PositionHistoryRecorder:
         self._rooms_pending.extend(entries or [RoomEntry(stamp, "", None, ())])
         return True
 
+    async def _wait_marker_tasks(self) -> None:
+        """
+        Wait (at most ``stop_timeout`` s) for marker writes in flight; give up on the rest, logging them once.
+
+        A write that finishes unwritten but retryable is queued by
+        :meth:`_marker_settled` and goes out with the final flush.
+        """
+        if pending := [task for task in self._marker_tasks if not task.done()]:
+            await asyncio.wait(pending, timeout=self._stop_timeout)
+        for task in [task for task in self._marker_tasks if task.done()]:
+            self._marker_settled(task)
+        if not self._marker_tasks:
+            return
+        late, self._marker_tasks = list(self._marker_tasks.values()), {}
+        self.markers_dropped += len(late)
+        _LOGGER.warning(
+            "Position history: %d markers were not written within %.0f s of shutdown and are dropped: %s",
+            len(late),
+            self._stop_timeout,
+            ", ".join(repr(m.label) for m in late),
+        )
+
     async def async_record_marker(self, marker: Marker) -> str:
         """
         Write a ground-truth marker now; returns MARKER_SAVED, MARKER_QUEUED or MARKER_FAILED.
@@ -1106,19 +1180,24 @@ class PositionHistoryRecorder:
         task = self._hass.async_create_task(
             self._call(self.backend.async_record_marker(marker)), "bermuda position history marker", eager_start=True
         )
+        self._marker_tasks[task] = marker
         try:
             done, _pending = await asyncio.wait([task], timeout=self._marker_timeout)
         except asyncio.CancelledError:
-            task.add_done_callback(partial(self._marker_settled, marker))
+            task.add_done_callback(self._marker_settled)
             raise
         if not done:
             # Still going: queue it if it ends up not written.
-            task.add_done_callback(partial(self._marker_settled, marker))
+            task.add_done_callback(self._marker_settled)
             return MARKER_QUEUED
-        return self._marker_settled(marker, task)
+        return self._marker_settled(task)
 
-    def _marker_settled(self, marker: Marker, task: asyncio.Task) -> str:
+    def _marker_settled(self, task: asyncio.Task) -> str:
         """Account for a finished marker write, queueing the marker if it was not written."""
+        marker = self._marker_tasks.pop(task, None)
+        if marker is None:
+            # Already accounted for (async_stop gave up on it and logged it as dropped).
+            return MARKER_FAILED
         result = None if task.cancelled() else task.result()
         if result:
             self.markers_written += 1
@@ -1191,25 +1270,48 @@ class PositionHistoryRecorder:
         rejected = getattr(self.backend, "rejected", 0)
         return rejected if isinstance(rejected, int) else 0
 
-    async def _write_batch(self, batch: list[PositionSample]) -> tuple[bool | None, int]:
-        """Write a batch: the backend's result (see _call) and how many of its samples the backend rejected."""
+    async def _write_batch(self, batch: list[PositionSample]) -> tuple[bool | None, int, list[PositionSample]]:
+        """
+        Write a batch: the backend's result (see _call), how many of its samples it rejected, and the unwritten ones.
+
+        The unwritten samples matter only for a False result (see HistoryBackend.unwritten).
+        """
         before = self._backend_rejected()
         result = await self._call(self.backend.async_record(batch))
-        return result, min(max(self._backend_rejected() - before, 0), len(batch))
+        rejected = min(max(self._backend_rejected() - before, 0), len(batch))
+        unwritten = batch
+        if result is False:
+            try:
+                unwritten = list(self.backend.unwritten(batch))
+            except Exception:  # noqa: BLE001 - a broken backend must never take Bermuda down
+                _LOGGER.exception("Position history: backend %s failed", type(self.backend).__name__)
+            if len(unwritten) + rejected > len(batch):
+                unwritten, rejected = batch, 0  # inconsistent: assume nothing was written
+        return result, rejected, unwritten
 
     def _settle(self, task: asyncio.Task, batch: list[PositionSample]) -> bool:
         """Account for a finished batch write. Returns True if the batch was written."""
-        result, rejected = (None, 0) if task.cancelled() else task.result()
+        if task.cancelled():
+            # Cancelled inside the backend: assumed not to have happened (see HistoryBackend).
+            result, rejected, unwritten = False, 0, batch
+        else:
+            result, rejected, unwritten = task.result()
         if result:
             self.written += len(batch) - rejected
             self.dropped += rejected
             return True
-        if (result is False or task.cancelled()) and self.backend.available:
-            # Transient (or cancelled inside the backend): keep the batch and retry on the next flush.
-            self._requeue(batch)
-        else:
-            # The backend raised (never retry what may be poison data) or gave up.
+        if result is None:
+            # The backend raised: never retry what may be poison data.
             self.dropped += len(batch)
+            return False
+        # Transient, possibly after writing (or refusing) part of the batch: account for
+        # that part, and retry only the rest on the next flush (unless the backend gave up).
+        self.written += len(batch) - rejected - len(unwritten)
+        self.dropped += rejected
+        if self.backend.available:
+            self._requeue(unwritten)
+        else:
+            self.dropped += len(unwritten)
         return False
 
     async def _wait_write(self, task: asyncio.Task, batch: list[PositionSample]) -> bool:
@@ -1229,7 +1331,7 @@ class PositionHistoryRecorder:
         try:
             result = await self._call(self.backend.async_record_layout(pending))
         except asyncio.CancelledError:
-            # Possibly written twice later; duplicate layout rows are harmless.
+            # Possibly written twice later; a snapshot written twice is harmless.
             self._layout_pending = pending + self._layout_pending
             raise
         if result or not self.backend.available:
@@ -1237,10 +1339,8 @@ class PositionHistoryRecorder:
         if result is False:
             self._layout_pending = pending + self._layout_pending
             return
-        # The write raised: forget these entries so the next record_layout() offers them again.
-        for entry in pending:
-            if self._layout.get(entry.scanner_address) == (entry.x, entry.y, entry.floor_id, entry.name):
-                del self._layout[entry.scanner_address]
+        # The write raised: forget the last snapshot so the next record_layout() queues it again.
+        self._layout = None
 
     async def _write_rooms(self) -> None:
         pending, self._rooms_pending = self._rooms_pending, []

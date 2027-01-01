@@ -25,6 +25,9 @@ from custom_components.bermuda import history_wiring
 from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
 from custom_components.bermuda.const import (
     ADDR_TYPE_PRIVATE_BLE_DEVICE,
+    CONF_GEO_ENABLED,
+    CONF_GEO_LATITUDE,
+    CONF_GEO_LONGITUDE,
     CONF_HISTORY_BACKEND,
     CONF_HISTORY_DEVICES,
     CONF_HISTORY_INFLUX_BUCKET,
@@ -35,6 +38,7 @@ from custom_components.bermuda.const import (
     CONF_HISTORY_INFLUX_VERIFY_SSL,
     CONF_HISTORY_MAX_SIZE_MB,
     CONF_HISTORY_RETENTION_DAYS,
+    CONF_ROOM_POLYGONS,
     CONF_SCANNER_POSITIONS,
     CONF_TRILAT_ENABLED,
     DOMAIN,
@@ -44,7 +48,12 @@ from custom_components.bermuda.coordinator import BermudaDataUpdateCoordinator
 from custom_components.bermuda.diagnostics import async_get_config_entry_diagnostics
 from custom_components.bermuda.coordinator import HISTORY_IDLE_GRACE
 from custom_components.bermuda.history import HistoryDataError, PositionHistoryRecorder, RangeObs, SqliteHistoryBackend
-from custom_components.bermuda.history_influx import InfluxHistoryBackend
+from custom_components.bermuda.history_influx import (
+    ERROR_BUCKET_REQUIRED,
+    ERROR_ORG_REQUIRED,
+    ERROR_TOKEN_REQUIRED,
+    InfluxHistoryBackend,
+)
 
 from .const import MOCK_CONFIG
 from .test_history import T0, FakeBackend, _sample
@@ -337,13 +346,27 @@ async def test_layout_recorded_at_start_and_when_anchors_change(hass: HomeAssist
         (address, x, y, "ground", f"Proxy {address[-2:]}") for address, (x, y) in CORNERS.items()
     }
 
-    # Unchanged anchors add nothing; a moved scanner adds just that one.
+    # Unchanged anchors add nothing; a moved scanner adds a whole new snapshot.
     coordinator._refresh_trilat_anchors()
+    await coordinator.history_recorder.async_flush()
+    assert len(backend.layouts) == 1
     moved = "aa:00:00:00:00:02"
     coordinator.options[CONF_SCANNER_POSITIONS] = POSITIONS | {moved: {"x": 11.0, "y": 0.5, "unique_id": moved}}
     coordinator._refresh_trilat_anchors()
     await coordinator.history_recorder.async_flush()
-    assert [(e.scanner_address, e.x, e.y) for e in backend.layouts[1]] == [(moved, 11.0, 0.5)]
+    snapshot = {e.scanner_address: (e.x, e.y) for e in backend.layouts[1]}
+    assert snapshot == dict(CORNERS) | {moved: (11.0, 0.5)}
+    assert len({e.ts for e in backend.layouts[1]}) == 1, "one snapshot, one time"
+    # A removed scanner is left out of the next snapshot; removing them all records an empty one.
+    removed = "aa:00:00:00:00:03"
+    coordinator.options[CONF_SCANNER_POSITIONS] = {a: p for a, p in POSITIONS.items() if a != removed}
+    coordinator._refresh_trilat_anchors()
+    await coordinator.history_recorder.async_flush()
+    assert {e.scanner_address for e in backend.layouts[2]} == set(CORNERS) - {removed}
+    coordinator.options[CONF_SCANNER_POSITIONS] = {}
+    coordinator._refresh_trilat_anchors()
+    await coordinator.history_recorder.async_flush()
+    assert [e.scanner_address for e in backend.layouts[3]] == [""]
     await coordinator.async_stop_history()
 
 
@@ -566,6 +589,58 @@ async def test_token_never_in_diagnostics_dump_or_logs(hass: HomeAssistant, aioc
     assert device.options[CONF_HISTORY_INFLUX_TOKEN] == TOKEN
 
 
+async def test_diagnostics_never_carry_the_recorded_layout_or_rooms(hass: HomeAssistant, sqlite_path):
+    """The history records the scanner layout and room shapes, but diagnostics only show its counters."""
+    ar.async_get(hass).async_create("Kitchen")
+    scanner_x, corner, lat, lon = 12.345, 4.321, -33.8567844, 151.2152967
+    positions = POSITIONS | {"aa:00:00:00:00:01": {"x": scanner_x, "y": 0.0, "unique_id": "aa:00:00:00:00:01"}}
+    entry, coordinator = await _setup(
+        hass,
+        {
+            CONF_HISTORY_BACKEND: "sqlite",
+            CONF_TRILAT_ENABLED: True,
+            CONF_SCANNER_POSITIONS: positions,
+            CONF_ROOM_POLYGONS: {"kitchen": {"floor_id": "ground", "points": [[0, 0], [corner, 0], [corner, 3.5]]}},
+            CONF_GEO_ENABLED: True,
+            CONF_GEO_LATITUDE: lat,
+            CONF_GEO_LONGITUDE: lon,
+        },
+    )
+    for address in CORNERS:
+        _add_scanner(coordinator, address)
+    coordinator._refresh_trilat_anchors()
+    await coordinator.history_recorder.async_flush()
+    # The file does hold them (for trilat_eval.py)...
+    assert (scanner_x,) in _rows(sqlite_path, "SELECT x FROM scanner_layout")
+    assert _rows(sqlite_path, "SELECT area_id FROM room_layout") == [("kitchen",)]
+
+    # ...but the diagnostics and the redacted dump do not.
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    text = json.dumps(diagnostics, default=str)
+    assert not [secret for secret in (str(scanner_x), str(corner), str(lat), str(lon)) if secret in text]
+    assert set(diagnostics["position_history"]) == {
+        "backend",
+        "devices",
+        "running",
+        "buffered",
+        "written",
+        "dropped",
+        "markers_written",
+        "markers_pending",
+        "markers_dropped",
+    }
+    assert diagnostics["trilateration"]["room_shapes_per_floor"] == {"ground": 1}
+    redacted = await hass.services.async_call(
+        DOMAIN, "dump_devices", {"redact": True}, blocking=True, return_response=True
+    )
+    assert not [
+        secret
+        for secret in (str(scanner_x), str(corner), str(lat), str(lon))
+        if secret in json.dumps(redacted, default=str)
+    ]
+    await coordinator.async_stop_history()
+
+
 def test_mask_secrets():
     assert history_wiring.mask_secrets({CONF_HISTORY_INFLUX_TOKEN: "x", "a": 1}) == {
         CONF_HISTORY_INFLUX_TOKEN: history_wiring.MASKED,
@@ -747,7 +822,7 @@ async def test_options_step_clear_saved_token(hass: HomeAssistant, aioclient_moc
     influx = _form_input(**_saved_influx_options())
     del influx[CONF_HISTORY_INFLUX_TOKEN]
     result = await flow.async_step_position_history(influx | {CONF_HISTORY_INFLUX_CLEAR_TOKEN: True})
-    assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: "influx_token_required"}
+    assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: ERROR_TOKEN_REQUIRED}
     assert aioclient_mock.call_count == 0
 
     # No saved token: no checkbox.
@@ -776,13 +851,13 @@ async def test_options_step_influx_missing_fields(hass: HomeAssistant, aioclient
     assert result["errors"] == {CONF_HISTORY_INFLUX_URL: "influx_invalid_url"}
     influx = {CONF_HISTORY_BACKEND: "influxdb", CONF_HISTORY_INFLUX_URL: INFLUX_URL}
     result = await flow.async_step_position_history(_form_input(**influx))
-    assert result["errors"] == {CONF_HISTORY_INFLUX_ORG: "influx_org_required"}
+    assert result["errors"] == {CONF_HISTORY_INFLUX_ORG: ERROR_ORG_REQUIRED}
     influx[CONF_HISTORY_INFLUX_ORG] = "home"
     result = await flow.async_step_position_history(_form_input(**influx))
-    assert result["errors"] == {CONF_HISTORY_INFLUX_BUCKET: "influx_bucket_required"}
+    assert result["errors"] == {CONF_HISTORY_INFLUX_BUCKET: ERROR_BUCKET_REQUIRED}
     influx[CONF_HISTORY_INFLUX_BUCKET] = "b"
     result = await flow.async_step_position_history(_form_input(**influx))
-    assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: "influx_token_required"}
+    assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: ERROR_TOKEN_REQUIRED}
     assert aioclient_mock.call_count == 0
 
 

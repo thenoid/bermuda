@@ -294,9 +294,15 @@ async def test_markers_and_layout_go_through(hass: HomeAssistant):
     anchors = {"sc:01": (0.0, 0.0, "ground", "Hall"), "sc:02": (5.0, 0.0, "ground")}
     assert rec.record_layout(anchors, ts=T0)
     assert not rec.record_layout(anchors, ts=T0 + 1), "unchanged layout is not queued again"
+    # A whole snapshot each time: sc:01 is gone, sc:02 moved, sc:03 has no usable position.
     assert rec.record_layout({"sc:02": (6.0, 0.0, "ground"), "sc:03": (math.nan, 0.0, None)}, ts=T0 + 2)
+    assert not rec.record_layout({"sc:02": (6, 0, "ground")}, ts=T0 + 3), "the same as the last snapshot"
+    assert rec.record_layout({}, ts=T0 + 4), "no scanners placed any more"
+    assert not rec.record_layout({}, ts=T0 + 5)
     await rec.async_flush()
-    assert [[e.scanner_address for e in batch] for batch in backend.layouts] == [["sc:01", "sc:02", "sc:02"]]
+    assert [[(e.ts, e.scanner_address) for e in batch] for batch in backend.layouts] == [
+        [(T0, "sc:01"), (T0, "sc:02"), (T0 + 2, "sc:02"), (T0 + 4, "")]
+    ]
     assert backend.layouts[0][0] == LayoutEntry(T0, "sc:01", "Hall", 0.0, 0.0, "ground")
     await rec.async_stop()
 
@@ -380,6 +386,112 @@ async def test_markers_still_queued_at_stop_are_dropped_with_a_warning(hass: Hom
     assert rec.pending_markers == 0
 
 
+async def test_stop_waits_for_a_marker_write_in_flight(hass: HomeAssistant):
+    """A marker answered "queued" (still being written) is waited for at stop, not lost."""
+    backend = FakeBackend()
+    backend.marker_gate = asyncio.Event()
+    rec, _ = await _recorder(hass, backend, marker_timeout=0.01)
+    slow = Marker(T0, None, "slow", None, 1.0, 1.0)
+    assert await rec.async_record_marker(slow) == MARKER_QUEUED
+    hass.loop.call_later(0.05, backend.marker_gate.set)
+    await rec.async_stop()
+    assert backend.markers == [slow]
+    assert rec.stats["markers_written"] == 1
+    assert rec.stats["markers_dropped"] == 0
+    assert backend.stopped
+
+
+async def test_stop_writes_a_marker_whose_slow_write_failed(hass: HomeAssistant):
+    """A write in flight that fails transiently during stop is queued and goes out with the final flush."""
+    backend = FakeBackend()
+    backend.marker_gate = asyncio.Event()
+    backend.marker_fail_next = 1
+    rec, _ = await _recorder(hass, backend, marker_timeout=0.01)
+    slow = Marker(T0, None, "slow", None, 1.0, 1.0)
+    assert await rec.async_record_marker(slow) == MARKER_QUEUED
+
+    async def release():
+        await asyncio.sleep(0.02)
+        backend.marker_gate.set()
+        await asyncio.sleep(0)
+        backend.marker_gate = None  # the retry is not held up
+
+    hass.async_create_task(release())
+    await rec.async_stop()
+    assert backend.markers == [slow]
+    assert backend.marker_calls == 2
+    assert rec.stats["markers_written"] == 1
+
+
+async def test_stop_gives_up_on_a_stuck_marker_write_once(hass: HomeAssistant, caplog):
+    backend = FakeBackend()
+    backend.marker_gate = asyncio.Event()
+    rec, _ = await _recorder(hass, backend, marker_timeout=0.01, stop_timeout=0.05)
+    assert await rec.async_record_marker(Marker(T0, None, "stuck", None, 1.0, 1.0)) == MARKER_QUEUED
+    with caplog.at_level(logging.INFO):
+        await rec.async_stop()
+        assert "1 markers were not written within 0 s of shutdown and are dropped: 'stuck'" in caplog.text
+        assert rec.stats["markers_dropped"] == 1
+        # The write ends later (here: it fails): it is not counted or logged a second time.
+        backend.marker_fail_next = 1
+        backend.marker_gate.set()
+        await hass.async_block_till_done()
+    assert rec.stats["markers_dropped"] == 1
+    assert rec.stats["markers_written"] == 0
+    assert "cannot be queued" not in caplog.text
+    assert caplog.text.count("'stuck'") == 1
+
+
+async def test_sqlite_slow_marker_is_written_at_stop(hass: HomeAssistant, tmp_path, caplog, monkeypatch):
+    """With SQLite a marker still being written at stop is written, with no error about a closed database."""
+    path = tmp_path / "hist.sqlite"
+    backend = SqliteHistoryBackend(hass, path)
+    rec, _ = await _recorder(hass, backend, marker_timeout=0.01)
+    release = threading.Event()
+    insert_marker = backend._store.insert_marker
+
+    def slow_insert(marker):
+        release.wait(2)
+        insert_marker(marker)
+
+    monkeypatch.setattr(backend._store, "insert_marker", slow_insert)
+    assert await rec.async_record_marker(Marker(T0, None, "slow", None, 1.0, 1.0)) == MARKER_QUEUED
+    hass.loop.call_later(0.05, release.set)
+    with caplog.at_level(logging.DEBUG):
+        await rec.async_stop()
+        await hass.async_block_till_done()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert _rows(path, "SELECT label FROM markers") == [("slow",)]
+    assert rec.stats["markers_written"] == 1
+
+
+async def test_sqlite_marker_past_the_stop_budget_is_dropped_quietly(
+    hass: HomeAssistant, tmp_path, caplog, monkeypatch
+):
+    """A marker write that fails only because stop closed the file is logged as dropped, not as a broken file."""
+    path = tmp_path / "hist.sqlite"
+    backend = SqliteHistoryBackend(hass, path)
+    rec, _ = await _recorder(hass, backend, marker_timeout=0.01, stop_timeout=0.02)
+    release = threading.Event()
+    insert_marker = backend._store.insert_marker
+
+    def slow_insert(marker):
+        release.wait(2)
+        insert_marker(marker)
+
+    monkeypatch.setattr(backend._store, "insert_marker", slow_insert)
+    assert await rec.async_record_marker(Marker(T0, None, "late", None, 1.0, 1.0)) == MARKER_QUEUED
+    with caplog.at_level(logging.DEBUG):
+        await rec.async_stop()
+        release.set()
+        await hass.async_block_till_done()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert "are dropped: 'late'" in caplog.text
+    assert "Position history disabled" not in caplog.text
+    assert rec.stats["markers_dropped"] == 1
+    assert _rows(path, "SELECT COUNT(*) FROM markers") == [(0,)]
+
+
 async def test_rejected_samples_count_as_dropped_not_written(hass: HomeAssistant):
     class Rejecting(FakeBackend):
         rejected = 0
@@ -395,6 +507,38 @@ async def test_rejected_samples_count_as_dropped_not_written(hass: HomeAssistant
     assert await rec.async_flush() == 2
     assert rec.stats["written"] == 2
     assert rec.stats["dropped"] == 1
+    await rec.async_stop()
+
+
+async def test_partial_write_requeues_only_the_unwritten_samples(hass: HomeAssistant, caplog):
+    class Partial(FakeBackend):
+        rejected = 0
+        broken = False
+
+        async def async_record(self, samples):
+            self._rest = list(samples[2:])
+            self.rejected += 1  # the second sample refused
+            self.batches.append(list(samples[:1]))
+            return False  # ...and the rest failed transiently
+
+        def unwritten(self, samples):
+            if self.broken:
+                raise RuntimeError("unwritten boom")
+            return self._rest
+
+    backend = Partial()
+    rec, _ = await _recorder(hass, backend)
+    batch = [_sample(addr=f"d{i}") for i in range(4)]
+    for sample in batch:
+        rec.record(sample)
+    assert await rec.async_flush() == 1
+    assert rec.stats["dropped"] == 1
+    assert list(rec._buffer) == batch[2:]
+    # A backend whose unwritten() fails: the whole batch is kept, as if nothing was written.
+    backend.broken = True
+    assert await rec.async_flush() == 0
+    assert list(rec._buffer) == batch[2:]
+    assert "unwritten boom" in caplog.text
     await rec.async_stop()
 
 
@@ -727,6 +871,8 @@ async def test_sqlite_samples_markers_layout_roundtrip(hass: HomeAssistant, tmp_
     rec.record(_sample(T0, x=1.25, y=float("nan")))
     rec.record(_sample(T0 + 1, addr="bb", x=None, y=None, status="insufficient_anchors", anchors=1, ranges=()))
     rec.record_layout({"sc:01": (0.0, 0.5, "ground", "Hall")}, ts=T0)
+    await rec.async_flush()
+    rec.record_layout({}, ts=T0 + 1)  # every scanner removed: an empty snapshot
     marker = Marker(T0, None, "sofa", "ground", 3.0, 4.0, "n", "aa", "living_room")
     assert await rec.async_record_marker(marker) == MARKER_SAVED
     await rec.async_stop()
@@ -741,6 +887,7 @@ async def test_sqlite_samples_markers_layout_roundtrip(hass: HomeAssistant, tmp_
     assert _rows(path, "SELECT ts, scanner_address, name, x, y, floor_id FROM scanner_layout") == [
         (T0, "sc:01", "Hall", 0.0, 0.5, "ground")
     ]
+    assert _rows(path, "SELECT ts FROM layout_snapshots ORDER BY ts") == [(T0,), (T0 + 1,)]
 
 
 async def test_sqlite_retention(hass: HomeAssistant, tmp_path):
@@ -998,6 +1145,94 @@ def test_eval_replay_compares_centroid_and_lsq(ev, synth_db):
     assert gated[0].status == "insufficient_anchors"
     ungated = ev.replay(samples[:1], upstairs, trilat, use_lsq=False, floor_gate=False, smooth=True, min_anchors=3)
     assert ungated[0].status == "ok"
+
+
+def test_eval_layout_snapshots_drop_removed_scanners(ev):
+    """A scanner missing from a later snapshot is not placed from then on; older-format rows still work."""
+    layout = ev.Layout()
+    # Older-format rows (changed scanners only), then snapshots.
+    layout.add("a", 100.0, 1.0, 1.0, "g")
+    layout.add("b", 110.0, 2.0, 2.0, "g")
+    layout.add("a", 120.0, 1.5, 1.5, "g")
+    for address, xy in (("a", 3.0), ("c", 4.0)):
+        layout.add(address, 200.0, xy, xy, "g")
+    layout.mark_snapshot(200.0)
+    layout.add("c", 300.0, 5.0, 5.0, "g")
+    layout.mark_snapshot(300.0)
+    assert layout.position("a", 50.0) == (1.0, 1.0, "g"), "before the first row: the earliest"
+    assert layout.position("b", 150.0) == (2.0, 2.0, "g"), "older rows update the layout"
+    assert layout.position("a", 150.0) == (1.5, 1.5, "g")
+    assert layout.position("b", 250.0) is None, "b is not in the snapshot at 200"
+    assert layout.position("a", 250.0) == (3.0, 3.0, "g")
+    assert layout.position("c", 150.0) == (4.0, 4.0, "g"), "c only appears in a snapshot: its first one"
+    assert layout.position("a", 350.0) is None, "removed in the snapshot at 300"
+    assert layout.position("c", 350.0) == (5.0, 5.0, "g")
+    assert len(layout) == 3
+
+
+async def test_eval_reads_recorded_layout_snapshots(ev, hass: HomeAssistant, tmp_path):
+    path = tmp_path / "hist.sqlite"
+    rec, _ = await _recorder(hass, SqliteHistoryBackend(hass, path))
+    rec.record_layout({"sc:01": (0.0, 0.0, "g"), "sc:02": (5.0, 0.0, "g")}, ts=T0)
+    await rec.async_flush()
+    rec.record_layout({"sc:02": (5.0, 0.0, "g")}, ts=T0 + 10)
+    await rec.async_flush()
+    rec.record_layout({}, ts=T0 + 20)
+    await rec.async_stop()
+    conn = ev.connect(path)
+    try:
+        layout = ev.load_layout(conn)
+    finally:
+        conn.close()
+    assert layout.position("sc:01", T0 + 5) == (0.0, 0.0, "g")
+    assert layout.position("sc:01", T0 + 15) is None, "removed: no longer in the eval's layout"
+    assert layout.position("sc:02", T0 + 15) == (5.0, 0.0, "g")
+    assert layout.position("sc:02", T0 + 25) is None
+
+
+def test_eval_reads_an_old_format_layout(ev, tmp_path):
+    """A file written before snapshots (no layout_snapshots table): rows update the layout as before."""
+    path = tmp_path / "old.sqlite"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE scanner_layout (id INTEGER PRIMARY KEY, ts REAL, scanner_address TEXT,"
+        " name TEXT, x REAL, y REAL, floor_id TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO scanner_layout (ts, scanner_address, name, x, y, floor_id) VALUES (?,?,?,?,?,?)",
+        [
+            (T0, "sc:01", None, 0.0, 0.0, "g"),
+            (T0, "sc:02", None, 5.0, 0.0, "g"),
+            (T0 + 10, "sc:02", None, 6.0, 0.0, "g"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    conn = ev.connect(path)
+    try:
+        layout = ev.load_layout(conn)
+    finally:
+        conn.close()
+    assert layout.position("sc:01", T0 + 20) == (0.0, 0.0, "g")
+    assert layout.position("sc:02", T0 + 20) == (6.0, 0.0, "g")
+
+
+async def test_sqlite_opens_a_file_from_before_layout_snapshots(hass: HomeAssistant, tmp_path):
+    """An existing file without the layout_snapshots table gets it on open, its old rows kept."""
+    path = tmp_path / "hist.sqlite"
+    store = SqliteHistoryStore(path)
+    store.open()
+    store.close()
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE layout_snapshots")
+    conn.execute("INSERT INTO scanner_layout (ts, scanner_address, x, y) VALUES (?, 'old', 1, 1)", (T0,))
+    conn.commit()
+    conn.close()
+    rec, _ = await _recorder(hass, SqliteHistoryBackend(hass, path))
+    rec.record_layout({"new": (2.0, 2.0, None)}, ts=T0 + 1)
+    await rec.async_stop()
+    assert _rows(path, "SELECT ts, scanner_address FROM scanner_layout ORDER BY ts") == [(T0, "old"), (T0 + 1, "new")]
+    assert _rows(path, "SELECT ts FROM layout_snapshots") == [(T0 + 1,)]
 
 
 def test_eval_layout_json_and_history(ev, tmp_path):

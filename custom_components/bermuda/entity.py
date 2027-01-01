@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from bluetooth_data_tools import monotonic_time_coarse
 from homeassistant.core import callback
@@ -201,6 +201,75 @@ class BermudaEntity(CoordinatorEntity):
             "id": str(self.coordinator.data.get("id")),
             "integration": DOMAIN,
         }
+
+
+class ShownView(Protocol):
+    """A derived, immutable view of a device that an entity publishes."""
+
+    def shown(self) -> tuple:
+        """The values as published (rounded), to tell whether anything visible changed."""
+        ...
+
+
+class BermudaViewEntity[ViewT: ShownView](BermudaEntity):
+    """
+    Base for entities that publish a view derived from the device.
+
+    Used by the Position and Position area sensors and the map tracker.
+
+    The one rate limit they share, kept apart from ``_cached_ratelimit``'s
+    state: a view replaces the published one at once when
+    :meth:`_publish_at_once` says so (eg the fix moved past the deadband, or
+    the room changed), otherwise only once ``bermuda_update_interval`` has
+    passed and anything shown changed. It is applied once per coordinator
+    update, so state and attributes always agree; subclasses read the
+    published view with :meth:`_current_view`.
+    """
+
+    def __init__(
+        self,
+        coordinator: BermudaDataUpdateCoordinator,
+        config_entry: BermudaConfigEntry,
+        address: str,
+    ) -> None:
+        super().__init__(coordinator, config_entry, address)
+        self._published_view: ViewT | None = None
+        self._published_view_stamp: float = 0.0
+
+    def _build_view(self, nowstamp: float) -> ViewT:
+        """The view of the device now (``nowstamp`` is monotonic, as the device's stamps)."""
+        raise NotImplementedError
+
+    def _publish_at_once(self, last: ViewT, new: ViewT) -> bool:
+        """True if ``new`` must replace the published ``last`` without waiting for the update interval."""
+        raise NotImplementedError
+
+    def _ratelimited_view(self) -> ViewT:
+        """Return the view to publish now, replacing the published view if it should change."""
+        nowstamp = monotonic_time_coarse()
+        new = self._build_view(nowstamp)
+        last = self._published_view
+        if (
+            last is None
+            or self._publish_at_once(last, new)
+            or (nowstamp - self._published_view_stamp >= self.bermuda_update_interval and new.shown() != last.shown())
+        ):
+            self._published_view = new
+            self._published_view_stamp = nowstamp
+            return new
+        return last
+
+    def _current_view(self) -> ViewT:
+        """The published view (computed on first use)."""
+        if self._published_view is None:
+            return self._ratelimited_view()
+        return self._published_view
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Rate-limit once per coordinator update, so state and attributes always agree."""
+        self._ratelimited_view()
+        super()._handle_coordinator_update()
 
 
 class BermudaGlobalEntity(CoordinatorEntity):

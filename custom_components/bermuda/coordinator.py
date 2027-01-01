@@ -129,7 +129,6 @@ from .const import (
     SAVEOUT_COOLDOWN,
     SIGNAL_DEVICE_NEW,
     SIGNAL_SCANNERS_CHANGED,
-    TRILAT_STALE_AFTER,
     TRILAT_STEP_WARN,
     UPDATE_INTERVAL,
 )
@@ -1584,10 +1583,8 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 state.advert_stamp = newest
                 positioning.solve_device(device, anchors, nowstamp, self.options, state)
                 solved += 1
-            elif (
-                device.position_stamp is not None
-                and device.position_status != positioning.STATUS_STALE
-                and nowstamp - device.position_stamp > TRILAT_STALE_AFTER
+            elif device.position_status != positioning.STATUS_STALE and positioning.fix_is_stale(
+                device.position_stamp, nowstamp
             ):
                 device.position_status = positioning.STATUS_STALE
         if len(state_by_device) > tracked:
@@ -1784,10 +1781,10 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         recorder = getattr(self, "history_recorder", None)
         if recorder is None:
             return
-        if self._trilat_anchors:
-            recorder.record_layout(history_wiring.layout_from_anchors(self._trilat_anchors))
-        # Always offered, even when empty, so a later session that deleted every shape
-        # is recorded as such (the recorder writes only snapshots that changed).
+        # Both are always offered, even when empty, so a later session that removed every
+        # scanner position or shape is recorded as such (the recorder writes only snapshots
+        # that changed).
+        recorder.record_layout(history_wiring.layout_from_anchors(self._trilat_anchors))
         rooms = getattr(self, "_rooms", None) or {}
         recorder.record_rooms(positioning.room_layout(rooms, (getattr(s, "area_id", None) for s in self.get_scanners)))
 

@@ -185,26 +185,54 @@ class Stats:
 
 
 class Layout:
-    """Scanner positions over time: the latest position known at or before a moment."""
+    """
+    Scanner positions over time.
+
+    Bermuda records the whole layout each time it changes (all rows of one
+    snapshot share a ``ts``, listed in the file's ``layout_snapshots``), so
+    a scanner missing from a later snapshot was removed: as of ``ts`` the
+    layout is the latest snapshot at or before it. Files written before
+    snapshots hold only the scanners that changed, each row updating the
+    layout from then on; a file may have those rows first and snapshots
+    after. Before the first row of any kind, the earliest layout is used.
+    """
 
     def __init__(self) -> None:
         self._by_scanner: dict[str, list[tuple[float, float, float, str | None]]] = {}
+        self._snapshots: list[float] = []
 
     def add(self, address: str, ts: float, x: float, y: float, floor_id: str | None) -> None:
         rows = self._by_scanner.setdefault(address.lower(), [])
         bisect.insort(rows, (ts, x, y, floor_id), key=lambda r: r[0])
+
+    def mark_snapshot(self, ts: float) -> None:
+        """Declare the rows at ``ts`` a whole layout: scanners without a row then are not placed from then on."""
+        if ts not in self._snapshots:
+            bisect.insort(self._snapshots, ts)
 
     def __len__(self) -> int:
         """Number of scanners with a known position."""
         return len(self._by_scanner)
 
     def position(self, address: str, ts: float) -> tuple[float, float, str | None] | None:
-        """``(x, y, floor_id)`` of a scanner as of ``ts``, or its earliest known position, or None."""
+        """``(x, y, floor_id)`` of a scanner as of ``ts`` (see the class docstring), or None if it is not placed."""
         rows = self._by_scanner.get(address.lower())
         if not rows:
             return None
-        i = bisect.bisect_right([r[0] for r in rows], ts) - 1
-        _, x, y, floor_id = rows[max(i, 0)]
+        stamps = [r[0] for r in rows]
+        i = bisect.bisect_right(stamps, ts) - 1
+        k = bisect.bisect_right(self._snapshots, ts) - 1
+        if k >= 0:
+            # The latest snapshot at or before ts, and any (older-format) row since.
+            if i < 0 or stamps[i] < self._snapshots[k]:
+                return None
+        elif i < 0:
+            # Before the scanner's first row: its earliest known position (from the first snapshot
+            # if it has no older-format row before that).
+            if self._snapshots and stamps[0] >= self._snapshots[0]:
+                return self.position(address, self._snapshots[0])
+            i = 0
+        _, x, y, floor_id = rows[i]
         return x, y, floor_id
 
 
@@ -362,10 +390,14 @@ def load_markers(conn: sqlite3.Connection, device_address: str | None = None) ->
 
 
 def load_layout(conn: sqlite3.Connection) -> Layout:
-    """Scanner positions recorded alongside the samples."""
+    """Scanner positions recorded alongside the samples (snapshots, or the older changed-only rows)."""
     layout = Layout()
     for address, ts, x, y, floor_id in conn.execute("SELECT scanner_address, ts, x, y, floor_id FROM scanner_layout"):
         layout.add(address, ts, x, y, floor_id)
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "layout_snapshots" in tables:
+        for (ts,) in conn.execute("SELECT ts FROM layout_snapshots"):
+            layout.mark_snapshot(ts)
     return layout
 
 

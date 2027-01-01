@@ -21,6 +21,7 @@ from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry, MockEntityPlatform
 
 from custom_components.bermuda import positioning, sensor
+from custom_components.bermuda import entity as entity_module
 from custom_components.bermuda.bermuda_device import BermudaDevice
 from custom_components.bermuda.const import (
     CONF_ROOM_POLYGONS,
@@ -58,7 +59,7 @@ class Clock:
 @pytest.fixture
 def clock(monkeypatch) -> Clock:
     clock = Clock()
-    monkeypatch.setattr(sensor, "monotonic_time_coarse", clock)
+    monkeypatch.setattr(entity_module, "monotonic_time_coarse", clock)
     return clock
 
 
@@ -353,7 +354,8 @@ def test_history_layout_records_rooms_with_scanner_flags():
         get_scanners=[SimpleNamespace(area_id="kitchen"), SimpleNamespace(area_id=None)],
     )
     BermudaDataUpdateCoordinator._record_history_layout(coordinator)
-    recorder.record_layout.assert_not_called()
+    # No placed scanners: an empty layout is offered, so removing every scanner position is recorded.
+    recorder.record_layout.assert_called_once_with({})
     rooms = recorder.record_rooms.call_args.args[0]
     assert {area: value[2] for area, value in rooms.items()} == {"kitchen": True, "pantry": False, "bedroom": False}
     # Without shapes an empty set is offered, so deleting every shape is recorded too.
