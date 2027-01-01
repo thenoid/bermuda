@@ -6,7 +6,7 @@
 
 - Track bluetooth devices by Area (Room) in [Home Assistant](https://home-assistant.io/), using [ESPHome](https://esphome.io/) [Bluetooth Proxies](https://esphome.io/components/bluetooth_proxy.html) and Shelly Gen2 or later devices.
 
-- (experimental) Estimate device positions! Like, on a map. Roughly. See [Trilateration (experimental)](#trilateration-experimental).
+- Experimental and opt-in (off by default): estimate a rough x/y position for each device from scanners whose positions you enter, for a dot on a floorplan or on HA's map. Expect errors of a few metres. See [Position (trilateration)](#position-trilateration).
 
 
 [![GitHub Release][releases-shield]][releases]
@@ -85,36 +85,71 @@ for any person/user.
 
 ![Assign a Bermuda sensor for Person tracking](img/screenshots/person-tracker.png)
 
-## Trilateration (experimental)
+## Position (trilateration)
+
+> [!NOTE]
+> **Experimental and opt-in.** Everything in this section is off by default.
+> With it off there are no new entities and no extra work in the update loop,
+> and the Area, Floor, Distance and device_tracker entities work as before.
+> The one change that applies to everyone is in
+> [Scanner identity](#scanner-identity-addresses-that-change): saved RSSI
+> offsets now follow a scanner whose address changes.
 
 Bermuda can estimate a rough x/y position for each tracked device from its
-distances to scanners whose positions you have entered. It is off by default,
-and when it is off nothing else in Bermuda changes.
+distances to scanners whose positions you have entered. You can show it as a
+dot on a floorplan, have Bermuda name the room the dot is in (including rooms
+that have no scanner), show it on Home Assistant's map, and keep a history of
+it to measure how accurate it is in your home.
 
-**Be realistic about what you get.** BLE distances are noisy, so expect the
-estimate to be off by **roughly 2-3 metres** (sometimes more), even after
-calibration and even for a device that isn't moving. It is a *rough dot on a
-floorplan*. It is **not** better room tracking: your Area and Floor sensors
-still come from the usual nearest-scanner logic, and position never changes
-them.
+**Be realistic about what you get.** BLE distances are noisy. Expect the dot
+to be off by **about 2-3 m** typically and 5 m or more at times, even after
+calibration and even for a device that is not moving. It is a *rough dot on a
+floorplan*, not better room tracking: the Area and Floor sensors still come
+from the usual nearest-scanner logic (or the optional floor vote below), and
+the position never changes them.
 
-### What you need
+The parts, in the order you would set them up:
 
-- At least **3 placed scanners on each floor** you want positions on, and
-  more is better. Floors with fewer get no fix (status `insufficient_anchors`).
+1. [Turn it on and place your scanners](#turn-it-on-and-place-your-scanners)
+2. [Scanner identity](#scanner-identity-addresses-that-change) (nothing to do; how saved settings follow a scanner)
+3. [The Position sensor](#the-position-sensor), and [putting it on a floorplan](#putting-it-on-a-floorplan)
+4. [Floor vote](#floor-vote-optional) (optional)
+5. [Calibration](#calibration) (strongly recommended)
+6. [Room shapes and the Position area sensor](#room-shapes-and-the-position-area-sensor) (optional)
+7. [Map position tracker](#map-position-tracker-latitudelongitude) (optional)
+8. [Position history](#position-history) (optional)
+9. [Measuring accuracy](#measuring-accuracy-the-marked-spot-walkthrough) (the walkthrough and `scripts/trilat_eval.py`)
+
+### Turn it on and place your scanners
+
+**What you need:**
+
+- At least **3 placed scanners on each floor** you want positions on; more is
+  better. A floor with fewer gets no position (status `insufficient_anchors`).
 - Scanners **spread out** around the floor, not all along one wall or in a
   line (a line gives status `collinear` and a much worse accuracy).
-- Your Areas assigned to Floors in HA, if you have more than one floor.
-- **Calibrate first**: set the global reference power and attenuation, then the
-  per-scanner RSSI offsets (the Calibration steps in Bermuda's options, or the
-  `bermuda.calibration_*` actions described in [calibration.md](docs/calibration.md),
-  which fit them from a few measured spots). Bad distances make a bad position,
-  however many scanners you have.
+- Every scanner in an Area, and your Areas assigned to Floors if you have more
+  than one floor.
+- A tape or laser measure and a floor plan.
 
-### Entering scanner positions
+**Choose one coordinate frame, in metres, for the whole home.**
 
-In Bermuda's options choose **Trilateration: scanner positions**, tick
-**Enable trilateration**, and give each scanner an `x` and a `y` in metres:
+- Pick an origin that every floor shares, for example the north-west corner
+  of the house at every level, with x and y pointing the same way on every
+  floor.
+- If the top-left corner of your floorplan image is the origin, with x to the
+  right and y down the image, the floorplan card examples below become simple
+  scaling, and the map output's default (**y grows down the floorplan**) fits.
+- There is no z (height). Each floor is solved on its own, in the same x/y
+  frame, using only the placed scanners on the floor of the device's current
+  Area. A scanner whose Area has no Floor is only used for devices whose Area
+  has no Floor either (a garage or outdoor area, say). In a home with no
+  Floors at all, every placed scanner is used.
+
+**Enter the positions.** In **Settings > Devices & services > Bermuda >
+Configure**, choose **Trilateration: scanner positions**, tick **Enable
+trilateration**, and give each scanner an `x` and a `y` in metres, one row per
+scanner by name:
 
 ```yaml
 Kitchen Proxy:
@@ -126,34 +161,72 @@ Lounge Proxy:
 Garage Proxy: null   # not placed
 ```
 
-- Use **one coordinate frame for the whole home**. Pick an origin corner that
-  all floors share (say the north-west corner of the house, at every level),
-  with x and y pointing the same way on every floor. There is no z: each floor
-  is solved on its own, using only the scanners on the floor of the device's
-  current Area.
-- If the top-left corner of your floorplan image is the origin, with x to the
-  right and y down the image, the card examples below become simple scaling.
-- Submit shows a preview (and warns about floors with fewer than 3 scanners);
-  tick Save and Close to save.
+Submit shows a preview (placed scanners per floor, with a warning for floors
+with fewer than 3); tick **Save and Close** and Submit to save. Saving
+reloads Bermuda. Scanners that are offline when you save keep their saved
+positions, and setting a row to `null` removes that scanner's position.
 
-Because a device's floor comes from its Area, a wrong floor (typically near
+Because the floor comes from the device's Area, a wrong Area (typically near
 the stairs, or straight above a scanner on the floor below) gives a
-wrong-floor fix or no fix. The **Floor vote (experimental)** option in Global
-settings helps here: it chooses the floor from how well each floor's *group*
-of scanners hears the device, rather than from the single nearest scanner.
+wrong-floor position or none. The [floor vote](#floor-vote-optional) helps
+with that.
+
+### Scanner identity: addresses that change
+
+Scanner positions and per-scanner RSSI offsets are saved by the scanner's
+address, together with the scanner's `unique_id`. Some scanners change address:
+since ESPHome 2025.3, proxies report their Bluetooth MAC instead of their WiFi
+MAC. When a saved address no longer matches any scanner, Bermuda matches the
+saved entry by the scanner's `unique_id` (and its known Bluetooth and WiFi
+MACs) instead, so the position and the offset follow the physical scanner.
+There is nothing to configure. Entries for scanners that are offline are kept,
+not deleted, and editing offsets or positions never drops them.
+
+This applies to RSSI offsets whether or not trilateration is on. If one of
+your proxies changed address before this version, the offset you saved under
+its old address was being ignored, and now applies again, which changes that
+scanner's distances. Bermuda logs this once at INFO level for each such
+scanner; re-save the offsets (**Calibration 2: Scanner RSSI Offsets**) to store
+them under the current address.
 
 ### The Position sensor
 
-Each tracked device gets a **Position** sensor, **disabled by default**.
-Enable it on the devices you want on a map.
+While trilateration is enabled, each tracked device gets a **Position**
+sensor (for example `sensor.my_phone_position`), **disabled by default**.
+Enable it on the devices you want on a floorplan.
 
-- The **state** is the estimated accuracy in metres (to 0.5 m). It is
-  `unknown` when there is no usable fix.
-- The **attributes** are `x` and `y` (metres, to 0.1 m), `floor_id`,
-  `floor_name`, `anchors` (how many scanners were used), `method`
-  (`centroid` or `lsq`) and `status`: `ok`, `collinear`, `insufficient_anchors`,
-  `not_converged` or `stale` (no fresh fix for 30 seconds). `x` and `y` are
-  only set for `ok` and `collinear`.
+- The **state** is the estimated accuracy in metres (to the nearest 0.5 m), or
+  `unknown` when there is no usable position.
+- The **attributes** are:
+  - `x` and `y`: the position in metres, to 0.1 m, in your frame;
+  - `floor_id` and `floor_name`: the floor whose scanners gave the position;
+  - `anchors`: how many scanners were used;
+  - `method`: `centroid` (the default weighted centroid) or `lsq` (a
+    least-squares refinement, tried only with 4 or more well-spread scanners
+    and kept only when it fits the distances at least as well);
+  - `status`: `ok`, `collinear`, `insufficient_anchors`, `not_converged`, or
+    `stale` (no fresh position for 30 seconds).
+
+  `x` and `y` are only set while the status is `ok` or `collinear`.
+- The dot is lightly smoothed. It is published at once when it moves by more
+  than 0.5 m (or half the accuracy, if that is larger) or when its status or
+  floor changes; smaller changes are published at most once per **Update
+  Interval** (in **Global Options**).
+
+**Not recorded.** Home Assistant's recorder never stores `x`, `y` or
+`anchors`, so your database does not fill up with a trail of where everyone
+walked. The accuracy state and the other attributes are recorded as for any
+sensor; to keep the Position sensors out of the database entirely:
+
+```yaml
+recorder:
+  exclude:
+    entity_globs:
+      - sensor.*_position
+```
+
+To keep a trail on purpose, use [Position history](#position-history), which
+writes to its own file or InfluxDB, never to the recorder.
 
 ### Putting it on a floorplan
 
@@ -211,38 +284,88 @@ rules:
           cy: "${ entity.attributes.y == null ? -1000 : entity.attributes.y * 100 }"
 ```
 
+### Floor vote (optional)
+
+Normally a device's Area, and so its Floor, is simply that of the nearest
+scanner. One scanner straight through the floor below can then beat the
+several scanners in the room the device is really in. **Floor vote
+(experimental)** in **Global Options** (off by default) changes that:
+
+- Bermuda first scores each floor by its nearest few heard scanners together
+  (the nearest 3, weighted towards the nearest).
+- It only changes floor when another floor scores clearly better (by 10 %)
+  for 3 updates in a row, so it does not flap on the stairs.
+- It then picks the Area among that floor's scanners as usual.
+
+Unlike the rest of this section, the floor vote **does** change the Area and
+Floor sensors (that is its purpose), so try it and compare. It needs your
+Areas assigned to Floors and has no effect otherwise. The per-floor scores at
+the last floor change are in the `floor_vote` attribute of each device's
+**Area Switch Diagnostic** sensor; the live scores are in the
+`bermuda.dump_devices` output.
+
+### Calibration
+
+Good distances matter more than anything else here: in simulations,
+calibration made more difference to accuracy than any solver setting. Two
+settings turn signal strength into distance: the **attenuation** (how fast the
+signal fades, for the whole home; default 3) and a per-scanner **RSSI
+offset** (some scanners simply hear everything a few dB louder or quieter).
+
+You can set them by hand in Bermuda's options (**Calibration 1: Global** and
+**Calibration 2: Scanner RSSI Offsets**), but with more than a few scanners
+the **calibration helper** is far easier: you stand with your phone at a few
+measured spots, and Bermuda fits the attenuation and every placed scanner's
+offset to what it heard.
+
+- `bermuda.calibration_capture` records one spot (`device`, `x`, `y`,
+  `floor`, `duration_s`, default 60 s). Spots are saved and survive restarts.
+- `bermuda.calibration_solve` shows what it would change and how much the
+  position error of your spots would improve (including a cross-validated
+  estimate); call it again with `apply: true` to save the new values.
+- `bermuda.calibration_status` lists the saved spots; `bermuda.calibration_clear`
+  deletes one (`capture_id`) or all of them.
+
+These actions need an administrator (scripts and automations can always use
+them). The helper fits the attenuation and the offsets only; it keeps each
+device's reference power as it is. Step-by-step instructions, scripts and how
+to read the results are in [docs/calibration.md](docs/calibration.md).
+
 ### Room shapes and the Position area sensor
 
 The Area sensor can only ever name a room that has a scanner in it. If you
 draw your rooms' outlines, Bermuda can also say which room the *position* is
-in, so rooms **without** a scanner (a foyer, a closet, a bathroom, the porch)
-become reachable. This is a **separate Position area sensor** per device
-(disabled by default, and only created while trilateration is on and at least
-one room has a shape). It never changes the Area or Floor sensors.
+in, so rooms **without** a scanner (a hallway, a closet, a bathroom, the
+porch) become reachable. This is a **separate Position area sensor** per
+device (for example `sensor.my_phone_position_area`), disabled by default and
+only created while trilateration is on and at least one room has a shape. It
+never changes the Area or Floor sensors.
 
-**Measuring.** Use the same coordinates (metres, same origin, same x and y
-directions) as your scanner positions. Walk around each room and write down
-its corners in order, clockwise or anticlockwise. Measuring inside the walls
-is fine: a position within 30 cm of a room still counts as in it. Rooms may
+**Measuring.** Use the same frame as your scanner positions (metres, same
+origin, same x and y directions). Walk around each room and write down its
+corners in order, clockwise or anticlockwise. Measuring inside the walls is
+fine: a position within 30 cm outside a room still counts as in it. Rooms may
 touch but should not overlap. L-shaped and other non-rectangular rooms are
 fine; rooms with holes are not supported (draw the parts as separate rooms).
 
 **Entering.** In Bermuda's options choose **Room shapes (Position area)**,
 pick an area (the list shows which have a shape and which have no scanner),
-and type its corners as `x,y` pairs separated by `;`, for example:
+and type its corners as `x,y` pairs separated by `;` (or one per line), for
+example:
 
 ```text
 0,0; 4.2,0; 4.2,3.5; 0,3.5
 ```
 
-The floor is the area's floor unless you choose another; if you later move
-the area to another floor in Home Assistant, its shape moves with it (a floor
-you chose yourself stays). You can edit several rooms before ticking **Save
-and Close**; only the rooms you edit change, and saving a room with no corners
-deletes its shape. The preview lists every floor's areas with and without
-shapes, and warns about overlapping rooms. A shape whose area you have since
-deleted is not used; it stays in the list, marked "deleted area", so you can
-clear it.
+- The floor is the area's floor unless you choose another. If you later move
+  the area to another floor in Home Assistant, its shape moves with it (a
+  floor you chose yourself stays).
+- You can edit several rooms before ticking **Save and Close**; only the rooms
+  you edit change, and saving a room with no corners deletes its shape.
+- The preview lists every floor's areas with and without shapes, and warns
+  about overlapping rooms.
+- A shape whose area you have since deleted is not used; it stays in the list,
+  marked "deleted area", so you can clear it.
 
 **What the sensor shows.** The **state** is the area's name, or `unknown`
 when there is no current position or it is outside every drawn room. The
@@ -250,72 +373,19 @@ attributes are `area_id`, `floor_id` and `confidence` (0-1): the share of the
 position's accuracy circle that falls inside that room. Because the whole
 accuracy circle is used, a small room such as a closet is only chosen once the
 position is accurate enough to tell it from the room next door. The room only
-changes when the new room clearly wins, or keeps winning for three updates,
-so it does not flicker at a doorway. Draw the rooms around a scannerless room
-too: otherwise anything near it can only be "in it" or "nowhere".
+changes when the new room clearly wins, or keeps winning for 3 updates, so it
+does not flicker at a doorway. Draw the rooms around a scannerless room too:
+otherwise anything near it can only be "in it" or "nowhere".
 
-To see how well it works in your home, record marked spots with an `area` (see
-[the marked-spot walkthrough](docs/trilateration-walkthrough.md)); the
-evaluation script then reports the position's room against the Area sensor,
-separately for rooms with and without a scanner.
-
-### Privacy and history
-
-The HA recorder **never stores the coordinates**: `x`, `y` and `anchors` are
-excluded from recording, so your database does not fill up with a trail of
-where everyone walked. The accuracy state and the other attributes are
-recorded as for any sensor; to keep the Position sensors out of the database
-entirely:
-
-```yaml
-recorder:
-  exclude:
-    entity_globs:
-      - sensor.*_position
-```
-
-Keeping a history of positions is a separate, opt-in option: **Position
-history** in Bermuda's options. It is off by default, records only the devices
-you choose, and writes to its own SQLite file or to an InfluxDB server, never
-to the HA recorder. To measure how accurate the estimates are in your home,
-see [the marked-spot walkthrough](docs/trilateration-walkthrough.md).
-
-### On HA's map (latitude/longitude, experimental)
+### Map position tracker (latitude/longitude)
 
 If you'd rather see the dot on Home Assistant's own map than on a floorplan,
 open Bermuda's options, choose **Map output (latitude/longitude)** and tick
-**Enable map output** (trilateration must be on too). Each tracked device then
-gets a separate **Map position** tracker (`device_tracker.<device>_map_position`),
-**disabled by default**: enable it on the devices you want on the map. The
-usual Bermuda tracker is not changed and still has no coordinates.
-
-Tell Bermuda where your floorplan sits on the globe:
-
-- **Anchor latitude/longitude**: where your scanner positions' origin (0, 0)
-  is, for example the house corner you measured from. In most map apps you can
-  right-click or long-press a spot to copy its coordinates. Leave both empty to
-  use Home Assistant's home location (fine if that is close to your origin).
-- **Rotation**: the compass direction the *top* of your floorplan faces, in
-  degrees clockwise from north (0 north, 90 east, 180 south, 270 west). Lay a
-  satellite view beside your plan and turn it until the walls line up, or read
-  the compass direction of one long wall off the map.
-- **y grows down the floorplan**: ticked (the default) if y increases towards
-  the bottom of the plan, like the image-style frame suggested above; unticked
-  if y increases upwards.
-- **Scale**: metres per unit of your scanner positions (leave at 1 for metres).
-
-A quick check: stand at the origin, then walk a few metres along your x axis,
-and see that the dot moves the same way on the map.
-
-The tracker's state is `home`, another zone's name, or `not_home`, worked out
-by HA from the coordinates. With no usable fix (too few scanners, or no fresh
-fix for 30 seconds) it has no coordinates and its state is `unknown`: it does
-*not* keep showing the last position, because a device that has left the house
-simply stops being heard. As for the Position sensor, the recorder never stores
-its `latitude`, `longitude` or `gps_accuracy`, so the map card cannot draw a
-trail of past positions for it.
-The anchor is your home's GPS position, so Bermuda's diagnostics download and
-redacted `dump_devices` output mask it (and the scanner positions).
+**Enable map output** (off by default; trilateration must be on too). Each
+tracked device then gets a separate **Map position** tracker (for example
+`device_tracker.my_phone_map_position`), **disabled by default**: enable it on
+the devices you want on the map. The usual Bermuda tracker is not changed and
+still has no coordinates.
 
 > [!WARNING]
 > **Do not attach a Map position tracker to a Person** unless you understand
@@ -324,6 +394,34 @@ redacted `dump_devices` output mask it (and the scanner positions).
 > person count; Bermuda's own tracker avoids this on purpose (see
 > [#761](https://github.com/agittins/bermuda/issues/761)). Keep using the usual
 > Bermuda tracker for presence, and use Map position only for display.
+
+Tell Bermuda where your floorplan sits on the globe:
+
+- **Anchor latitude/longitude**: where your frame's origin (0, 0) is, for
+  example the house corner you measured from. In most map apps you can
+  right-click or long-press a spot to copy its coordinates. Leave both empty
+  to use Home Assistant's home location (fine if that is close to your
+  origin).
+- **Rotation (degrees)**: the compass direction the *top* of your floorplan
+  faces, clockwise from north (0 north, the default; 90 east; 180 south; 270
+  west). Lay a satellite view beside your plan and turn it until the walls
+  line up, or read the compass direction of one long wall off the map.
+- **y grows down the floorplan**: ticked (the default) if y increases towards
+  the bottom of the plan, like the image-style frame suggested above; unticked
+  if y increases upwards.
+- **Scale (metres per unit)**: leave at 1 (the default) for positions in
+  metres.
+
+A quick check: stand at the origin, then walk a few metres along your x axis,
+and see that the dot moves the same way on the map.
+
+The tracker's state is `home`, another zone's name, or `not_home`, worked out
+by HA from the coordinates. With no usable position (too few scanners, or none
+fresh for 30 seconds) it has no coordinates and its state is `unknown`: it does
+*not* keep showing the last position, because a device that has left the
+house simply stops being heard. As for the Position sensor, the recorder never
+stores its `latitude`, `longitude` or `gps_accuracy`, so the map card cannot
+draw a trail of past positions for it.
 
 Show it with a [map card](https://www.home-assistant.io/dashboards/map/) that
 lists the entities explicitly, so only the devices you chose appear:
@@ -334,6 +432,95 @@ entities:
   - device_tracker.my_phone_map_position
 default_zoom: 20
 ```
+
+### Position history
+
+**Position history** in Bermuda's options (default **Off**) keeps a history of
+the estimated positions of the devices you choose, together with the raw
+distance to every scanner, so you can measure accuracy or chart it. It never
+writes to the HA recorder, and it needs trilateration to be set up.
+
+- **Position history**: **Off**, **SQLite file** or **InfluxDB**. Changing it
+  reloads Bermuda.
+- **Devices to record**: empty by default, and **nothing is recorded until
+  you pick devices** (markers, below, are still written). Pick only the few
+  you want to test: each device adds roughly 2-90 MB per day.
+- Each chosen device is recorded at most every 2 s and at least every 30 s
+  while it is heard (a move under 0.5 m with nothing else changed is
+  skipped), with the position, its status, the device's Area, and per scanner
+  the distance, its age and the raw RSSI. The scanner positions are recorded
+  too.
+
+**SQLite file** (the easier choice, and the one the evaluation script reads)
+writes to `<your HA config folder>/bermuda/position_history.sqlite`, in
+batches, off the event loop. **Keep history for** (default 7 days) deletes
+older rows every hour, and **Maximum file size** (default 1024 MB) deletes the
+oldest rows once the file reaches it (you will see a warning in the log).
+Markers, the scanner layout and the room shapes are never deleted.
+
+**InfluxDB** (2.x, or 3.x through its v2 write API) writes to a server you
+already run, for example for Grafana. Fill in the **InfluxDB URL** (for
+example `http://192.168.1.10:8086`), **organisation** (required: InfluxDB 2.x
+needs it for every write; InfluxDB 3 ignores it, so any value will do),
+**bucket** (it must already exist) and an **API token** with write access to
+the bucket. Untick **Verify SSL certificate** only for an `https` server with
+a self-signed certificate.
+
+- When you Submit, Bermuda checks the settings by writing one `bermuda_check`
+  point and tells you if the server can't be reached, the token is refused,
+  the bucket doesn't exist or the write is refused (with InfluxDB's own
+  message). Nothing is saved until the check passes.
+- The token is never shown again after you save it; leave the field empty to
+  keep it, or tick **Remove the saved token**. Choosing **Off** also deletes
+  it. To clear the URL, organisation or bucket, empty the field and submit.
+- The data lands in four measurements: `bermuda_position` (the dot),
+  `bermuda_range` (the distance to each scanner), `bermuda_marker` (your
+  markers) and `bermuda_scanner` (where the scanners are). Room shapes are
+  only kept in the SQLite file.
+
+**Markers.** The `bermuda.record_marker` action writes a ground-truth marker
+("I am standing at this spot now") into the history: `label`, and optionally
+`x` and `y`, `floor`, `area`, `device`, `note` and `duration_s`. `floor`,
+`area` and `device` take an id or a name. Without `duration_s`, a marker lasts
+until the next one. It fails with "Position history is off" when history is
+off, needs an administrator (scripts and automations can always use it), and
+answers within a few seconds: if the history can't be written right then, the
+marker is queued and written with the next flush (`status: queued`). The
+[walkthrough](docs/trilateration-walkthrough.md) shows how to use it.
+
+### Measuring accuracy: the marked-spot walkthrough
+
+To see how good the positions are in *your* home, follow
+[docs/trilateration-walkthrough.md](docs/trilateration-walkthrough.md). In
+short: calibrate first, turn on Position history (SQLite file) for the device
+you will carry, stand at about 10 measured spots per floor while recording a
+marker at each, then run the evaluation script on a copy of the history file:
+
+```sh
+python3 scripts/trilat_eval.py walkthrough.sqlite --list
+python3 scripts/trilat_eval.py walkthrough.sqlite --device "My Phone"
+python3 scripts/trilat_eval.py walkthrough.sqlite --device "My Phone" --replay
+```
+
+`scripts/trilat_eval.py` needs only Python 3.11+ and its standard library (not
+Home Assistant). It reports, per spot and overall, the median and 90th
+percentile position error, how often the true spot was inside the reported
+accuracy, how often the Area and floor were right and, with room shapes, how
+often the position's room was right in rooms with and without a scanner.
+`--replay` re-solves every recorded sample with other solver settings, so you
+can compare them without walking again.
+
+### Privacy notes
+
+- The recorder never stores `x`, `y`, `anchors`, or the Map position
+  tracker's coordinates (see above).
+- Bermuda's diagnostics download contains no coordinates: device positions
+  are left out, and the scanner positions, room shapes and map anchor (your
+  home's GPS position) are masked, as well as addresses. `bermuda.dump_devices`
+  with `redact: true` does the same; without it, it shows them.
+- The position history file describes your home's layout and where your
+  devices were, second by second. Don't post it publicly; share the
+  evaluation script's summary instead.
 
 ## FAQ
 

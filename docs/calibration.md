@@ -27,7 +27,9 @@ It takes about two minutes per spot. Twenty spots is a good session.
 ## What you need
 
 - Bermuda with **scanner positions** entered (Bermuda's options, "Trilateration:
-  scanner positions"). Calibration compares what each scanner heard with
+  scanner positions"; see the README's
+  [Position (trilateration)](../README.md#position-trilateration) section).
+  Calibration compares what each scanner heard with
   how far away it really was, so it only works for scanners that have a
   position. Scanners without a position are listed in the results and left
   alone.
@@ -80,7 +82,9 @@ data:
   the same way positioning uses them.
 - **Stand still** for the whole `duration_s`. The action finishes when the
   time is up and shows a summary: how many readings each scanner gave, and
-  whether each scanner has a position and is on the same floor.
+  whether each scanner has a position and is on the same floor. (With
+  `wait: false` it returns at once instead; the capture carries on, and
+  **Calibration: status** shows it.)
 - Walk to the next spot and repeat.
 
 Captured spots are saved and survive restarts and Bermuda reloads, so you can
@@ -211,7 +215,7 @@ well it works in practice.
 ### Starting over
 
 **Calibration: clear** (`bermuda.calibration_clear`) deletes all saved spots,
-or only the one whose `id` you give (from the status). Clear and re-capture
+or only the one whose id you give as `capture_id` (the `id` from the status). Clear and re-capture
 after moving or replacing scanners.
 
 ---
