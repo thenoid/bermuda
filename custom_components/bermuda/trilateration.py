@@ -497,7 +497,7 @@ def _ring_start(model: _LogModel, obs: list[Obs]) -> tuple[float, float]:
     The centroid is pulled hard toward a near anchor, often onto the wrong side
     of that circle, where LM has to crawl round it (or stop at the saddle
     there). A start on the circle skips that, so it is the retry when the
-    first run does not reach a proper minimum.
+    first run does not converge.
     """
     near = min(obs, key=lambda o: o.d)
     ring = [
@@ -505,12 +505,6 @@ def _ring_start(model: _LogModel, obs: list[Obs]) -> tuple[float, float]:
         for ang in (2.0 * math.pi * j / LM_RING_STARTS for j in range(LM_RING_STARTS))
     ]
     return min(ring, key=lambda pt: model.cost(*pt))
-
-
-def _at_saddle(model: _LogModel, res: LMResult) -> bool:
-    """Whether an LM result stopped where the true Hessian still has a descent direction."""
-    lo, _ = _sym2_eig(*model.hessian(res.x, res.y))
-    return not lo >= 0
 
 
 def _no_fix(n: int) -> Fix:
@@ -564,9 +558,10 @@ def solve(
     With ``use_lsq`` and at least 4 anchors, the centroid is refined by
     :func:`lm_refine`, started from ``prev`` when that lies near the anchors
     and costs less than the centroid, else from the centroid. Only if that run
-    does not converge, or stops at a saddle, is it retried from the best of a
-    few points on the circle of the shortest range (see :func:`_ring_start`),
-    keeping the better converged run. The LM result (method ``lsq``) is
+    does not converge is it retried from the best of a few points on the
+    circle of the shortest range (see :func:`_ring_start`). A converged run is
+    never at a saddle: :func:`lm_refine` only reports convergence where the
+    true Hessian has no negative curvature. The LM result (method ``lsq``) is
     accepted only if it converged, its cost is no worse than the centroid's,
     and it lies inside the anchor bounding box grown by 2 m. If it did not
     converge (or the refinement failed outright) the centroid is returned with
@@ -628,10 +623,12 @@ def _refine(
     start = _lm_start(model, centroid=(cx, cy), centroid_cost=centroid_cost, prev=prev, box=box)
     res = _lm_run(model, start, LM_MAX_ITER)
     iterations = res.iterations
-    if not res.converged or _at_saddle(model, res):
+    if not res.converged:
+        # Convergence already means a true minimum (escape_saddle found no
+        # descent direction there), so only a run that did not converge is retried.
         retry = _lm_run(model, _ring_start(model, good), LM_MAX_ITER)
         iterations += retry.iterations
-        if retry.converged and (not res.converged or retry.cost < res.cost):
+        if retry.converged:
             res = retry
     if not res.converged:
         return Fix(cx, cy, c_acc, n, METHOD_CENTROID, STATUS_NOT_CONVERGED, iterations)

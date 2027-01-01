@@ -634,28 +634,42 @@ def test_ring_start_is_the_retry_when_the_first_run_does_not_converge(monkeypatc
     assert math.hypot(fix.x - truth[0], fix.y - truth[1]) < 0.05
 
 
-def test_ring_start_is_the_retry_at_a_saddle(monkeypatch):
-    """A run that reports convergence where the true Hessian still curves down is retried from the ring."""
-    runs = _spy_lm_runs(monkeypatch)
-    monkeypatch.setattr(tri, "_at_saddle", lambda _model, _res: True)
-    obs = _obs(CORNERS, 3.0, 4.0)
-    fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
-    assert len(runs) == 2
-    assert all(res.converged for _x0, res in runs)
-    assert fix.method == tri.METHOD_LSQ
-    assert fix.iterations == runs[0][1].iterations + runs[1][1].iterations
-    assert (fix.x, fix.y) == min(((res.x, res.y, res.cost) for _x0, res in runs), key=lambda r: r[2])[:2]
-
-
-def test_at_saddle():
+def test_a_converged_run_is_never_at_a_saddle(monkeypatch):
+    """
+    LM reports convergence only where the true Hessian has no negative
+    curvature, so a converged run needs no saddle check and no ring retry.
+    """
     anchors = [*CORNERS, (6.0, 0.0), (6.0, 10.0)]
     obs = _obs(anchors, 6.0, 5.0, scale=[2.5, 0.4, 2.5, 0.4, 1.0, 1.0])
     model = tri._LogModel(obs, N_ATT, tri.SIGMA0_DB, V_MAX)
-    saddle = tri.LMResult(6.0, 5.0, model.cost(6.0, 5.0), 0.0, True, 1, None)
-    assert tri._at_saddle(model, saddle)
-    res = tri.lm_refine(obs, (6.0, 5.0), n_att=N_ATT, sigma0=tri.SIGMA0_DB, v_max=V_MAX)
+    assert tri._sym2_eig(*model.hessian(6.0, 5.0))[0] < 0  # (6, 5) is a saddle
+    runs = _spy_lm_runs(monkeypatch)
+    fix = tri.solve(obs, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert len(runs) == 1  # started at the saddle (the centroid), and not retried
+    assert runs[0][0] == pytest.approx((6.0, 5.0))
+    res = runs[0][1]
     assert res.converged
-    assert not tri._at_saddle(model, res)
+    assert tri._sym2_eig(*model.hessian(res.x, res.y))[0] >= 0
+    assert (fix.method, fix.iterations) == (tri.METHOD_LSQ, res.iterations)
+
+    # The same holds for every converged run over noisy solves.
+    real = tri._lm_run
+    curvature = []
+
+    def spy(model, x0, max_iter):
+        res = real(model, x0, max_iter)
+        if res.converged:
+            curvature.append(tri._sym2_eig(*model.hessian(res.x, res.y))[0])
+        return res
+
+    monkeypatch.setattr(tri, "_lm_run", spy)
+    rng = random.Random(0)
+    for layout in (CORNERS, GRID_12):
+        for _ in range(100):
+            noisy = _noisy_obs(rng, layout, rng.uniform(0, 18), rng.uniform(0, 10))
+            tri.solve(noisy, n_att=N_ATT, v_max=V_MAX, use_lsq=True)
+    assert len(curvature) > 150
+    assert all(lo >= 0 for lo in curvature)
 
 
 # --- saddle escape directions ---------------------------------------------------------------
