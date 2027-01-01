@@ -503,7 +503,8 @@ class RoomGuess:
         return self.masses.get(area_id, 0.0)
 
 
-NO_GUESS = RoomGuess(None, 0.0, {}, 1.0)
+NO_GUESS = RoomGuess(None, 1.0, {}, 1.0)
+"""No room to be in (none drawn on the floor): certainly outside every drawn room."""
 
 
 def classify(rooms: Sequence[Room], x: float, y: float, accuracy: float | None) -> RoomGuess:
