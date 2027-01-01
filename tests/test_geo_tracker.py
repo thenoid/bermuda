@@ -103,6 +103,7 @@ def _coordinator(hass, devices, options=None):
         have_floors=False,
         options=dict(options or {}),
         device_tracker_created=lambda address: None,
+        async_add_position_consumer=lambda address: lambda: None,  # no solving here
     )
 
 

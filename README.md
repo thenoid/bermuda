@@ -195,6 +195,12 @@ While trilateration is enabled, each tracked device gets a **Position**
 sensor (for example `sensor.my_phone_position`), **disabled by default**.
 Enable it on the devices you want on a floorplan.
 
+Bermuda only works out positions for devices that use them: those with an
+enabled Position sensor, Position area sensor or map position tracker, and
+those chosen for the [position history](#position-history) while it is on.
+So turning trilateration on costs nothing for the devices you leave alone,
+and their positions are not in `bermuda.dump_devices` either.
+
 - The **state** is the estimated accuracy in metres (to the nearest 0.5 m), or
   `unknown` when there is no usable position.
 - The **attributes** are:
@@ -292,9 +298,14 @@ several scanners in the room the device is really in. **Floor vote
 (experimental)** in **Global Options** (off by default) changes that:
 
 - Bermuda first scores each floor by its nearest few heard scanners together
-  (the nearest 3, weighted towards the nearest).
-- It only changes floor when another floor scores clearly better (by 10 %)
-  for 3 updates in a row, so it does not flap on the stairs.
+  (the nearest 3, weighted towards the nearest). Two floors are compared on as
+  many scanners as the smaller one has, so a floor with only one or two
+  scanners (a garage, a shed) is neither penalised nor favoured for its size.
+- It starts from the floor of the nearest scanner (or the current floor) and
+  only moves to another floor when that floor scores clearly better (by 10 %)
+  and no floor scores clearly better than it, and, once it has a floor, only
+  after 3 updates in a row, so it does not flap on the stairs (or go round in
+  circles between floors of different sizes).
 - It then picks the Area among that floor's scanners as usual.
 
 Unlike the rest of this section, the floor vote **does** change the Area and

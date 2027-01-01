@@ -155,6 +155,10 @@ in the coordinator's defaults and its options whitelist.
 - `device_tracker.<device>_map_position` (`geo`), created while
   `trilat_enabled` and `geo_enabled`.
 
+Only devices with one of these enabled, or chosen for the position history
+while it records, are solved; the entities register themselves with the
+coordinator while they are added to HA, so the set is not rebuilt per cycle.
+
 **Actions** (all admin-only; scripts and automations are unaffected):
 
 - `bermuda.record_marker`: a ground-truth marker in the position history.
@@ -215,8 +219,10 @@ These apply whether or not trilateration is enabled:
   extraction and the floor vote (off) are shown not to change which scanner
   wins, the diagnostic text or the side effects.
 - The floor vote is tested on the motivating case (a device in a room whose
-  floor below has a scanner straight underneath it), on stairs flapping, and
-  through a real `BermudaDevice`.
+  floor below has a scanner straight underneath it), on stairs flapping, on
+  floors of different sizes (including three that beat each other in a
+  circle, and seeded random homes with constant readings, which must change
+  floor at most once), and through a real `BermudaDevice`.
 - Solver tests cover collinear layouts, too few anchors, saddles, LM falling
   back to the centroid, and bad parameters never raising.
 - The options flow is walked through HA's flow manager. `tests/test_translations.py`

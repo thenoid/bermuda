@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import random
+import time
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -540,3 +541,100 @@ async def test_scanner_identities_default_when_absent(hass: HomeAssistant):
     coordinator = config_entry.runtime_data.coordinator
     assert coordinator.options[CONF_RSSI_OFFSETS] == {BLE: 4}
     assert coordinator.options[CONF_SCANNER_IDENTITIES] == {}
+
+
+# --- the index-based rewrite gives the same results as the original ---------------------
+
+_POOL = [f"aa:bb:cc:dd:ee:{i:02x}" for i in range(7)]
+
+
+def _spelling(rng, mac):
+    """The same MAC as a user or integration might have stored it."""
+    return rng.choice([mac, mac.upper(), mac.replace(":", "-"), mac.upper().replace(":", "_")])
+
+
+def _random_identity_case(rng):
+    """Random scanners, stored values, unique_ids and updates over a small MAC pool, so rules collide often."""
+
+    def maybe_mac(p_none):
+        return None if rng.random() < p_none else _spelling(rng, rng.choice(_POOL))
+
+    scanners = [
+        SimpleNamespace(
+            address=rng.choice([*_POOL, rng.choice(_POOL).upper(), "hci0", ""]),
+            unique_id=maybe_mac(0.3),
+            address_ble_mac=maybe_mac(0.5),
+            address_wifi_mac=maybe_mac(0.5),
+        )
+        for _ in range(rng.randint(0, 6))
+    ]
+    keys = [_spelling(rng, rng.choice(_POOL)) for _ in range(rng.randint(0, 8))]
+    keys += rng.choice([[], ["hci0"], ["", "junk"]])
+    separate_ids = rng.random() < 0.5
+    stored = {}
+    for key in keys:
+        if separate_ids:
+            stored[key] = rng.randint(-5, 5)
+        else:
+            stored[key] = {"x": rng.randint(0, 9), "unique_id": maybe_mac(0.4)}
+    unique_ids = {key: maybe_mac(0.2) for key in keys if rng.random() < 0.7} if separate_ids else None
+    updates = {}
+    for _ in range(rng.randint(0, 4)):
+        target = rng.choice([*(s.address for s in scanners if s.address), rng.choice(_POOL)])
+        new = None if rng.random() < 0.3 else ({"x": rng.randint(0, 9)} if not separate_ids else rng.randint(-5, 5))
+        updates[_spelling(rng, target) if ":" in target else target] = new
+    return scanners, stored, unique_ids, updates
+
+
+def _matches(result):
+    return {key: (m.key, m.address, m.method, id(m.scanner)) for key, m in result.items()}
+
+
+def test_resolve_and_merge_match_the_reference_on_random_inputs():
+    """3000 seeded random cases: the indexed matcher and the cached merge agree exactly with the originals."""
+    from . import scanner_identity_reference as reference
+
+    for seed in range(3000):
+        rng = random.Random(seed)
+        scanners, stored, unique_ids, updates = _random_identity_case(rng)
+        assert _matches(resolve_scanner_entries(stored, scanners, unique_ids=unique_ids)) == _matches(
+            reference.resolve_scanner_entries(stored, scanners, unique_ids=unique_ids)
+        ), seed
+        merged = merge_scanner_values(stored, updates, scanners, unique_ids=unique_ids)
+        assert merged == reference.merge_scanner_values(stored, updates, scanners, unique_ids=unique_ids), seed
+        # Key order too: the options are saved as the merge leaves them.
+        expected = reference.merge_scanner_values(stored, updates, scanners, unique_ids=unique_ids)
+        assert [list(part) for part in merged] == [list(part) for part in expected], seed
+
+
+def _many_scanners(count):
+    return [
+        SimpleNamespace(
+            address=f"aa:00:00:00:{i // 256:02x}:{i % 256:02x}",
+            unique_id=f"bb:00:00:00:{i // 256:02x}:{i % 256:02x}",
+            address_ble_mac=None,
+            address_wifi_mac=f"bb:00:00:00:{i // 256:02x}:{i % 256:02x}",
+        )
+        for i in range(count)
+    ]
+
+
+def test_merge_of_every_scanner_is_fast_with_many_scanners():
+    """
+    Calibration 2's save updates every scanner at once, on the event loop. 100
+    scanners took about 0.4 s with the original (worse than cubic); it is now
+    about quadratic, tens of milliseconds.
+    """
+    scanners = _many_scanners(100)
+    identities = {s.address: s.unique_id for s in scanners}
+    cases = (
+        ({s.address: 3 for s in scanners}, identities),  # saved under the current addresses
+        ({s.unique_id: 3 for s in scanners}, {}),  # saved under the old WiFi MACs, no identities
+    )
+    for stored, unique_ids in cases:
+        started = time.thread_time()
+        merged, ids = merge_scanner_values(stored, {s.address: 5 for s in scanners}, scanners, unique_ids=unique_ids)
+        elapsed = time.thread_time() - started
+        assert merged == {s.address: 5 for s in scanners}
+        assert ids == identities
+        assert elapsed < 0.25

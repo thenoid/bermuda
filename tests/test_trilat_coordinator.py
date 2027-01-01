@@ -8,18 +8,19 @@ import random
 import statistics
 import time
 from types import MethodType, SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from bluetooth_data_tools import monotonic_time_coarse
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import floor_registry as fr
 from homeassistant.helpers.json import json_dumps
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, MockEntityPlatform
 
-from custom_components.bermuda import positioning
+from custom_components.bermuda import device_tracker, history_wiring, positioning, sensor
 from custom_components.bermuda.bermuda_advert import BermudaAdvert
 from custom_components.bermuda.bermuda_device import BermudaDevice
 from custom_components.bermuda.const import (
@@ -28,6 +29,7 @@ from custom_components.bermuda.const import (
     CONF_GEO_ENABLED,
     CONF_GEO_LATITUDE,
     CONF_GEO_LONGITUDE,
+    CONF_HISTORY_DEVICES,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_ROOM_POLYGONS,
@@ -174,6 +176,8 @@ def _stand_in_coordinator(devices, scanners, positions):
         get_scanners=scanners,
         _trilat_state={},
         trilat_last_step_duration=None,
+        # Every device's position is wanted (as if each had an enabled Position entity).
+        _positions_wanted=frozenset(devices),
     )
     coordinator._trilat_anchors = positioning.build_anchors(coordinator)
     return coordinator
@@ -282,6 +286,59 @@ def test_refresh_positions_forgets_pruned_devices():
     coordinator._trilat_state["gone"] = positioning.TrilatState()
     BermudaDataUpdateCoordinator._refresh_positions(coordinator, now)
     assert set(coordinator._trilat_state) == {TRACKED}
+
+
+def test_only_devices_whose_position_is_wanted_are_solved():
+    """
+    A tracked device with no enabled position entity (and not in the history) is
+    not solved; once it has one it is; when that goes, its fix and state go too.
+    """
+    now = 1000.0
+    scanners = _corner_scanners()
+    wanted = _stand_in_device(TRACKED, _adverts_for((3, 3), scanners, now - 1), scanners[0])
+    other = "22:22:22:22:22:22"
+    unwanted = _stand_in_device(other, _adverts_for((6, 4), scanners, now - 1), scanners[0])
+    coordinator = _stand_in_coordinator({TRACKED: wanted, other: unwanted}, scanners, POSITIONS)
+    coordinator._positions_wanted = frozenset({TRACKED})
+
+    with patch.object(positioning, "solve_device", wraps=positioning.solve_device) as solve_device:
+        BermudaDataUpdateCoordinator._refresh_positions(coordinator, now)
+    assert [call.args[0] for call in solve_device.call_args_list] == [wanted]
+    assert (wanted.position_status, unwanted.position_status) == ("ok", None)
+    assert set(coordinator._trilat_state) == {TRACKED}
+
+    # Its Position sensor is enabled: solved from the next cycle.
+    coordinator._positions_wanted = frozenset({TRACKED, other})
+    BermudaDataUpdateCoordinator._refresh_positions(coordinator, now + 1)
+    assert unwanted.position_status == "ok"
+
+    # ...and disabled again: the fix is cleared and the state forgotten, as for an untracked device.
+    coordinator._positions_wanted = frozenset({TRACKED})
+    with patch.object(positioning, "clear_fix", wraps=positioning.clear_fix) as clear_fix:
+        BermudaDataUpdateCoordinator._refresh_positions(coordinator, now + 2)
+    clear_fix.assert_called_once_with(unwanted)
+    assert set(coordinator._trilat_state) == {TRACKED}
+
+
+def test_refresh_positions_cost_follows_the_wanted_devices_not_the_tracked_ones():
+    """200 tracked devices hearing 10 scanners, 2 of them with a position entity: 2 solves per cycle."""
+    rng = random.Random(7)
+    now = 1000.0
+    coords = {f"aa:00:00:00:01:{i:02x}": (rng.uniform(0, 20), rng.uniform(0, 15)) for i in range(10)}
+    scanners = [_scanner(address) for address in coords]
+    positions = {address: {"x": x, "y": y} for address, (x, y) in coords.items()}
+    devices = {}
+    for index in range(200):
+        address = f"11:22:33:44:{index // 256:02x}:{index % 256:02x}"
+        point = (rng.uniform(0, 20), rng.uniform(0, 15))
+        adverts = [_advert(s, math.dist(point, coords[s.address]), now - 1, address) for s in scanners]
+        devices[address] = _stand_in_device(address, adverts, scanners[0])
+    coordinator = _stand_in_coordinator(devices, scanners, positions)
+    coordinator._positions_wanted = frozenset(list(devices)[:2])
+    with patch.object(positioning, "solve_device", wraps=positioning.solve_device) as solve_device:
+        BermudaDataUpdateCoordinator._refresh_positions(coordinator, now)
+    assert solve_device.call_count == 2
+    assert set(coordinator._trilat_state) == coordinator._positions_wanted
 
 
 def test_refresh_positions_warns_when_slow():
@@ -432,6 +489,7 @@ async def test_positioned_device_in_dump_devices(hass: HomeAssistant):
     now = monotonic_time_coarse()
     device = coordinator._get_or_create_device(TRACKED)
     device.create_sensor = True
+    coordinator.async_add_position_consumer(TRACKED)
     truth = (4.0, 3.0)
     for scanner in scanners:
         xy = CORNERS.get(scanner.address, (5.0, 4.0))
@@ -487,6 +545,71 @@ async def test_disabled_trilateration_leaves_devices_untouched(hass: HomeAssista
     assert coordinator._trilat_state == {}
 
 
+# --- which devices are solved: the position entities and the history ------------------
+
+
+async def test_position_consumers_are_counted_per_device(hass: HomeAssistant):
+    coordinator = await _setup(hass, {CONF_TRILAT_ENABLED: True})
+    assert coordinator._positions_wanted == frozenset()
+    remove_sensor = coordinator.async_add_position_consumer(TRACKED)
+    remove_tracker = coordinator.async_add_position_consumer(TRACKED)
+    assert coordinator._positions_wanted == {TRACKED}
+    remove_sensor()
+    remove_sensor()  # a second call changes nothing
+    assert coordinator._positions_wanted == {TRACKED}, "the map tracker still shows it"
+    remove_tracker()
+    assert coordinator._positions_wanted == frozenset()
+    assert coordinator._position_consumers == {}
+
+
+async def test_position_entities_register_while_added_to_hass(hass: HomeAssistant):
+    """
+    The Position sensor, Position area sensor and map tracker make their device
+    solved while they exist in HA (a disabled entity is never added, and
+    disabling or removing one removes it).
+    """
+    coordinator = await _setup(hass, {CONF_TRILAT_ENABLED: True, CONF_GEO_ENABLED: True})
+    entry = hass.config_entries.async_get_entry("test")
+    device = _tracked(coordinator, "22:22:22:22:22:22")
+    coordinator._position_consumers.clear()  # _tracked registered one for the other tests; count from zero
+    coordinator._update_positions_wanted()
+    registry = er.async_get(hass)
+    entities = {
+        "sensor": [
+            sensor.BermudaSensorPosition(coordinator, entry, device.address),
+            sensor.BermudaSensorPositionArea(coordinator, entry, device.address),
+        ],
+        "device_tracker": [device_tracker.BermudaGeoTracker(coordinator, entry, device.address)],
+    }
+    for domain, domain_entities in entities.items():
+        for entity in domain_entities:
+            # Enabled registry entries, as if the user had enabled the (disabled-by-default) entities.
+            registry.async_get_or_create(domain, DOMAIN, entity.unique_id)
+        await MockEntityPlatform(hass, domain=domain, platform_name=DOMAIN).async_add_entities(domain_entities)
+    await hass.async_block_till_done()
+    assert coordinator._position_consumers == {device.address: 3}
+    assert coordinator._positions_wanted == {device.address}
+
+    for domain_entities in entities.values():
+        for entity in domain_entities:
+            await entity.async_remove()
+    await hass.async_block_till_done()
+    assert coordinator._positions_wanted == frozenset()
+
+
+async def test_history_devices_are_solved_only_while_the_recorder_runs(hass: HomeAssistant):
+    coordinator = await _setup(hass, {CONF_TRILAT_ENABLED: True, CONF_HISTORY_DEVICES: [TRACKED.upper()]})
+    assert coordinator._positions_wanted == frozenset(), "no recorder: nothing records them"
+    recorder = MagicMock()
+    recorder.async_start = AsyncMock(return_value=True)
+    recorder.async_stop = AsyncMock()
+    with patch.object(history_wiring, "build_recorder", return_value=recorder):
+        assert await coordinator.async_start_history()
+    assert coordinator._positions_wanted == {TRACKED}
+    await coordinator.async_stop_history()
+    assert coordinator._positions_wanted == frozenset()
+
+
 # --- the real step inside a real update cycle -----------------------------------------
 
 
@@ -522,6 +645,7 @@ def _tracked(coordinator, address=TRACKED):
     device = coordinator._get_or_create_device(address)
     device.create_sensor = True
     device.create_all_done = True  # no entity creation in these tests
+    coordinator.async_add_position_consumer(address)  # as its enabled Position sensor would
     return device
 
 
