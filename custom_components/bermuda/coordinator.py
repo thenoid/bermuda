@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -53,7 +54,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util.dt import get_age, now
 
-from . import area_selection
+from . import area_selection, positioning
 from .bermuda_device import BermudaDevice
 from .bermuda_irk import BermudaIrkManager
 from .const import (
@@ -71,7 +72,9 @@ from .const import (
     CONF_REF_POWER,
     CONF_RSSI_OFFSETS,
     CONF_SCANNER_IDENTITIES,
+    CONF_SCANNER_POSITIONS,
     CONF_SMOOTHING_SAMPLES,
+    CONF_TRILAT_ENABLED,
     CONF_UPDATE_INTERVAL,
     DEFAULT_ATTENUATION,
     DEFAULT_DEVTRACK_TIMEOUT,
@@ -80,6 +83,7 @@ from .const import (
     DEFAULT_MAX_VELOCITY,
     DEFAULT_REF_POWER,
     DEFAULT_SMOOTHING_SAMPLES,
+    DEFAULT_TRILAT_ENABLED,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
     DOMAIN_PRIVATE_BLE_DEVICE,
@@ -96,6 +100,8 @@ from .const import (
     SAVEOUT_COOLDOWN,
     SIGNAL_DEVICE_NEW,
     SIGNAL_SCANNERS_CHANGED,
+    TRILAT_STALE_AFTER,
+    TRILAT_STEP_WARN,
     UPDATE_INTERVAL,
 )
 from .scanner_identity import MATCH_ADDRESS, resolve_scanner_entries
@@ -267,6 +273,8 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self.options[CONF_UPDATE_INTERVAL] = DEFAULT_UPDATE_INTERVAL
         self.options[CONF_RSSI_OFFSETS] = {}
         self.options[CONF_SCANNER_IDENTITIES] = {}
+        self.options[CONF_TRILAT_ENABLED] = DEFAULT_TRILAT_ENABLED
+        self.options[CONF_SCANNER_POSITIONS] = {}
 
         if hasattr(entry, "options"):
             # Firstly, on some calls (specifically during reload after settings changes)
@@ -285,10 +293,20 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     CONF_SMOOTHING_SAMPLES,
                     CONF_RSSI_OFFSETS,
                     CONF_SCANNER_IDENTITIES,
+                    CONF_TRILAT_ENABLED,
+                    CONF_SCANNER_POSITIONS,
                 ):
                     self.options[key] = val
 
         self.devices: dict[str, BermudaDevice] = {}
+
+        # Trilateration (experimental, off by default). Anchors are the placed scanners,
+        # rebuilt with the scanner list; per-device solver state stays here rather than
+        # on BermudaDevice so it never reaches dump_devices.
+        self._trilat_anchors: dict[str, positioning.Anchor] = {}
+        self._trilat_state: dict[str, positioning.TrilatState] = {}
+        self.trilat_last_step_duration: float | None = None  # seconds
+        self._refresh_trilat_anchors()
         # self.updaters: dict[str, BermudaPBDUCoordinator] = {}
 
         # Register the dump_devices service
@@ -696,6 +714,10 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
 
             self._update_floor_roster(nowstamp)
             self._refresh_areas_by_min_distance()
+
+            # Estimated positions read the area result (for the floor gate), never the reverse.
+            if self.options.get(CONF_TRILAT_ENABLED) and self._trilat_anchors:
+                self._refresh_positions(nowstamp)
 
             # We might need to freshen deliberately on first start if no new scanners
             # were discovered in the first scan update. This is likely if nothing has changed
@@ -1335,6 +1357,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             force = True
         if self._rebuild_scanner_list(force=force):
             self._refresh_scanner_rssi_offsets()
+            self._refresh_trilat_anchors()
 
     def _refresh_scanner_rssi_offsets(self) -> None:
         """
@@ -1387,6 +1410,99 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     match.method,
                 )
             scanner.rssi_offset = offset
+
+    def _refresh_trilat_anchors(self) -> None:
+        """
+        Resolve the saved scanner positions onto the current scanners.
+
+        Like the RSSI offsets this runs only when the scanner list is rebuilt (and
+        at init); a position saved under an address the scanner no longer uses is
+        found again by its stored unique_id, see positioning.build_anchors.
+        """
+        self._trilat_anchors = positioning.build_anchors(self)
+        if self._trilat_anchors:
+            _LOGGER.debug(
+                "Trilateration anchors: %d placed scanners, per floor %s",
+                len(self._trilat_anchors),
+                positioning.placed_per_floor(self._trilat_anchors),
+            )
+
+    def _refresh_positions(self, nowstamp: float) -> None:
+        """
+        Estimate x/y for tracked devices from their ranges to placed scanners.
+
+        Runs after area selection, and only when trilateration is enabled and at
+        least one scanner is placed. A device is solved only if it has an advert
+        newer than at its last solve; otherwise its previous fix ages, and after
+        TRILAT_STALE_AFTER seconds its status becomes "stale". The step is timed,
+        with a (rate-limited) warning if it overruns TRILAT_STEP_WARN.
+        """
+        started = time.perf_counter()
+        anchors = self._trilat_anchors
+        state_by_device = self._trilat_state
+        solved = tracked = 0
+        for address, device in self.devices.items():
+            if not device.create_sensor:
+                continue
+            tracked += 1
+            state = state_by_device.get(address)
+            if state is None:
+                state = state_by_device[address] = positioning.TrilatState()
+            newest = positioning.newest_advert_stamp(device)
+            if newest > state.advert_stamp:
+                state.advert_stamp = newest
+                positioning.solve_device(device, anchors, nowstamp, self.options, state)
+                solved += 1
+            elif (
+                device.position_stamp is not None
+                and device.position_status != positioning.STATUS_STALE
+                and nowstamp - device.position_stamp > TRILAT_STALE_AFTER
+            ):
+                device.position_status = positioning.STATUS_STALE
+        if len(state_by_device) > tracked:
+            # Forget devices that were pruned or are no longer tracked.
+            for address in list(state_by_device):
+                if (device := self.devices.get(address)) is None or not device.create_sensor:
+                    del state_by_device[address]
+        elapsed = time.perf_counter() - started
+        self.trilat_last_step_duration = elapsed
+        if elapsed > TRILAT_STEP_WARN:
+            _LOGGER_SPAM_LESS.warning(
+                "trilat_step_slow",
+                "Position estimation took %.1f ms this cycle (%d devices solved, %d anchors)",
+                elapsed * 1000,
+                solved,
+                len(anchors),
+            )
+
+    def trilat_diagnostics(self, *, redact: bool = True) -> dict:
+        """
+        Summarise trilateration for diagnostics.
+
+        Counts only when redacted: coordinates describe the layout of the home,
+        and redact_data() does not touch numbers.
+        """
+        data: dict = {
+            "enabled": bool(self.options.get(CONF_TRILAT_ENABLED)),
+            "saved_positions": len(self.options.get(CONF_SCANNER_POSITIONS) or {}),
+            "placed_scanners": len(self._trilat_anchors),
+            "placed_scanners_per_floor": positioning.placed_per_floor(self._trilat_anchors),
+            "last_step_ms": None
+            if self.trilat_last_step_duration is None
+            else round(self.trilat_last_step_duration * 1000, 3),
+            "status_histogram": positioning.status_histogram(self.devices.values()),
+        }
+        if not redact:
+            data["anchors"] = {
+                address: {
+                    "name": getattr(anchor.scanner, "name", None),
+                    "x": anchor.x,
+                    "y": anchor.y,
+                    "floor_id": anchor.floor_id,
+                }
+                for address, anchor in self._trilat_anchors.items()
+            }
+        return data
 
     def _rebuild_scanner_list(self, force=False) -> bool:
         """
@@ -1530,6 +1646,11 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 out[address] = device.to_dict()
 
         if redact:
+            # Positions describe the layout of the home, and redact_data() only
+            # rewrites address-like strings, so drop them outright.
+            for device_out in out.values():
+                for key in [k for k in device_out if k.startswith("position_")]:
+                    del device_out[key]
             _stamp_redact = monotonic_time_coarse()
             out = cast("ServiceResponse", self.redact_data(out))
             _stamp_redact_elapsed = monotonic_time_coarse() - _stamp_redact

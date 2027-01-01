@@ -86,10 +86,16 @@ async def test_reload_code_replaces_the_modules(hass: HomeAssistant, bypass_get_
         # loads the real manufacturer yaml files: point the config dir at the repo for that.
         with patch.object(hass.config, "config_dir", str(Path(__file__).parents[1])):
             await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
-            await hass.async_block_till_done()
+            # The new coordinator reads the yaml files in a background task: let it finish
+            # while config_dir still points at the repo, or it races the teardown.
+            await hass.async_block_till_done(wait_background_tasks=True)
         assert setup_bermuda_entry.state == ConfigEntryState.LOADED
         coordinator_module = sys.modules["custom_components.bermuda.coordinator"]
         assert coordinator_module is not old["custom_components.bermuda.coordinator"]
+        # Modules the coordinator imports are reloaded too.
+        for name in ("positioning", "trilateration"):
+            module = f"custom_components.bermuda.{name}"
+            assert sys.modules[module] is not old[module]
         assert type(setup_bermuda_entry.runtime_data.coordinator) is coordinator_module.BermudaDataUpdateCoordinator
         assert hass.services.has_service(DOMAIN, "reload_code")
     finally:

@@ -22,7 +22,8 @@
       "some_active": "You have at least some active devices, this is good.",
       "no_scanners": "You need to configure some bluetooth scanners before Bermuda will have anything to work with. \nAny one of esphome bluetooth_proxy, Shelly bluetooth proxy or local bluetooth adaptor should get you started.",
       "no_devices": "No bluetooth devices are actively being reported from your scanners. \nYou will need to solve this before Bermuda can be of much help.",
-      "invalid_rssi_offset": "Each per-scanner RSSI offset must be a number. Nothing was saved."
+      "invalid_rssi_offset": "Each per-scanner RSSI offset must be a number. Nothing was saved.",
+      "invalid_scanner_position": "Each scanner position must have a numeric `x` and `y` in metres, or be `null` for an unplaced scanner. Nothing was saved."
     },
     "step": {
       "init": {
@@ -83,6 +84,20 @@
         },
         "data_description": {
           "scanner_info": "Leave at zero to accept the global default, or enter a non-zero number to offset the rssi reported by that scanner. Adjust until the estimated distance above matches the actual distance between that scanner and the selected transmitting device. Negative values will increase the distance, positive values will decrease it."
+        }
+      },
+      "trilat_positions": {
+        "title": "Trilateration: scanner positions",
+        "description": "Experimental. Bermuda can estimate a rough x/y position for each tracked device from its distances to scanners whose positions you enter here. Expect errors of a few metres: it is meant for a dot on a floorplan, not better room tracking. Calibrate your RSSI offsets first.\n\nUse one set of coordinates in metres for the whole home (the same origin on every floor). Only scanners on the same floor as a device's current Area are used, so each floor needs at least 3 placed scanners. Give each placed scanner an `x` and a `y` in metres (as indented `x: 1.5` and `y: 4` lines under its name), and set unplaced scanners to `null`. Click Submit to preview, and tick Save and Close to save.\n\n{suffix}",
+        "data": {
+          "trilat_enabled": "Enable trilateration",
+          "scanner_positions": "Scanner positions (metres)",
+          "save_and_close": "Save and Close"
+        },
+        "data_description": {
+          "trilat_enabled": "Estimate positions for tracked devices. Off by default; when off nothing else changes.",
+          "scanner_positions": "One row per scanner, by name. Scanners that are offline keep their saved position. Set a row to `null` to remove a position.",
+          "save_and_close": "Leave unticked to preview your changes; tick and Submit to save them."
         }
       }
     }

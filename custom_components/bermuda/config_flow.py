@@ -36,8 +36,10 @@ from .const import (
     CONF_SAVE_AND_CLOSE,
     CONF_SCANNER_IDENTITIES,
     CONF_SCANNER_INFO,
+    CONF_SCANNER_POSITIONS,
     CONF_SCANNERS,
     CONF_SMOOTHING_SAMPLES,
+    CONF_TRILAT_ENABLED,
     CONF_UPDATE_INTERVAL,
     DEFAULT_ATTENUATION,
     DEFAULT_DEVTRACK_TIMEOUT,
@@ -46,14 +48,22 @@ from .const import (
     DEFAULT_MAX_VELOCITY,
     DEFAULT_REF_POWER,
     DEFAULT_SMOOTHING_SAMPLES,
+    DEFAULT_TRILAT_ENABLED,
     DEFAULT_UPDATE_INTERVAL,
     DISTANCE_INFINITE,
     DOMAIN,
     DOMAIN_PRIVATE_BLE_DEVICE,
     NAME,
     PROJECT_URL,
+    TRILAT_MIN_ANCHORS,
 )
-from .scanner_identity import merge_scanner_values, normalise_address, remap_to_current_scanners
+from .positioning import finite_float, resolve_positions
+from .scanner_identity import (
+    merge_scanner_values,
+    normalise_address,
+    remap_to_current_scanners,
+    scanner_unique_id,
+)
 from .util import mac_redact, rssi_to_metres
 
 if TYPE_CHECKING:
@@ -65,6 +75,27 @@ if TYPE_CHECKING:
     from .coordinator import BermudaDataUpdateCoordinator
 
 # from homeassistant import data_entry_flow
+
+
+def _finite(value):
+    """Voluptuous validator: a finite number (not a boolean), as a float."""
+    if (number := finite_float(value)) is None:
+        raise vol.Invalid("expected a finite number")  # noqa: EM101, TRY003
+    return number
+
+
+# One scanner's position, in metres. Extra keys (eg a pasted unique_id) are dropped.
+_POSITION_SCHEMA = vol.Schema({vol.Required("x"): _finite, vol.Required("y"): _finite}, extra=vol.REMOVE_EXTRA)
+
+
+def finite_position(value) -> tuple[float, float] | None:
+    """Return ``(x, y)`` if ``value`` is a valid position row, else None."""
+    try:
+        xy = _POSITION_SCHEMA(value)
+    except vol.Invalid:
+        return None
+    return xy["x"], xy["y"]
+
 
 # from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
@@ -196,6 +227,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                 "selectdevices": "Select Devices",
                 "calibration1_global": "Calibration 1: Global",
                 "calibration2_scanners": "Calibration 2: Scanner RSSI Offsets",
+                "trilat_positions": "Trilateration: scanner positions",
             },
             description_placeholders=messages,
         )
@@ -582,6 +614,152 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             description_placeholders={"suffix": results_str},
             errors=errors,
         )
+
+    async def async_step_trilat_positions(self, user_input=None):
+        """
+        Enable trilateration and place each scanner at x/y metres (experimental).
+
+        The positions are edited in one ObjectSelector keyed by scanner name, the
+        same UI as the RSSI offsets in calibration2: a form with two fields per
+        scanner would be very long in a large install, and its labels could not be
+        translated because they are scanner names. A placed scanner's row is
+        ``{x: .., y: ..}``, an unplaced one is ``null``.
+
+        Submit without "Save and Close" re-renders the form with a preview table
+        (name, area, floor, placed or not) and a warning for each floor with fewer
+        than TRILAT_MIN_ANCHORS placed scanners. Saving merges into the saved
+        positions (scanner_identity.merge_scanner_values): offline scanners and
+        rows the user deleted keep their saved position, ``null`` removes one, and
+        a value that is not a pair of finite numbers is a form error.
+        """
+        errors: dict[str, str] = {}
+        rows = self._position_rows()
+        saved = resolve_positions(self.options.get(CONF_SCANNER_POSITIONS) or {}, rows.values())
+        form_rows: dict[str, dict[str, float] | None] = {
+            label: (
+                {"x": saved[scanner.address][1], "y": saved[scanner.address][2]} if scanner.address in saved else None
+            )
+            for label, scanner in rows.items()
+        }
+        enabled = self.options.get(CONF_TRILAT_ENABLED, DEFAULT_TRILAT_ENABLED)
+        problem = ""
+
+        if user_input is not None:
+            enabled = bool(user_input.get(CONF_TRILAT_ENABLED, enabled))
+            submitted = user_input.get(CONF_SCANNER_POSITIONS, form_rows)
+            updates, problem = self._parse_positions(submitted, rows)
+            if updates is None:
+                errors[CONF_SCANNER_POSITIONS] = "invalid_scanner_position"
+                if isinstance(submitted, dict):
+                    # Show the user what they typed, so they can correct it.
+                    form_rows = {label: submitted.get(label, value) for label, value in form_rows.items()}
+            else:
+                merged, _ids = merge_scanner_values(
+                    self.options.get(CONF_SCANNER_POSITIONS) or {},
+                    updates,
+                    rows.values(),
+                )
+                if user_input.get(CONF_SAVE_AND_CLOSE):
+                    self.options.update({CONF_TRILAT_ENABLED: enabled, CONF_SCANNER_POSITIONS: merged})
+                    return await self._update_options()
+                # Preview: show the pending (unsaved) positions.
+                pending = resolve_positions(merged, rows.values())
+                form_rows = {
+                    label: (
+                        {"x": pending[scanner.address][1], "y": pending[scanner.address][2]}
+                        if scanner.address in pending
+                        else None
+                    )
+                    for label, scanner in rows.items()
+                }
+
+        placed = {
+            scanner.address for label, scanner in rows.items() if finite_position(form_rows.get(label)) is not None
+        }
+        data_schema = {
+            vol.Optional(CONF_TRILAT_ENABLED, default=enabled): vol.Coerce(bool),
+            vol.Required(CONF_SCANNER_POSITIONS, default=form_rows): ObjectSelector(),
+            vol.Optional(CONF_SAVE_AND_CLOSE, default=False): vol.Coerce(bool),
+        }
+        return self.async_show_form(
+            step_id="trilat_positions",
+            data_schema=vol.Schema(data_schema),
+            description_placeholders={"suffix": problem + self._positions_preview(rows, placed)},
+            errors=errors,
+        )
+
+    def _position_rows(self) -> dict[str, BermudaDevice]:
+        """Return ``{row label: scanner}`` for the current scanners, sorted by name; duplicate names get the address."""
+        scanners = sorted(self._current_scanners(), key=lambda device: (str(device.name).casefold(), device.address))
+        name_counts: dict[str, int] = {}
+        for scanner in scanners:
+            name_counts[str(scanner.name)] = name_counts.get(str(scanner.name), 0) + 1
+        return {
+            (
+                str(scanner.name) if name_counts[str(scanner.name)] == 1 else f"{scanner.name} [{scanner.address}]"
+            ): scanner
+            for scanner in scanners
+        }
+
+    @staticmethod
+    def _parse_positions(submitted, rows: dict) -> tuple[dict[str, dict | None] | None, str]:
+        """
+        Validate submitted ``{row label: {x, y} | null}`` rows.
+
+        Returns ``(updates, "")`` with ``updates`` as ``{scanner address: {"x", "y",
+        "unique_id"} | None}`` for merge_scanner_values, where None deletes. Rows
+        for labels that are not current scanners are ignored. On an invalid row it
+        returns ``(None, message)`` naming the row.
+        """
+        if not isinstance(submitted, dict):
+            return None, "Scanner positions must map each scanner name to an `x` and `y` in metres, or `null`.\n\n"
+        updates: dict[str, dict | None] = {}
+        for label, raw in submitted.items():
+            scanner = rows.get(label)
+            if scanner is None:
+                continue
+            if (
+                raw is None
+                or raw == ""
+                or (isinstance(raw, dict) and all(raw.get(k) in (None, "") for k in ("x", "y")))
+            ):
+                updates[scanner.address] = None
+                continue
+            try:
+                xy = _POSITION_SCHEMA(raw)
+            except vol.Invalid:
+                return (
+                    None,
+                    f"The position for **{label}** must have a numeric `x` and `y` in metres, or be `null`.\n\n",
+                )
+            updates[scanner.address] = {"x": xy["x"], "y": xy["y"], "unique_id": scanner_unique_id(scanner)}
+        return updates, ""
+
+    @staticmethod
+    def _positions_preview(rows: dict, placed: set[str]) -> str:
+        """Markdown table of scanners (name, area, floor, placed) plus per-floor anchor counts and warnings."""
+        table = "|Scanner|Area|Floor|Position|\n|---|---|---|---|\n"
+        floors: dict[str, list[int]] = {}  # floor label: [placed, total]
+        for label, scanner in sorted(
+            rows.items(), key=lambda item: (str(getattr(item[1], "floor_name", None) or "~"), item[0].casefold())
+        ):
+            floor = getattr(scanner, "floor_name", None) or getattr(scanner, "floor_id", None) or "(no floor)"
+            area = getattr(scanner, "area_name", None) or "(no area)"
+            is_placed = scanner.address in placed
+            table += f"|{label}|{area}|{floor}|{'placed' if is_placed else 'unplaced'}|\n"
+            counts = floors.setdefault(floor, [0, 0])
+            counts[0] += int(is_placed)
+            counts[1] += 1
+        summary = "\n"
+        for floor, (n_placed, n_total) in sorted(floors.items()):
+            summary += f"- **{floor}**: {n_placed} of {n_total} scanners placed."
+            if n_placed < TRILAT_MIN_ANCHORS:
+                summary += (
+                    f' <ha-icon icon="mdi:alert-outline"></ha-icon> Trilateration unavailable on floor {floor}'
+                    f" (needs at least {TRILAT_MIN_ANCHORS} placed scanners)."
+                )
+            summary += "\n"
+        return table + summary
 
     def _current_scanners(self) -> list:
         """Return the current scanner devices (those in the coordinator's scanner list)."""

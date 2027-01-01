@@ -152,6 +152,18 @@ class BermudaDevice:
         self.diag_area_switch_floors: str | None = None  # diag_floor_vote as of the last recorded switch
         self.floor_vote_challenger: str | None = None  # latest floor beating the current one, if any
         self.floor_vote_streak: int = 0  # consecutive cycles the current floor has been beaten
+        # Estimated position (experimental trilateration, see positioning.py). Only ever
+        # plain floats/ints/strings, because to_dict() serialises vars(self).
+        self.position_x: float | None = None  # m, display-smoothed
+        self.position_y: float | None = None  # m, display-smoothed
+        self.position_accuracy: float | None = None  # m, unsmoothed
+        self.position_anchors: int | None = None  # ranges the last solve used
+        self.position_method: str | None = None  # "centroid", "lsq" or "none"
+        self.position_status: str | None = None  # trilateration.STATUS_* or "stale"
+        self.position_floor_id: str | None = None  # floor whose scanners were used
+        self.position_stamp: float | None = None  # monotonic stamp of the last solve
+        # The ranges behind the last solve: ((scanner address, distance m, age s), ...)
+        self.position_ranges: tuple[tuple[str, float, float], ...] = ()
         self.adverts: dict[
             tuple[str, str], BermudaAdvert
         ] = {}  # str will be a scanner address OR a deviceaddress__scanneraddress
