@@ -13,6 +13,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bermuda.const import DOMAIN
 from custom_components.bermuda.const import NAME
+from custom_components.bermuda.log_spam_less import BermudaLogSpamLess
 
 # from .const import MOCK_OPTIONS
 from .const import MOCK_CONFIG
@@ -49,6 +50,20 @@ def skip_notifications_fixture():
         patch("homeassistant.components.persistent_notification.async_dismiss"),
     ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def reset_log_spam_less():
+    """
+    Start every test with an empty rate-limited-log cache.
+
+    BermudaLogSpamLess keeps its key cache on the class, so a warning logged by
+    one test would otherwise be suppressed in a later test on the same xdist
+    worker, and tests that assert on that warning would fail depending on order.
+    """
+    BermudaLogSpamLess._keycache.clear()  # noqa: SLF001
+    yield
+    BermudaLogSpamLess._keycache.clear()  # noqa: SLF001
 
 
 # This fixture, when used, will result in calls to
