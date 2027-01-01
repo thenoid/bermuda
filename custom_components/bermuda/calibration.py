@@ -81,8 +81,8 @@ solve.
 Predicted improvement
 ---------------------
 :func:`evaluate_positions` re-solves the position of every capture point with
-``trilateration.solve`` (same-floor placed scanners, as the live pipeline
-does) from distances computed with the current and the proposed parameters,
+``trilateration.solve_ranges`` (same-floor placed scanners and the same solver
+parameters as the live pipeline) from distances computed with the current and the proposed parameters,
 and reports the error against the true spot. That is measured on the data the
 fit was made from, so it is optimistic; :func:`calibrate` also reports a
 leave-one-spot-out figure (each spot evaluated with parameters fitted without
@@ -97,7 +97,7 @@ import statistics
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .trilateration import MIN_ANCHORS, SIGMA0_DB, Obs, solve
+from .trilateration import DEFAULT_PARAMS, Obs, SolverParams, solve_ranges
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -590,6 +590,7 @@ def evaluate_point(
     max_radius: float,
     v_max: float = 3.0,
     min_samples: int = DEFAULT_MIN_SAMPLES,
+    params: SolverParams = DEFAULT_PARAMS,
 ) -> PointError:
     """
     Solve one capture point's position with the given parameters and measure the error.
@@ -597,7 +598,9 @@ def evaluate_point(
     Like the live pipeline it uses only placed scanners on the point's floor
     and drops distances beyond the scanner's own ``max_radius`` (or the global
     ``max_radius`` when it has none); each scanner's range comes from
-    its median raw RSSI at the spot.
+    its median raw RSSI at the spot. It solves with
+    ``trilateration.solve_ranges`` and the same solver ``params`` as the live
+    pipeline, without a warm start (each spot is solved on its own).
     """
     obs: list[Obs] = []
     for scanner, raw in point.rssi.items():
@@ -612,14 +615,7 @@ def evaluate_point(
         if not math.isfinite(distance) or distance > limit:
             continue
         obs.append(Obs(placement.x, placement.y, distance, 0.0))
-    result = solve(
-        obs,
-        n_att=attenuation,
-        v_max=v_max,
-        min_anchors=MIN_ANCHORS,
-        use_lsq=len(obs) >= 4,
-        sigma0=SIGMA0_DB,
-    )
+    result = solve_ranges(obs, n_att=attenuation, v_max=v_max, params=params)
     error = None
     if result.x is not None and result.y is not None:
         error = math.hypot(result.x - point.x, result.y - point.y)

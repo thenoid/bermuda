@@ -258,16 +258,21 @@ These apply whether or not trilateration is enabled:
   down-weighted.
 
 **Tuning constants that need field data** (in `const.py`, `trilateration.py`,
-`area_selection.py` and `rooms.py`; module constants, not options):
+`area_selection.py` and `rooms.py`; module constants, not options). The
+solver's own knobs are the fields of `trilateration.SolverParams`, whose
+`DEFAULT_PARAMS` the live pipeline, the calibration's position check and
+`trilat_eval.py --replay` all solve with (through `trilateration.solve_ranges`),
+so a value tuned offline is exactly what runs live:
 
 | Constant | Value | Question for field data |
 |---|---|---|
-| `TRILAT_MAX_AD_AGE` | 6 s | Freshness window. Must stay above the ~3 s synthetic age of USB/BlueZ stamps. |
-| `TRILAT_MIN_ANCHORS` / `TRILAT_LSQ_MIN_ANCHORS` | 3 / 4 | When to publish, and when to try LM. |
-| `TRILAT_SIGMA0_DB` | 6 dB | Base RSSI noise in the LM weights. |
-| `TRILAT_EMA_ALPHA` / `TRILAT_DEADBAND_M` | 0.35 / 0.5 m | Display smoothing and publish threshold. |
-| `TRILAT_STALE_AFTER` | 30 s | When a fix reads as `stale`. |
-| Centroid vs LM default | centroid | Promote LM only if `--replay` shows it wins on field data. |
+| `TRILAT_MAX_AD_AGE` (const.py) | 6 s | Freshness window. Must stay above the ~3 s synthetic age of USB/BlueZ stamps. |
+| `SolverParams.min_anchors` / `.lsq_min_anchors` | 3 / 4 | When to publish, and when to try LM. |
+| `SolverParams.sigma0` | 6 dB | Base RSSI noise in the LM weights (`--sigma0` in the replay). |
+| `SolverParams.warm_start_max_age` | 30 s | An older previous fix is not used as the LM start point, live and in the replay. |
+| `SolverParams.ema_alpha` / `TRILAT_DEADBAND_M` (const.py) | 0.35 / 0.5 m | Display smoothing and publish threshold. |
+| `TRILAT_STALE_AFTER` (const.py) | 30 s | When a fix reads as `stale`. |
+| Centroid vs LM (`SolverParams.use_lsq`) | LM with 4+ well-spread anchors, kept only if it beats the centroid | Keep LM only if `--replay` shows it wins on field data. |
 | Range input | `rssi_distance` | vs the geometric mean of `hist_distance` (`--range hist`); both are recorded. |
 | `FLOOR_VOTE_TOP_K`, `_WEIGHTS`, `_MISSING_FACTOR`, `_MARGIN`, `_CYCLES` | 3, (3, 2, 1), 3×, 10 %, 3 | Floor vote scoring and hysteresis. |
 | `EDGE_TOLERANCE`, `SWITCH_MARGIN`, `SWITCH_FIXES` | 0.3 m, 0.15, 3 | Room classifier tolerance and hysteresis. |

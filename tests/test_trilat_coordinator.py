@@ -548,7 +548,9 @@ async def test_real_refresh_positions_runs_in_the_update_cycle(hass: HomeAssista
     assert device.position_status == "ok"
     assert device.position_anchors == 4
     assert device.position_floor_id == "ground"
-    assert math.dist((device.position_x, device.position_y), truth) < 3.0
+    # Exact ranges to four corners: least squares runs in the real cycle and lands on the spot.
+    assert device.position_method == "lsq"
+    assert math.dist((device.position_x, device.position_y), truth) < 0.05
     assert coordinator.trilat_last_step_duration is not None
     assert set(coordinator._trilat_state) == {TRACKED}
 

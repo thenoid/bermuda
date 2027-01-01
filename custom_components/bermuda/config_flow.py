@@ -94,7 +94,6 @@ from .const import (
     HISTORY_BACKENDS,
     NAME,
     PROJECT_URL,
-    TRILAT_MIN_ANCHORS,
 )
 from .geo import (
     GEO_MAX_ABS_LATITUDE,
@@ -122,6 +121,7 @@ from .scanner_identity import (
     remap_to_current_scanners,
     scanner_unique_id,
 )
+from .trilateration import DEFAULT_PARAMS
 from .util import mac_redact, rssi_to_metres
 
 if TYPE_CHECKING:
@@ -931,7 +931,8 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
 
         Submit without "Save and Close" re-renders the form with a preview table
         (name, area, floor, placed or not) and a warning for each floor with fewer
-        than TRILAT_MIN_ANCHORS placed scanners. Saving merges into the saved
+        placed scanners than the solver's minimum (DEFAULT_PARAMS.min_anchors).
+        Saving merges into the saved
         positions (scanner_identity.merge_scanner_values): offline scanners and
         rows the user deleted keep their saved position, ``null`` removes one, and
         a value that is not a pair of finite numbers is a form error.
@@ -1055,12 +1056,13 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             counts[0] += int(is_placed)
             counts[1] += 1
         summary = "\n"
+        min_anchors = DEFAULT_PARAMS.min_anchors
         for floor, (n_placed, n_total) in sorted(floors.items()):
             summary += f"- **{floor}**: {n_placed} of {n_total} scanners placed."
-            if n_placed < TRILAT_MIN_ANCHORS:
+            if n_placed < min_anchors:
                 summary += (
                     f' <ha-icon icon="mdi:alert-outline"></ha-icon> Trilateration unavailable on floor {floor}'
-                    f" (needs at least {TRILAT_MIN_ANCHORS} placed scanners)."
+                    f" (needs at least {min_anchors} placed scanners)."
                 )
             summary += "\n"
         return table + summary

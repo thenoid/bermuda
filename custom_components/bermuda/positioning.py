@@ -51,18 +51,23 @@ from .const import (
     DEFAULT_ATTENUATION,
     DEFAULT_MAX_RADIUS,
     DEFAULT_MAX_VELOCITY,
-    TRILAT_EMA_ALPHA,
-    TRILAT_EMA_RESET_AFTER,
-    TRILAT_LSQ_MIN_ANCHORS,
     TRILAT_MAX_AD_AGE,
-    TRILAT_MIN_ANCHORS,
     TRILAT_MIN_HISTORY,
-    TRILAT_SIGMA0_DB,
     TRILAT_STALE_AFTER,
 )
 from .rooms import Room, RoomTracker, rooms_by_floor, rooms_from_mapping
 from .scanner_identity import resolve_scanner_entries
-from .trilateration import STATUS_COLLINEAR, STATUS_OK, Fix, Obs, SmoothState, smooth, solve
+from .trilateration import (
+    DEFAULT_PARAMS,
+    STATUS_COLLINEAR,
+    STATUS_OK,
+    Fix,
+    Obs,
+    SmoothState,
+    SolverParams,
+    smooth,
+    solve_ranges,
+)
 
 if TYPE_CHECKING:
     from .bermuda_device import BermudaDevice
@@ -102,6 +107,7 @@ class TrilatState:
 
     advert_stamp: float = 0.0  # newest advert stamp seen at the last solve
     prev: Fix | None = None  # last raw (unsmoothed) fix, for the least-squares warm start
+    prev_stamp: float = 0.0  # when prev was solved (the warm start is dropped once it is too old)
     display: SmoothState | None = None  # display smoothing
 
 
@@ -234,36 +240,40 @@ def solve_device(
     nowstamp: float,
     options: Mapping[str, Any],
     state: TrilatState,
+    *,
+    params: SolverParams = DEFAULT_PARAMS,
 ) -> Fix:
     """
     Solve one device's position, update ``state`` and write the result onto the device.
 
-    The weighted centroid is the default; least-squares refinement is requested
-    when at least TRILAT_LSQ_MIN_ANCHORS ranges are available, and the solver
-    itself only runs it when those anchors are well spread (not collinear) and
-    keeps it only if it beats the centroid.
+    Solves with ``trilateration.solve_ranges`` and ``params`` (the solver's
+    DEFAULT_PARAMS, as the calibration and the offline replay use): the
+    weighted centroid, refined by least squares when the solver's own gates
+    allow it (enough well-spread anchors, and kept only if it beats the
+    centroid). The previous raw fix warm-starts it under the solver's
+    warm-start rule (not older than ``params.warm_start_max_age``).
     """
     floor_id = area_floor_id(device)
     ranges = collect_ranges(device, anchors, nowstamp, options)
-    fix = solve(
+    fix = solve_ranges(
         list(ranges.values()),
         n_att=options.get(CONF_ATTENUATION, DEFAULT_ATTENUATION),
         v_max=options.get(CONF_MAX_VELOCITY, DEFAULT_MAX_VELOCITY),
-        min_anchors=TRILAT_MIN_ANCHORS,
-        use_lsq=len(ranges) >= TRILAT_LSQ_MIN_ANCHORS,
+        params=params,
         prev=state.prev,
-        sigma0=TRILAT_SIGMA0_DB,
+        prev_age=nowstamp - state.prev_stamp,
     )
     if fix.x is not None and fix.y is not None:
         state.prev = fix
+        state.prev_stamp = nowstamp
         state.display = smooth(
             state.display,
             fix.x,
             fix.y,
             nowstamp,
             floor_id,
-            alpha=TRILAT_EMA_ALPHA,
-            reset_after=TRILAT_EMA_RESET_AFTER,
+            alpha=params.ema_alpha,
+            reset_after=params.ema_reset_after,
         )
     apply_fix(
         device,

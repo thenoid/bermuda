@@ -23,6 +23,14 @@ reporting a range ``d`` in metres that is ``age`` seconds old.
   stays near the anchors.
 * A display-only EMA (:func:`smooth`) steadies the published position.
 
+Every tunable of a solve (the anchor minimums, whether and when to try LM, the
+base noise, the warm-start age limit and the display EMA) is a field of
+:class:`SolverParams`, and :func:`solve_ranges` is the one entry point that
+applies them. The live pipeline (``positioning.solve_device``), the
+calibration's position check (``calibration.evaluate_point``) and the offline
+replay (``scripts/trilat_eval.py``) all call it with :data:`DEFAULT_PARAMS`,
+so what the tools measure is what runs live.
+
 All per-solve work is O(N) in the number of anchors with a handful of small
 lists; the 2x2 normal equations are solved in closed form. :func:`solve` never
 raises: inputs too extreme to use give ``insufficient_anchors``, and a failed
@@ -61,6 +69,7 @@ LM_MIN_ANCHORS = 4
 LM_MAX_ITER = 20
 EMA_ALPHA = 0.35
 EMA_RESET_AFTER = 30.0  # s
+WARM_START_MAX_AGE = 30.0  # s, an older previous fix is not used as the LM start point
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +94,38 @@ class Fix:
     method: str
     status: str
     iterations: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class SolverParams:
+    """
+    The tunables of a solve, in one place. See :func:`solve_ranges`.
+
+    * ``min_anchors``: fewer usable ranges than this give no fix
+      (``insufficient_anchors``).
+    * ``use_lsq``: try the Levenberg-Marquardt refinement at all (off gives
+      the plain weighted centroid, as the replay's centroid configuration).
+    * ``lsq_min_anchors``: LM is only tried with at least this many usable
+      ranges (and never on collinear anchors).
+    * ``sigma0``: base range noise in dB for the LM weights.
+    * ``warm_start_max_age``: a previous fix older than this many seconds is
+      not used as the LM start point (it no longer says where the device is:
+      this is also the stale time and the EMA reset time).
+    * ``ema_alpha`` / ``ema_reset_after``: the display smoothing of
+      :func:`smooth`.
+    """
+
+    min_anchors: int = MIN_ANCHORS
+    use_lsq: bool = True
+    lsq_min_anchors: int = LM_MIN_ANCHORS
+    sigma0: float = SIGMA0_DB
+    warm_start_max_age: float = WARM_START_MAX_AGE
+    ema_alpha: float = EMA_ALPHA
+    ema_reset_after: float = EMA_RESET_AFTER
+
+
+DEFAULT_PARAMS = SolverParams()
+"""The parameters the live pipeline, the calibration and the offline replay use."""
 
 
 class LMResult(NamedTuple):
@@ -540,6 +581,7 @@ def solve(
     use_lsq: bool = False,
     prev: Fix | tuple[float, float] | None = None,
     sigma0: float = SIGMA0_DB,
+    lsq_min_anchors: int = LM_MIN_ANCHORS,
 ) -> Fix:
     """
     Estimate a 2D position from range observations. Never raises.
@@ -555,7 +597,7 @@ def solve(
       tried;
     * otherwise the weighted centroid (method ``centroid``, status ``ok``).
 
-    With ``use_lsq`` and at least 4 anchors, the centroid is refined by
+    With ``use_lsq`` and at least ``lsq_min_anchors`` anchors, the centroid is refined by
     :func:`lm_refine`, started from ``prev`` when that lies near the anchors
     and costs less than the centroid, else from the centroid. Only if that run
     does not converge is it retried from the best of a few points on the
@@ -581,13 +623,58 @@ def solve(
     except _SOLVE_ERRORS:
         # Defence in depth: a solve runs for every device on every update and must not raise.
         return _no_fix(n)
-    if base.status != STATUS_OK or not use_lsq or n < LM_MIN_ANCHORS:
+    if base.status != STATUS_OK or not use_lsq or n < lsq_min_anchors:
         return base
     centroid = (base.x, base.y, base.accuracy)
     try:
         return _refine(centroid, good, n_att=n_att, v_max=v_max, prev=prev, sigma0=sigma0)  # type: ignore[arg-type]
     except _SOLVE_ERRORS:
         return Fix(base.x, base.y, base.accuracy, n, METHOD_CENTROID, STATUS_NOT_CONVERGED)
+
+
+def warm_start(
+    prev: Fix | tuple[float, float] | None, prev_age: float, params: SolverParams = DEFAULT_PARAMS
+) -> Fix | tuple[float, float] | None:
+    """
+    The warm-start rule: ``prev`` if it is at most ``params.warm_start_max_age`` seconds old, else None.
+
+    A negative (from the future), non-finite or non-numeric age also drops it.
+    """
+    try:
+        fresh = 0.0 <= prev_age <= params.warm_start_max_age
+    except TypeError:
+        return None
+    return prev if fresh else None
+
+
+def solve_ranges(
+    obs: list[Obs],
+    *,
+    n_att: float,
+    v_max: float,
+    params: SolverParams = DEFAULT_PARAMS,
+    prev: Fix | tuple[float, float] | None = None,
+    prev_age: float = 0.0,
+) -> Fix:
+    """
+    Solve with ``params``: the one entry point for the live pipeline, the calibration and the replay.
+
+    ``prev`` is the previous raw fix for the LM warm start and ``prev_age``
+    how many seconds ago it was solved; it is used only under the
+    :func:`warm_start` rule. Everything else is :func:`solve`, which also
+    applies the LM gates (``params.use_lsq``, ``params.lsq_min_anchors``,
+    not collinear). Never raises.
+    """
+    return solve(
+        obs,
+        n_att=n_att,
+        v_max=v_max,
+        min_anchors=params.min_anchors,
+        use_lsq=params.use_lsq,
+        lsq_min_anchors=params.lsq_min_anchors,
+        prev=warm_start(prev, prev_age, params),
+        sigma0=params.sigma0,
+    )
 
 
 def _centroid_fix(good: list[Obs], v_max: float) -> Fix:

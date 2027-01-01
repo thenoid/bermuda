@@ -79,7 +79,6 @@ DEFAULT_SETTLE = 10.0  # s ignored at the start of each marker while Bermuda's s
 DEFAULT_MAX_OPEN = 300.0  # s, longest span an open-ended marker (no ts_end) may cover
 DEFAULT_N_ATT = 3.0  # Bermuda's default attenuation
 DEFAULT_V_MAX = 3.0  # Bermuda's default max velocity, m/s
-WARM_START_MAX_AGE = 30.0  # s, a previous fix older than this is not used as the LM start point
 ROOM_GAP_RESET = 30.0  # s, the room hysteresis starts over after a gap this long (Bermuda's stale time)
 ROOM_STATUSES = frozenset({"ok", "collinear"})  # fixes Bermuda publishes, and so places in a room
 
@@ -736,14 +735,21 @@ def replay(
     alternative hist_distance estimate (``hist``); ranges without the chosen
     value are skipped. Ranges from scanners missing in ``layout`` are skipped. With
     ``floor_gate``, only scanners on the sample's recorded floor are used
-    (when both floors are known). The previous replayed fix warm-starts LM
-    when it is under 30 s old; ``smooth`` applies Bermuda's display EMA.
+    (when both floors are known). Each sample is solved with the solver's
+    ``solve_ranges`` and its ``DEFAULT_PARAMS``, exactly as Bermuda solves
+    live, except that ``use_lsq`` (and ``min_anchors`` / ``sigma0`` when
+    given) override them. The previous replayed fix warm-starts LM under the
+    solver's own warm-start rule; ``smooth`` applies Bermuda's display EMA.
     """
-    kwargs: dict[str, Any] = {"n_att": n_att, "v_max": v_max, "use_lsq": use_lsq}
+    if not hasattr(trilat, "solve_ranges"):
+        msg = "this trilateration.py is too old to replay (it has no solve_ranges); use the one next to this script"
+        raise ImportError(msg)
+    overrides: dict[str, Any] = {"use_lsq": use_lsq}
     if min_anchors is not None:
-        kwargs["min_anchors"] = min_anchors
+        overrides["min_anchors"] = min_anchors
     if sigma0 is not None:
-        kwargs["sigma0"] = sigma0
+        overrides["sigma0"] = sigma0
+    params = replace(trilat.DEFAULT_PARAMS, **overrides)
     prev: dict[str, tuple[float, Any]] = {}
     smooth_state: dict[str, Any] = {}
     out = []
@@ -762,14 +768,21 @@ def replay(
             if floor_gate and s.floor_id is not None and afloor is not None and afloor != s.floor_id:
                 continue
             obs.append(trilat.Obs(ax, ay, distance, age, weight))
-        last = prev.get(s.device_address)
-        warm = last[1] if last is not None and 0 <= s.ts - last[0] <= WARM_START_MAX_AGE else None
-        fix = trilat.solve(obs, prev=warm, **kwargs)
+        last_ts, last_fix = prev.get(s.device_address, (0.0, None))
+        fix = trilat.solve_ranges(obs, n_att=n_att, v_max=v_max, params=params, prev=last_fix, prev_age=s.ts - last_ts)
         x, y = fix.x, fix.y
         if x is not None and y is not None:
             prev[s.device_address] = (s.ts, fix)
             if smooth:
-                state = trilat.smooth(smooth_state.get(s.device_address), x, y, s.ts, s.floor_id)
+                state = trilat.smooth(
+                    smooth_state.get(s.device_address),
+                    x,
+                    y,
+                    s.ts,
+                    s.floor_id,
+                    alpha=params.ema_alpha,
+                    reset_after=params.ema_reset_after,
+                )
                 smooth_state[s.device_address] = state
                 x, y = state.x, state.y
         out.append(replace(s, x=x, y=y, accuracy=fix.accuracy, method=fix.method, status=fix.status, anchors=fix.n))
