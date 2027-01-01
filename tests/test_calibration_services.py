@@ -16,7 +16,9 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError,
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import floor_registry as fr
 from homeassistant.setup import async_setup_component
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
+from homeassistant.util.file import WriteError
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.bermuda import calibration_capture
@@ -271,11 +273,17 @@ async def test_capture_waits_and_returns_a_summary(hass: HomeAssistant, quiet_up
     }
 
 
-async def test_capture_that_cannot_be_saved_says_so(hass: HomeAssistant, quiet_update_loop):
-    _entry, coordinator = await _setup(hass)
+async def test_capture_that_cannot_be_saved_says_so(hass: HomeAssistant, hass_storage, quiet_update_loop, caplog):
+    """
+    Store.async_save logs a failed write and returns normally: the failure must still reach the caller.
+
+    The save is then retried until it works.
+    """
+    entry, coordinator = await _setup(hass)
     stream = FakeStream(coordinator, (6.0, 6.0))
     start = calibration_capture.monotonic_time_coarse()
-    with patch.object(coordinator.calibration, "_async_save", side_effect=OSError("disk full")):
+    key = storage_key(entry.entry_id)
+    with patch.object(Store, "_async_write_data", side_effect=WriteError("disk full")):
         task = asyncio.get_running_loop().create_task(
             _call(hass, "calibration_capture", {"device": TRACKED, "x": 6, "y": 6, "floor": "ground", "duration_s": 5})
         )
@@ -283,11 +291,35 @@ async def test_capture_that_cannot_be_saved_says_so(hass: HomeAssistant, quiet_u
         await _tick(hass, stream, start + 1)
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6))
         summary = await asyncio.wait_for(task, 5)
-    # Usable for a solve in this run, but the user is told it will not survive a restart.
-    assert summary["stored"] is True
-    assert summary["persisted"] is False
-    assert "restart" in summary["warning"]
-    assert [c["id"] for c in (await _call(hass, "calibration_status"))["captures"]] == [summary["id"]]
+        # Usable for a solve in this run, but the user is told it is not on disk (yet).
+        assert summary["status"] == "done"
+        assert summary["stored"] is True
+        assert summary["persisted"] is False
+        assert "restart" in summary["warning"]
+        assert "saving is retried" in caplog.text
+        status = await _call(hass, "calibration_status")
+        assert [c["id"] for c in status["captures"]] == [summary["id"]]
+        assert status["persisted"] is False
+        assert key not in hass_storage
+        # Still failing at the first retry: it keeps trying.
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=calibration_capture.SAVE_RETRY_INTERVAL + 7))
+        await _settle()
+        assert key not in hass_storage
+    # The disk is back: the next retry saves the capture.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=2 * calibration_capture.SAVE_RETRY_INTERVAL + 8))
+    await hass.async_block_till_done()
+    assert [c["id"] for c in hass_storage[key]["data"]["captures"]] == [summary["id"]]
+    assert (await _call(hass, "calibration_status"))["persisted"] is True
+    assert coordinator.calibration._unsub_save_retry is None
+
+
+async def test_placements_carry_each_scanners_own_max_radius(hass: HomeAssistant, quiet_update_loop):
+    """The solve's position error uses the same per-scanner max_radius as the live pipeline."""
+    _entry, coordinator = await _setup(hass)
+    coordinator.devices["aa:00:00:00:00:02"].set_max_radius(4.5)
+    placements = coordinator.calibration._placements()
+    assert placements["aa:00:00:00:00:02"].max_radius == 4.5
+    assert placements["aa:00:00:00:00:01"].max_radius == 0  # falls back to the global one
 
 
 async def test_capture_with_nothing_heard_stores_nothing(hass: HomeAssistant, hass_storage, quiet_update_loop):
@@ -414,6 +446,9 @@ async def test_services_are_admin_only(hass: HomeAssistant, hass_read_only_user,
         ("calibration_status", None),
         ("calibration_solve", None),
         ("calibration_clear", None),
+        # Admin-only too, for consistency: the walkthrough is done by an administrator.
+        ("record_marker", {"label": "sofa"}),
+        ("dump_devices", None),
     ):
         with pytest.raises(Unauthorized):
             await _call(hass, service, data, context=Context(user_id=hass_read_only_user.id))
@@ -529,13 +564,17 @@ async def test_clear_one_or_all(hass: HomeAssistant, hass_storage, quiet_update_
     entry, _coordinator = await _setup(hass)
     assert [c["id"] for c in (await _call(hass, "calibration_status"))["captures"]] == ["seed0", "seed1"]
 
-    assert await _call(hass, "calibration_clear", {"capture_id": "seed0"}) == {"removed": 1, "remaining": 1}
+    assert await _call(hass, "calibration_clear", {"capture_id": "seed0"}) == {
+        "removed": 1,
+        "remaining": 1,
+        "persisted": True,
+    }
     with pytest.raises(ServiceValidationError) as err:
         await _call(hass, "calibration_clear", {"capture_id": "seed0"})
     assert err.value.translation_key == "calibration_capture_not_found"
     assert [c["id"] for c in hass_storage[storage_key(entry.entry_id)]["data"]["captures"]] == ["seed1"]
 
-    assert await _call(hass, "calibration_clear") == {"removed": 1, "remaining": 0}
+    assert await _call(hass, "calibration_clear") == {"removed": 1, "remaining": 0, "persisted": True}
     assert hass_storage[storage_key(entry.entry_id)]["data"]["captures"] == []
     assert (await _call(hass, "calibration_status"))["captures"] == []
 
