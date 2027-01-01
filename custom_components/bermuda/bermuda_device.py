@@ -146,6 +146,10 @@ class BermudaDevice:
         self.create_all_done: bool = False  # All platform entities are done and ready.
         self.last_seen: float = 0  # stamp from most recent scanner spotting. monotonic_time_coarse
         self.diag_area_switch: str | None = None  # saves output of AreaTests
+        # Floor vote (CONF_FLOOR_VOTE, see area_selection.py). Only used while the option is on.
+        self.diag_floor_vote: str | None = None  # latest per-floor scores, for dump_devices / diag text
+        self.floor_vote_challenger: str | None = None  # floor currently trying to take over, if any
+        self.floor_vote_streak: int = 0  # consecutive cycles that challenger has won by the margin
         self.adverts: dict[
             tuple[str, str], BermudaAdvert
         ] = {}  # str will be a scanner address OR a deviceaddress__scanneraddress

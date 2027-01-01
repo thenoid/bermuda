@@ -65,6 +65,7 @@ from .const import (
     CONF_ATTENUATION,
     CONF_DEVICES,
     CONF_DEVTRACK_TIMEOUT,
+    CONF_FLOOR_VOTE,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_REF_POWER,
@@ -74,6 +75,7 @@ from .const import (
     CONF_UPDATE_INTERVAL,
     DEFAULT_ATTENUATION,
     DEFAULT_DEVTRACK_TIMEOUT,
+    DEFAULT_FLOOR_VOTE,
     DEFAULT_MAX_RADIUS,
     DEFAULT_MAX_VELOCITY,
     DEFAULT_REF_POWER,
@@ -252,6 +254,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         # entries yet, so some users might not have this defined after an update.
         self.options[CONF_ATTENUATION] = DEFAULT_ATTENUATION
         self.options[CONF_DEVTRACK_TIMEOUT] = DEFAULT_DEVTRACK_TIMEOUT
+        self.options[CONF_FLOOR_VOTE] = DEFAULT_FLOOR_VOTE
         self.options[CONF_MAX_RADIUS] = DEFAULT_MAX_RADIUS
         self.options[CONF_MAX_VELOCITY] = DEFAULT_MAX_VELOCITY
         self.options[CONF_REF_POWER] = DEFAULT_REF_POWER
@@ -270,6 +273,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     CONF_ATTENUATION,
                     CONF_DEVICES,
                     CONF_DEVTRACK_TIMEOUT,
+                    CONF_FLOOR_VOTE,
                     CONF_MAX_RADIUS,
                     CONF_MAX_VELOCITY,
                     CONF_REF_POWER,
