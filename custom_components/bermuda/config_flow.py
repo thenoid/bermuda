@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from html import escape
 from typing import TYPE_CHECKING
 
 import voluptuous as vol
@@ -32,6 +33,7 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
+from . import neonplan_sync
 from .const import (
     ADDR_TYPE_IBEACON,
     ADDR_TYPE_PRIVATE_BLE_DEVICE,
@@ -55,8 +57,11 @@ from .const import (
     CONF_HISTORY_INFLUX_VERIFY_SSL,
     CONF_HISTORY_MAX_SIZE_MB,
     CONF_HISTORY_RETENTION_DAYS,
+    CONF_LAYOUT_SOURCE,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
+    CONF_NEONPLAN_OWNED,
+    CONF_NEONPLAN_PLAN,
     CONF_REF_POWER,
     CONF_ROOM_POLYGONS,
     CONF_RSSI_OFFSETS,
@@ -78,8 +83,10 @@ from .const import (
     DEFAULT_HISTORY_INFLUX_VERIFY_SSL,
     DEFAULT_HISTORY_MAX_SIZE_MB,
     DEFAULT_HISTORY_RETENTION_DAYS,
+    DEFAULT_LAYOUT_SOURCE,
     DEFAULT_MAX_RADIUS,
     DEFAULT_MAX_VELOCITY,
+    DEFAULT_NEONPLAN_PLAN,
     DEFAULT_REF_POWER,
     DEFAULT_SMOOTHING_SAMPLES,
     DEFAULT_TRILAT_ENABLED,
@@ -92,6 +99,7 @@ from .const import (
     HISTORY_BACKENDS,
     HISTORY_MAX_SIZE_MB_MAX,
     HISTORY_MAX_SIZE_MB_MIN,
+    LAYOUT_SOURCE_NEONPLAN,
     NAME,
     PROJECT_URL,
     RETIRED_OPTION_KEYS,
@@ -118,6 +126,7 @@ from .scanner_identity import (
     merge_scanner_values,
     normalise_address,
     remap_to_current_scanners,
+    resolve_scanner_entries,
     scanner_unique_id,
 )
 from .trilateration import DEFAULT_PARAMS
@@ -286,16 +295,17 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
         # return await self.async_step_globalopts()
         return self.async_show_menu(
             step_id="init",
-            menu_options={
-                "globalopts": "Global Options",
-                "selectdevices": "Select Devices",
-                "calibration1_global": "Calibration 1: Global",
-                "calibration2_scanners": "Calibration 2: Scanner RSSI Offsets",
-                "trilat_positions": "Trilateration: scanner positions",
-                "room_shapes": "Room shapes (Position area)",
-                "position_history": "Position history",
-                "map_output": "Map output (latitude/longitude)",
-            },
+            menu_options=[
+                "globalopts",
+                "selectdevices",
+                "calibration1_global",
+                "calibration2_scanners",
+                "layout_source",
+                "trilat_positions",
+                "room_shapes",
+                "position_history",
+                "map_output",
+            ],
             description_placeholders=messages,
         )
 
@@ -921,6 +931,97 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             errors=errors,
         )
 
+    async def _layout_override(self) -> str:
+        if self.options.get(CONF_LAYOUT_SOURCE) != LAYOUT_SOURCE_NEONPLAN:
+            return ""
+        strings = await neonplan_sync.async_layout_strings(self.hass)
+        return strings["override"] + "\n\n"
+
+    @staticmethod
+    def _layout_preview(summary: neonplan_sync.LayoutSummary, strings: dict[str, str]) -> str:
+        counts = strings["preview"].format(
+            rooms_matched=summary.rooms_matched,
+            rooms_total=summary.rooms_total,
+            scanners_placed=summary.scanners_placed,
+            scanners_total=summary.scanners_total,
+        )
+        lines = []
+        for problem in summary.sentences(strings):
+            # A name in a plan should not create HTML, links or extra rows in the Markdown preview.
+            line = escape(" ".join(problem.splitlines()), quote=False).replace("[", "&#91;")
+            lines.append(f"- {line}")
+        return counts + "\n\n" + "\n".join(lines) if lines else counts
+
+    async def _save_layout(self, source: str, plan_id: str, summary: neonplan_sync.LayoutSummary | None = None):
+        # A sync may have updated the layout since HA copied the options when opening this flow.
+        self.options.clear()
+        self.options.update({k: v for k, v in self.config_entry.options.items() if k not in RETIRED_OPTION_KEYS})
+        self.options.update({CONF_LAYOUT_SOURCE: source, CONF_NEONPLAN_PLAN: plan_id})
+        if summary is not None:
+            self.options.update(summary.layout_options())
+        else:
+            # Switching to Manual adopts the current rows without carrying over their ownership.
+            self.options.pop(CONF_NEONPLAN_OWNED, None)
+        return await self._update_options()
+
+    async def async_step_layout_source(self, user_input=None):
+        """Preview or save the selected plan. Never apply a different plan if the selection disappeared."""
+        values = {**self.config_entry.options, **(user_input or {})}
+        source = values.get(CONF_LAYOUT_SOURCE, DEFAULT_LAYOUT_SOURCE)
+        plan_id = values.get(CONF_NEONPLAN_PLAN, DEFAULT_NEONPLAN_PLAN)
+        save = user_input is not None and user_input.get(CONF_SAVE_AND_CLOSE)
+        if save and source == DEFAULT_LAYOUT_SOURCE:
+            return await self._save_layout(source, plan_id)
+
+        state, plans = await neonplan_sync.async_list_plans(self.hass)
+        sources = [DEFAULT_LAYOUT_SOURCE]
+        if plans:
+            sources.append(LAYOUT_SOURCE_NEONPLAN)
+            if plan_id not in dict(plans):
+                if source == LAYOUT_SOURCE_NEONPLAN:
+                    state = "no_plan"
+                plan_id = plans[0][0]
+        else:
+            source = DEFAULT_LAYOUT_SOURCE
+            if state == "ok":
+                state = "no_plan"
+
+        summary = None
+        if state == "ok" and source == LAYOUT_SOURCE_NEONPLAN:
+            options = self.config_entry.options
+            summary = await neonplan_sync.async_read_layout(self.hass, self.coordinator, plan_id, options)
+            if summary.layout is not None and options is not self.config_entry.options:
+                # A sync finished during the file read. Merge the new plan with the latest saved rows.
+                summary = neonplan_sync.map_layout(
+                    self.hass, self.coordinator, plan_id, self.config_entry.options, summary.layout
+                )
+            state = summary.state
+
+        preview = ""
+        if state != "ok":
+            preview = (await neonplan_sync.async_layout_strings(self.hass))[state]
+        elif summary is not None:
+            if save:
+                return await self._save_layout(source, plan_id, summary)
+            preview = self._layout_preview(summary, await neonplan_sync.async_layout_strings(self.hass))
+
+        schema: dict = {
+            vol.Required(CONF_LAYOUT_SOURCE, default=source): SelectSelector(
+                SelectSelectorConfig(options=sources, translation_key=CONF_LAYOUT_SOURCE)
+            ),
+        }
+        if plans:
+            schema[vol.Required(CONF_NEONPLAN_PLAN, default=plan_id)] = SelectSelector(
+                SelectSelectorConfig(
+                    options=[SelectOptionDict(value=key, label=name) for key, name in plans],
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            )
+        schema[vol.Optional(CONF_SAVE_AND_CLOSE, default=False)] = BooleanSelector()
+        return self.async_show_form(
+            step_id="layout_source", data_schema=vol.Schema(schema), description_placeholders={"preview": preview}
+        )
+
     async def async_step_trilat_positions(self, user_input=None):
         """
         Enable trilateration and place each scanner at x/y metres (experimental).
@@ -961,11 +1062,15 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
                     # Show the user what they typed, so they can correct it.
                     form_rows = {label: submitted.get(label, value) for label, value in form_rows.items()}
             else:
-                merged, _ids = merge_scanner_values(
-                    self.options.get(CONF_SCANNER_POSITIONS) or {},
-                    updates,
-                    rows.values(),
-                )
+                positions = self.options.get(CONF_SCANNER_POSITIONS) or {}
+                if self.options.get(CONF_LAYOUT_SOURCE) == LAYOUT_SOURCE_NEONPLAN:
+                    # Only sync may move a pinned row to a scanner's new address.
+                    # Moving it here would separate the saved row from its ownership key.
+                    owned = neonplan_sync.owned_keys(self.options, "scanners")
+                    for key, match in resolve_scanner_entries(positions, rows.values()).items():
+                        if key in owned:
+                            updates.pop(match.scanner.address, None)
+                merged, _ids = merge_scanner_values(positions, updates, rows.values())
                 if user_input.get(CONF_SAVE_AND_CLOSE):
                     self.options.update({CONF_TRILAT_ENABLED: enabled, CONF_SCANNER_POSITIONS: merged})
                     return await self._update_options()
@@ -991,7 +1096,10 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
         return self.async_show_form(
             step_id="trilat_positions",
             data_schema=vol.Schema(data_schema),
-            description_placeholders={"suffix": problem + self._positions_preview(rows, placed)},
+            description_placeholders={
+                "override": await self._layout_override(),
+                "suffix": problem + self._positions_preview(rows, placed),
+            },
             errors=errors,
         )
 
@@ -1109,7 +1217,10 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
         return self.async_show_form(
             step_id="room_shapes",
             data_schema=vol.Schema(data_schema),
-            description_placeholders={"suffix": notice + self._rooms_preview()},
+            description_placeholders={
+                "override": await self._layout_override(),
+                "suffix": notice + self._rooms_preview(),
+            },
         )
 
     async def async_step_room_shape_edit(self, user_input=None):
@@ -1171,7 +1282,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
             step_id="room_shape_edit",
             data_schema=vol.Schema(data_schema),
             errors=errors,
-            description_placeholders={"area": area_name, "suffix": detail},
+            description_placeholders={"override": await self._layout_override(), "area": area_name, "suffix": detail},
         )
 
     def _room_areas(self) -> dict[str, tuple[str, object]]:

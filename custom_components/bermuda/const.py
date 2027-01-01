@@ -52,6 +52,7 @@ DOMAIN_PRIVATE_BLE_DEVICE = "private_ble_device"
 # Signal names we are using:
 SIGNAL_DEVICE_NEW = f"{DOMAIN}-device-new"
 SIGNAL_SCANNERS_CHANGED = f"{DOMAIN}-scanners-changed"
+SIGNAL_ROOMS_AVAILABLE = f"{DOMAIN}-rooms-available"
 
 UPDATE_INTERVAL = 1.05  # Seconds between bluetooth data processing cycles
 # Note: this is separate from the CONF_UPDATE_INTERVAL which allows the
@@ -209,6 +210,16 @@ DOCS[CONF_SMOOTHING_SAMPLES] = (
 # Trilateration (experimental, opt-in). See TRILATERATION_PLAN.md and positioning.py.
 CONF_TRILAT_ENABLED, DEFAULT_TRILAT_ENABLED = "trilat_enabled", False
 DOCS[CONF_TRILAT_ENABLED] = "Estimate an x/y position for tracked devices from placed scanners (experimental)."
+CONF_LAYOUT_SOURCE: Final = "layout_source"
+DEFAULT_LAYOUT_SOURCE: Final = "manual"
+LAYOUT_SOURCE_NEONPLAN: Final = "neonplan"
+DOCS[CONF_LAYOUT_SOURCE] = "Source of scanner positions and room outlines, manual or NeonPlan 3D."
+CONF_NEONPLAN_PLAN, DEFAULT_NEONPLAN_PLAN = "neonplan_plan", "main"
+DOCS[CONF_NEONPLAN_PLAN] = "The plan id to read when NeonPlan 3D supplies the layout."
+CONF_NEONPLAN_OWNED = "neonplan_owned"
+# Keyed exactly as the two saved mappings, so a sync can remove just the rows it supplied.
+DOCS[CONF_NEONPLAN_OWNED] = "Scanner position keys and room area ids managed by NeonPlan 3D."
+
 CONF_SCANNER_POSITIONS = "scanner_positions"
 # {scanner address: {"x": metres, "y": metres, "unique_id": scanner unique_id}}, in one
 # global frame for all floors. The unique_id lets a position follow its scanner after
@@ -274,7 +285,13 @@ CONF_GEO_Y_DOWN, DEFAULT_GEO_Y_DOWN = "geo_y_down", geo.DEFAULT_Y_DOWN
 DOCS[CONF_GEO_Y_DOWN] = "True if y grows down the floorplan (image-style), False if it grows up."
 # Option keys that locate the home or describe its layout (the map anchor is the home's
 # GPS position). Masked in redacted dumps and diagnostics: redact_data() leaves numbers alone.
-LOCATION_OPTION_KEYS: Final = (CONF_GEO_LATITUDE, CONF_GEO_LONGITUDE, CONF_SCANNER_POSITIONS, CONF_ROOM_POLYGONS)
+LOCATION_OPTION_KEYS: Final = (
+    CONF_GEO_LATITUDE,
+    CONF_GEO_LONGITUDE,
+    CONF_SCANNER_POSITIONS,
+    CONF_ROOM_POLYGONS,
+    CONF_NEONPLAN_OWNED,
+)
 # Option keys that earlier builds saved but nothing reads any more. The coordinator's
 # whitelist already ignores them; the options flow drops them, so the next save removes them.
 # geo_scale: positions are always metres (the solver needs them in metres), so a map scale

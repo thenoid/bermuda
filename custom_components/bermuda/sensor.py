@@ -23,9 +23,12 @@ from .const import (
     _LOGGER,
     ADDR_TYPE_IBEACON,
     ADDR_TYPE_PRIVATE_BLE_DEVICE,
+    CONF_LAYOUT_SOURCE,
     CONF_TRILAT_ENABLED,
     DEFAULT_TRILAT_ENABLED,
+    LAYOUT_SOURCE_NEONPLAN,
     SIGNAL_DEVICE_NEW,
+    SIGNAL_ROOMS_AVAILABLE,
     SIGNAL_SCANNERS_CHANGED,
     TRILAT_DEADBAND_M,
 )
@@ -174,10 +177,27 @@ async def async_setup_entry(
         """Callback for event from coordinator advising that the roster of scanners has changed."""
         create_scanner_entities()
 
+    @callback
+    def rooms_available() -> None:
+        """A background sync supplied the first shape after platform setup."""
+        nonlocal rooms_enabled
+        if rooms_enabled:
+            return
+        rooms_enabled = True
+        entities = [
+            BermudaSensorPositionArea(coordinator, entry, address)
+            for address in created_devices
+            if address in coordinator.devices
+        ]
+        if entities:
+            async_add_entities(entities)
+
     # Connect device_new to a signal so the coordinator can call it
     _LOGGER.debug("Registering device_new and scanners_changed callbacks")
     entry.async_on_unload(async_dispatcher_connect(hass, SIGNAL_DEVICE_NEW, device_new))
     entry.async_on_unload(async_dispatcher_connect(hass, SIGNAL_SCANNERS_CHANGED, scanners_changed))
+    if trilat_enabled and not rooms_enabled and coordinator.options.get(CONF_LAYOUT_SOURCE) == LAYOUT_SOURCE_NEONPLAN:
+        entry.async_on_unload(async_dispatcher_connect(hass, SIGNAL_ROOMS_AVAILABLE, rooms_available))
 
     # Create Global Bermuda entities
     async_add_entities(

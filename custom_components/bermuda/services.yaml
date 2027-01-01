@@ -99,6 +99,8 @@ record_marker:
       selector:
         text:
 
+sync_layout:
+
 calibration_capture:
   fields:
     device:

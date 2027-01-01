@@ -41,6 +41,7 @@ import json
 import re
 import textwrap
 from pathlib import Path
+from unittest.mock import patch
 
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
@@ -90,6 +91,9 @@ async def _walk_options_flow(hass: HomeAssistant, entry: MockConfigEntry) -> tup
         forms.append(await _open_step(hass, entry, step))
     # Variants: editing one room, and the history form with a token saved (adds "remove the token").
     forms.append(await _open_step(hass, entry, "room_shapes", {ROOM_AREA: closet}))
+    # The plan selector is only offered when NeonPlan has a plan to choose.
+    with patch("custom_components.bermuda.neonplan_sync.async_list_plans", return_value=("ok", [("main", "Home")])):
+        forms.append(await _open_step(hass, entry, "layout_source"))
     hass.config_entries.async_update_entry(entry, options={CONF_HISTORY_INFLUX_TOKEN: "not-a-real-token"})
     await hass.async_block_till_done()
     forms.append(await _open_step(hass, entry, "position_history"))

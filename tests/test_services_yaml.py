@@ -17,6 +17,7 @@ SERVICES = {
     "dump_devices",
     "reload_code",
     "record_marker",
+    "sync_layout",
     "calibration_capture",
     "calibration_status",
     "calibration_solve",

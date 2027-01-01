@@ -24,6 +24,7 @@ from . import history
 from .calibration_capture import async_remove_store
 from .const import _LOGGER, CONF_DEVICES, DOMAIN, PLATFORMS, STARTUP_MESSAGE
 from .coordinator import BermudaDataUpdateCoordinator
+from .neonplan_sync import LayoutSync
 from .util import mac_math_offset, mac_norm
 
 if TYPE_CHECKING:
@@ -39,6 +40,7 @@ class BermudaData:
     """Holds global data for Bermuda."""
 
     coordinator: BermudaDataUpdateCoordinator
+    layout_sync: LayoutSync
 
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -120,7 +122,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> b
     if hass.data.get(DOMAIN) is None:
         _LOGGER.info(STARTUP_MESSAGE)
     coordinator = BermudaDataUpdateCoordinator(hass, entry)
-    entry.runtime_data = BermudaData(coordinator)
+    entry.runtime_data = BermudaData(coordinator, LayoutSync(hass, entry, coordinator))
 
     async def on_failure():
         _LOGGER.debug("Coordinator last update failed, rasing ConfigEntryNotReady")
@@ -145,6 +147,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> b
         raise
 
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+    entry.runtime_data.layout_sync.async_start()
 
     return True
 
@@ -263,5 +266,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> 
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> None:
-    """Reload config entry."""
+    """Reload for user changes, but leave a live layout sync and its tracking state intact."""
+    if entry.runtime_data.layout_sync.consume_layout_update():
+        return
     hass.config_entries.async_schedule_reload(entry.entry_id)
