@@ -126,9 +126,10 @@ The parts, in the order you would set them up:
 4. [Floor vote](#floor-vote-optional) (optional)
 5. [Calibration](#calibration) (strongly recommended)
 6. [Room shapes and the Position area sensor](#room-shapes-and-the-position-area-sensor) (optional)
-7. [Map position tracker](#map-position-tracker-latitudelongitude) (optional)
-8. [Position history](#position-history) (optional)
-9. [Measuring accuracy](#measuring-accuracy-the-marked-spot-walkthrough) (the walkthrough and `scripts/trilat_eval.py`)
+7. [Bermuda map (live view)](#bermuda-map-live-view) (optional)
+8. [Map position tracker](#map-position-tracker-latitudelongitude) (optional)
+9. [Position history](#position-history) (optional)
+10. [Measuring accuracy](#measuring-accuracy-the-marked-spot-walkthrough) (the walkthrough and `scripts/trilat_eval.py`)
 
 ### Turn it on and place your scanners
 
@@ -205,9 +206,10 @@ While trilateration is enabled, each tracked device gets a **Position**
 sensor (for example `sensor.my_phone_position`), **disabled by default**.
 Enable it on the devices you want on a floorplan.
 
-Bermuda only works out positions for devices that use them: those with an
-enabled Position sensor, Position area sensor or map position tracker, and
-those chosen for the [position history](#position-history) while it is on.
+Bermuda works out positions for devices with an enabled Position sensor,
+Position area sensor or map position tracker, devices selected on an open
+[Bermuda map](#bermuda-map-live-view), and devices chosen for
+[position history](#position-history) while it is on.
 So turning trilateration on costs nothing for the devices you leave alone,
 and their positions are not in `bermuda.dump_devices` either.
 
@@ -404,6 +406,38 @@ position is accurate enough to tell it from the room next door. The room only
 changes when the new room clearly wins, or keeps winning for 3 updates, so it
 does not flicker at a doorway. Draw the rooms around a scannerless room too:
 otherwise anything near it can only be "in it" or "nowhere".
+
+### Bermuda map (live view)
+
+**Bermuda map** is a read-only floor plan for Home Assistant administrators.
+It is off by default. In **Settings > Devices & services > Bermuda > Configure >
+Trilateration: scanner positions**, tick **Enable trilateration** and
+**Show Bermuda map in the sidebar**, then **Save and Close** and submit.
+Open **Bermuda map** in the sidebar.
+
+- Pick a floor to see its scanners and any room outlines. The map uses the
+  [scanner positions](#turn-it-on-and-place-your-scanners) and
+  [room shapes](#room-shapes-and-the-position-area-sensor) you edit in
+  Bermuda options. Measure in metres with **x increasing to the right and
+  y increasing down**. The **m / ft** switch changes the display units.
+- Search **Devices** and tick up to 50 tracked devices. The browser remembers
+  your choices. Each dot has an accuracy circle and a short fading trail.
+  Select a dot or device name to see its coordinates, room when available,
+  and the measured distances to the scanners used for that fix.
+  A dot disappears when its position is unavailable or stale.
+- On a phone, tap **Devices** to open the list. Drag to pan and pinch or
+  scroll to zoom. **Fit to floor** restores the full view. **Refresh layout**
+  reloads the floor plan and scanner status. A scanner is marked offline if
+  Bermuda hasn't heard it in the last minute.
+
+The open page asks Bermuda to calculate positions for your selected devices.
+Closing it releases those requests. You can leave the Position entities, map
+output and history disabled. Trails stay in memory in the page.
+
+For development, run `node --test tests/frontend/` from the repository root.
+The [standalone preview](tests/frontend/preview.html) uses invented data.
+Open the local file in Chrome with `--allow-file-access-from-files` for ES
+modules, and append `?dark` to preview the dark theme.
 
 ### Map position tracker (latitude/longitude)
 
