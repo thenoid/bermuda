@@ -68,6 +68,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
 
 from .const import _LOGGER, _LOGGER_SPAM_LESS, DOMAIN
+from .util import finite_float
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -280,18 +281,8 @@ class HistoryBackend(ABC):
         """Flush anything pending and release resources."""
 
 
-def _finite_or_none(value: Any) -> float | None:
-    if value is None:
-        return None
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
-
-
 def _round_or_none(value: Any, digits: int) -> float | None:
-    f = _finite_or_none(value)
+    f = finite_float(value)
     return None if f is None else round(f, digits)
 
 
@@ -422,7 +413,7 @@ def _sample_row(s: PositionSample) -> tuple:
     if not isinstance(s.device_address, str) or not s.device_address:
         msg = f"device_address must be a non-empty string, not {s.device_address!r}"
         raise TypeError(msg)
-    ts = _finite_or_none(s.ts)
+    ts = finite_float(s.ts)
     if ts is None:
         msg = f"ts must be a finite number, not {s.ts!r}"
         raise ValueError(msg)
@@ -432,9 +423,9 @@ def _sample_row(s: PositionSample) -> tuple:
         s.device_name,
         s.floor_id,
         s.area_id,
-        _finite_or_none(s.x),
-        _finite_or_none(s.y),
-        _finite_or_none(s.accuracy),
+        finite_float(s.x),
+        finite_float(s.y),
+        finite_float(s.accuracy),
         s.method,
         s.status,
         int(s.anchors or 0),
@@ -613,8 +604,8 @@ class SqliteHistoryStore:
             marker.ts_end,
             marker.label,
             marker.floor_id,
-            _finite_or_none(marker.x),
-            _finite_or_none(marker.y),
+            finite_float(marker.x),
+            finite_float(marker.y),
             marker.note,
             marker.device_address,
             marker.area_id,
@@ -1096,7 +1087,7 @@ class PositionHistoryRecorder:
             return False
         snapshot: dict[str, tuple] = {}
         for address, value in anchors.items():
-            x, y = _finite_or_none(value[0]), _finite_or_none(value[1])
+            x, y = finite_float(value[0]), finite_float(value[1])
             if x is None or y is None:
                 continue
             snapshot[str(address)] = (x, y, value[2], value[3] if len(value) > 3 else None)

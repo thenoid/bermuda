@@ -6,6 +6,9 @@ from __future__ import annotations
 
 from math import floor
 
+import pytest
+import voluptuous as vol
+
 from custom_components.bermuda import util
 
 
@@ -45,3 +48,62 @@ def test_rssi_to_metres():
 def test_clean_charbuf():
     assert util.clean_charbuf("a Normal string.") == "a Normal string."
     assert util.clean_charbuf("Broken\000String\000Fixed\000\000\000") == "Broken"
+
+
+HUGE = 10**400  # an int too large for a float: float() raises OverflowError
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (1, 1.0),
+        (-2.5, -2.5),
+        ("3.25", 3.25),
+        (None, None),
+        (True, None),
+        (False, None),
+        ("abc", None),
+        ([1], None),
+        (float("nan"), None),
+        (float("inf"), None),
+        ("-inf", None),
+        (HUGE, None),
+        (-HUGE, None),
+    ],
+)
+def test_finite_float(value, expected):
+    assert util.finite_float(value) == expected
+
+
+def test_finite_number_is_a_validator_that_never_overflows():
+    assert util.finite_number("2") == 2.0
+    for bad in (HUGE, True, None, float("nan"), "x"):
+        with pytest.raises(vol.Invalid):
+            util.finite_number(bad)
+
+
+def test_there_is_one_finite_float_helper():
+    """Every module that needs one uses util's, so they cannot drift apart again."""
+    from custom_components.bermuda import (  # noqa: PLC0415
+        calibration,
+        calibration_capture,
+        config_flow,
+        coordinator,
+        geo,
+        history,
+        history_wiring,
+        positioning,
+    )
+
+    for module in (calibration, calibration_capture, config_flow, geo, history, history_wiring, positioning):
+        assert module.finite_float is util.finite_float, module.__name__
+    for module in (calibration_capture, config_flow, coordinator):
+        assert module.finite_number is util.finite_number, module.__name__
+    # The validators built on it turn an overflow into a validation error, not an exception.
+    with pytest.raises(vol.Invalid):
+        config_flow._POSITION_SCHEMA({"x": HUGE, "y": 0})
+    assert config_flow.finite_position({"x": HUGE, "y": 0}) is None
+    with pytest.raises(vol.Invalid):
+        calibration_capture.CAPTURE_SCHEMA({"device": "aa:bb:cc:dd:ee:ff", "x": HUGE, "y": 0})
+    # history no longer turns a boolean into 1.0.
+    assert history.finite_float(True) is None

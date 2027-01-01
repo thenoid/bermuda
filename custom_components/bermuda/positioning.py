@@ -36,7 +36,6 @@ Per-device solver state (the warm start and the display smoothing) is kept in a
 
 from __future__ import annotations
 
-import math
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -68,6 +67,7 @@ from .trilateration import (
     smooth,
     solve_ranges,
 )
+from .util import finite_float
 
 if TYPE_CHECKING:
     from .bermuda_device import BermudaDevice
@@ -109,17 +109,6 @@ class TrilatState:
     prev: Fix | None = None  # last raw (unsmoothed) fix, for the least-squares warm start
     prev_stamp: float = 0.0  # when prev was solved (the warm start is dropped once it is too old)
     display: SmoothState | None = None  # display smoothing
-
-
-def finite_float(value: Any) -> float | None:
-    """Return ``value`` as a finite float, or None if it is not one (booleans are not numbers here)."""
-    if isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
 
 
 def parse_position(value: Any) -> tuple[float, float] | None:

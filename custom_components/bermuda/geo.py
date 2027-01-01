@@ -42,6 +42,8 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from .util import finite_float
+
 GEO_DECIMALS = 7
 """Decimal places of the published latitude/longitude (1e-7 degrees, about 1.1 cm)."""
 
@@ -123,32 +125,21 @@ def geo_to_local(frame: GeoFrame, latitude: float, longitude: float) -> tuple[fl
     return frame.from_east_north(east, north)
 
 
-def _finite(value: Any) -> float | None:
-    """``value`` as a finite float, or None (booleans are not numbers here)."""
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
-
-
 def valid_latitude(value: Any) -> float | None:
     """A usable anchor latitude, or None."""
-    number = _finite(value)
+    number = finite_float(value)
     return number if number is not None and abs(number) <= GEO_MAX_ABS_LATITUDE else None
 
 
 def valid_longitude(value: Any) -> float | None:
     """A usable anchor longitude, or None."""
-    number = _finite(value)
+    number = finite_float(value)
     return number if number is not None and -180.0 <= number <= 180.0 else None
 
 
 def valid_rotation(value: Any) -> float | None:
     """A rotation in degrees (any finite number), normalised to [0, 360), or None."""
-    number = _finite(value)
+    number = finite_float(value)
     return None if number is None else number % 360.0
 
 

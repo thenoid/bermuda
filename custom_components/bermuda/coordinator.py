@@ -132,7 +132,7 @@ from .const import (
 )
 from .history import MARKER_QUEUED, MARKER_SAVED, Marker
 from .scanner_identity import MATCH_ADDRESS, resolve_scanner_entries
-from .util import mac_explode_formats, mac_norm
+from .util import finite_number, mac_explode_formats, mac_norm
 
 if TYPE_CHECKING:
     from habluetooth import BluetoothServiceInfoBleak
@@ -150,13 +150,6 @@ MARKER_MAX_DURATION = 24 * 3600  # s, the longest duration_s record_marker accep
 # s without placed scanners (while history has devices to record) before warning that
 # nothing is recorded: remote scanners can take a while to connect after a restart.
 HISTORY_IDLE_GRACE = 120.0
-
-
-def _finite_number(value) -> float:
-    """Voluptuous validator: a finite number (not a boolean), as a float."""
-    if (number := positioning.finite_float(value)) is None:
-        raise vol.Invalid("expected a finite number")  # noqa: EM101, TRY003
-    return number
 
 
 # Using "if" instead of "min/max" triggers PLR1730, but when
@@ -422,14 +415,14 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             vol.Schema(
                 {
                     vol.Required("label"): vol.All(cv.string, vol.Strip, vol.Length(min=1, max=200)),
-                    vol.Optional("x"): vol.Any(None, _finite_number),
-                    vol.Optional("y"): vol.Any(None, _finite_number),
+                    vol.Optional("x"): vol.Any(None, finite_number),
+                    vol.Optional("y"): vol.Any(None, finite_number),
                     vol.Optional("floor"): vol.Any(None, cv.string),
                     vol.Optional("area"): vol.Any(None, cv.string),
                     vol.Optional("device"): vol.Any(None, cv.string),
                     vol.Optional("note"): vol.Any(None, cv.string),
                     vol.Optional("duration_s"): vol.Any(
-                        None, vol.All(_finite_number, vol.Range(min=1, max=MARKER_MAX_DURATION))
+                        None, vol.All(finite_number, vol.Range(min=1, max=MARKER_MAX_DURATION))
                     ),
                 }
             ),

@@ -42,7 +42,6 @@ alongside, so a spot captured before a scanner changed address still counts.
 from __future__ import annotations
 
 import asyncio
-import math
 import uuid
 from dataclasses import dataclass, field
 from functools import partial
@@ -78,7 +77,7 @@ from .const import (
     DOMAIN_PRIVATE_BLE_DEVICE,
 )
 from .scanner_identity import merge_scanner_values, normalise_address, resolve_scanner_entries, scanner_unique_id
-from .util import mac_norm
+from .util import finite_float, finite_number, mac_norm
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -149,22 +148,14 @@ def storage_key(entry_id: str) -> str:
     return f"{DOMAIN}.calibration.{entry_id}"
 
 
-def _finite_float(value: Any) -> float:
-    number = vol.Coerce(float)(value)
-    if not math.isfinite(number):
-        msg = "must be a finite number"
-        raise vol.Invalid(msg)
-    return number
-
-
 CAPTURE_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_DEVICE): cv.string,
-        vol.Required(ATTR_X): _finite_float,
-        vol.Required(ATTR_Y): _finite_float,
+        vol.Required(ATTR_X): finite_number,
+        vol.Required(ATTR_Y): finite_number,
         vol.Optional(ATTR_FLOOR): vol.Any(None, cv.string),
         vol.Optional(ATTR_DURATION, default=DEFAULT_DURATION): vol.All(
-            _finite_float, vol.Range(min=MIN_DURATION, max=MAX_DURATION)
+            finite_number, vol.Range(min=MIN_DURATION, max=MAX_DURATION)
         ),
         vol.Optional(ATTR_LABEL, default=""): vol.Any(None, cv.string),
         vol.Optional(ATTR_WAIT, default=True): cv.boolean,
@@ -804,14 +795,14 @@ def _parse_capture(item: Any) -> dict[str, Any] | None:
     """Validate one stored capture, returning a clean copy or None."""
     if not isinstance(item, dict):
         return None
-    x = positioning.finite_float(item.get("x"))
-    y = positioning.finite_float(item.get("y"))
-    ref_power = positioning.finite_float(item.get("ref_power"))
+    x = finite_float(item.get("x"))
+    y = finite_float(item.get("y"))
+    ref_power = finite_float(item.get("ref_power"))
     rssi = item.get("rssi")
     if x is None or y is None or ref_power is None or not isinstance(rssi, dict) or not item.get("id"):
         return None
     clean_rssi = {
-        str(address): [v for v in samples if positioning.finite_float(v) is not None]
+        str(address): [v for v in samples if finite_float(v) is not None]
         for address, samples in rssi.items()
         if isinstance(samples, list)
     }
@@ -826,7 +817,7 @@ def _parse_capture(item: Any) -> dict[str, Any] | None:
         "floor_id": item.get("floor_id"),
         "ref_power": ref_power,
         "started": str(item.get("started", "")),
-        "duration_s": positioning.finite_float(item.get("duration_s")) or 0.0,
+        "duration_s": finite_float(item.get("duration_s")) or 0.0,
         "rssi": clean_rssi,
         "scanner_unique_ids": {str(k): str(v) for k, v in unique_ids.items()} if isinstance(unique_ids, dict) else {},
     }

@@ -109,7 +109,7 @@ from .history_influx import (
     async_validate_influx,
     is_valid_url,
 )
-from .positioning import finite_float, resolve_positions
+from .positioning import resolve_positions
 from .rooms import PolygonError, format_points, make_room, overlapping, parse_points
 from .scanner_identity import (
     merge_scanner_values,
@@ -118,7 +118,7 @@ from .scanner_identity import (
     scanner_unique_id,
 )
 from .trilateration import DEFAULT_PARAMS
-from .util import mac_redact, rssi_to_metres
+from .util import finite_float, finite_number, mac_redact, rssi_to_metres
 
 if TYPE_CHECKING:
     from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
@@ -131,15 +131,10 @@ if TYPE_CHECKING:
 # from homeassistant import data_entry_flow
 
 
-def _finite(value):
-    """Voluptuous validator: a finite number (not a boolean), as a float."""
-    if (number := finite_float(value)) is None:
-        raise vol.Invalid("expected a finite number")  # noqa: EM101, TRY003
-    return number
-
-
 # One scanner's position, in metres. Extra keys (eg a pasted unique_id) are dropped.
-_POSITION_SCHEMA = vol.Schema({vol.Required("x"): _finite, vol.Required("y"): _finite}, extra=vol.REMOVE_EXTRA)
+_POSITION_SCHEMA = vol.Schema(
+    {vol.Required("x"): finite_number, vol.Required("y"): finite_number}, extra=vol.REMOVE_EXTRA
+)
 
 
 def finite_position(value) -> tuple[float, float] | None:

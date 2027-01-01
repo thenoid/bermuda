@@ -102,6 +102,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .trilateration import DEFAULT_PARAMS, Obs, SolverParams, solve_ranges
+from .util import finite_float
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -277,18 +278,8 @@ class CalibrationReport:
     cross_validated: tuple[PointError, ...]
 
 
-def _finite(value: object) -> float | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        number = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return number if math.isfinite(number) else None
-
-
 def _clean_samples(samples: Sequence[float]) -> list[float]:
-    return [v for v in (_finite(s) for s in samples) if v is not None]
+    return [v for v in (finite_float(s) for s in samples) if v is not None]
 
 
 def select_pairs(
@@ -490,7 +481,7 @@ def fit(
     """
     if not points:
         raise CalibrationError(ERROR_NO_POINTS, "There are no capture points yet.")
-    prior = {address: float(v) for address, v in (current_offsets or {}).items() if _finite(v) is not None}
+    prior = {address: float(v) for address, v in (current_offsets or {}).items() if finite_float(v) is not None}
     selection = select_pairs(points, placements, min_samples=min_samples)
     pairs = selection.pairs
     if not pairs:
