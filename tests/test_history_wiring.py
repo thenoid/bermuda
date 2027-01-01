@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -21,7 +22,8 @@ from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMockResponse
 
-from custom_components.bermuda import history_wiring
+from custom_components.bermuda import backup as bermuda_backup
+from custom_components.bermuda import history, history_wiring, positioning
 from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
 from custom_components.bermuda.const import (
     ADDR_TYPE_PRIVATE_BLE_DEVICE,
@@ -51,10 +53,14 @@ from custom_components.bermuda.history import HistoryDataError, PositionHistoryR
 from custom_components.bermuda.history_influx import (
     ERROR_BUCKET_REQUIRED,
     ERROR_ORG_REQUIRED,
+    ERROR_REDIRECT,
+    ERROR_TOKEN_NEW_SERVER,
     ERROR_TOKEN_REQUIRED,
+    ERROR_URL_CREDENTIALS,
     InfluxHistoryBackend,
 )
 
+from . import test_positioning as tp
 from .const import MOCK_CONFIG
 from .test_history import T0, FakeBackend, _sample
 
@@ -135,7 +141,7 @@ async def test_history_defaults_off_and_nothing_started(hass: HomeAssistant):
     assert coordinator.options[CONF_HISTORY_BACKEND] == "off"
     assert coordinator.options[CONF_HISTORY_DEVICES] == []
     assert coordinator.options[CONF_HISTORY_RETENTION_DAYS] == 7
-    assert coordinator.options[CONF_HISTORY_MAX_SIZE_MB] == 1024
+    assert coordinator.options[CONF_HISTORY_MAX_SIZE_MB] == 256
     assert coordinator.options[CONF_HISTORY_INFLUX_VERIFY_SSL] is True
     assert coordinator.history_recorder is None
     assert not await coordinator.async_start_history()
@@ -532,6 +538,105 @@ async def test_unload_flushes_the_buffer(hass: HomeAssistant, sqlite_path):
     assert _rows(sqlite_path, "SELECT device_address FROM samples") == [(TRACKED,)]
 
 
+async def test_removing_the_entry_deletes_the_history_file_only(hass: HomeAssistant, sqlite_path, caplog):
+    """Unloading (or switching history off) keeps the file; removing Bermuda deletes it, and nothing else."""
+    entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_DEVICES: [TRACKED.upper()]})
+    assert coordinator.history_recorder.record(_sample(addr=TRACKED))
+    await coordinator.history_recorder.async_flush()
+    folder = sqlite_path.parent
+    keep = [folder / "walkthrough.sqlite", folder / "position_history.sqlite.bak"]
+    for path in keep:
+        path.write_bytes(b"mine")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert sqlite_path.exists()
+    # As left behind by a crash (never touch these while the file is open: -shm is memory-mapped).
+    for name in ("-wal", "-shm"):
+        (folder / (sqlite_path.name + name)).write_bytes(b"")
+    with caplog.at_level(logging.INFO):
+        await hass.config_entries.async_remove(entry.entry_id)
+        await hass.async_block_till_done()
+    assert sorted(p.name for p in folder.iterdir()) == sorted(p.name for p in keep)
+    assert f"Deleted the position history file {sqlite_path}" in caplog.text
+
+
+async def test_removing_the_entry_survives_a_file_that_cannot_be_deleted(hass: HomeAssistant, sqlite_path, caplog):
+    entry, _coordinator = await _setup(hass)
+    with patch("custom_components.bermuda.history.remove_sqlite_files", side_effect=PermissionError("read-only")):
+        await hass.config_entries.async_remove(entry.entry_id)
+        await hass.async_block_till_done()
+    assert "Could not delete the position history file" in caplog.text
+    assert "read-only" in caplog.text
+    # Without a file there is nothing to delete, and nothing to log.
+    assert history.remove_sqlite_files(sqlite_path) == []
+
+
+async def test_backup_checkpoints_the_file_and_pauses_writes(hass: HomeAssistant, sqlite_path):
+    """During a backup the file on disk is complete on its own and does not change; writes wait, then go out."""
+    _entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_DEVICES: [TRACKED.upper()]})
+    recorder = coordinator.history_recorder
+    assert recorder.record(_sample(addr=TRACKED, ts=T0))
+
+    await bermuda_backup.async_pre_backup(hass)
+    # Flushed and checkpointed: the main file alone (as a backup copies it) holds the sample.
+    wal = sqlite_path.with_name(sqlite_path.name + "-wal")
+    assert not wal.exists() or wal.stat().st_size == 0
+    copy = sqlite_path.with_name("copy.sqlite")
+    copy.write_bytes(sqlite_path.read_bytes())
+    assert _rows(copy, "SELECT COUNT(*) FROM samples") == [(1,)]
+    before = sqlite_path.read_bytes()
+
+    # Nothing is written while the backup runs; samples and markers wait.
+    assert recorder.record(_sample(addr=TRACKED, ts=T0 + 60, x=5.0))
+    assert await recorder.async_flush() == 0
+    assert await recorder.async_record_marker(history.Marker(T0 + 61, None, "sofa", None, 1.0, 1.0)) == "queued"
+    assert recorder.running
+    assert recorder.buffered == 1
+    assert sqlite_path.read_bytes() == before
+    assert not wal.exists() or wal.stat().st_size == 0
+
+    await bermuda_backup.async_post_backup(hass)
+    await recorder._flush_task  # what waited goes out straight away, not at the next timer tick
+    assert _rows(sqlite_path, "SELECT COUNT(*) FROM samples") == [(2,)]
+    assert _rows(sqlite_path, "SELECT label FROM markers") == [("sofa",)]
+    assert recorder.stats["dropped"] == 0
+    await coordinator.async_stop_history()
+
+
+async def test_backup_pause_ends_by_itself_and_hooks_never_raise(hass: HomeAssistant, sqlite_path, caplog, monkeypatch):
+    _entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite"})
+    backend = coordinator.history_recorder.backend
+    monkeypatch.setattr(history, "BACKUP_MAX_PAUSE", 0.01)
+    await bermuda_backup.async_pre_backup(hass)
+    assert backend.paused
+    await asyncio.sleep(0.05)  # the backup's end was never signalled
+    assert not backend.paused
+    assert "paused for a backup that did not end" in caplog.text
+    await bermuda_backup.async_post_backup(hass)  # late: harmless
+
+    # A history that fails to prepare does not stop the backup.
+    with patch.object(coordinator.history_recorder, "async_pre_backup", side_effect=RuntimeError("boom")):
+        await bermuda_backup.async_pre_backup(hass)
+    with patch.object(coordinator.history_recorder, "post_backup", side_effect=RuntimeError("boom")):
+        await bermuda_backup.async_post_backup(hass)
+    assert caplog.text.count("RuntimeError: boom") == 2
+    await coordinator.async_stop_history()
+
+
+async def test_backup_leaves_influx_and_off_alone(hass: HomeAssistant, aioclient_mock):
+    aioclient_mock.post(INFLUX_WRITE, status=204)
+    _entry, coordinator = await _setup(hass, INFLUX_OPTIONS)
+    recorder = coordinator.history_recorder
+    assert recorder.record(_sample(addr=TRACKED))
+    await bermuda_backup.async_pre_backup(hass)
+    assert aioclient_mock.call_count == 0  # no flush for a backend without a local file
+    await bermuda_backup.async_post_backup(hass)
+    assert recorder.buffered == 1
+    await coordinator.async_stop_history()
+    # History off: nothing to do.
+    await bermuda_backup.async_pre_backup(hass)
+    await bermuda_backup.async_post_backup(hass)
+
+
 async def test_home_assistant_stop_flushes(hass: HomeAssistant, sqlite_path):
     _entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_DEVICES: [TRACKED.upper()]})
     assert coordinator._history_unsub_stop is not None
@@ -561,8 +666,12 @@ async def test_unusable_backend_leaves_history_off(hass: HomeAssistant, tmp_path
 
 async def test_token_never_in_diagnostics_dump_or_logs(hass: HomeAssistant, aioclient_mock, caplog):
     aioclient_mock.post(INFLUX_WRITE, status=401)
+    # Distinctive values, so a hit anywhere in the documents below means they leaked.
+    org, bucket = "rocky@example.org", "bucket-x7q"
     with caplog.at_level(logging.DEBUG):
-        entry, coordinator = await _setup(hass, INFLUX_OPTIONS)
+        entry, coordinator = await _setup(
+            hass, INFLUX_OPTIONS | {CONF_HISTORY_INFLUX_ORG: org, CONF_HISTORY_INFLUX_BUCKET: bucket}
+        )
         device = coordinator._get_or_create_device(TRACKED)
         device.create_sensor = True
         recorder = coordinator.history_recorder
@@ -578,10 +687,14 @@ async def test_token_never_in_diagnostics_dump_or_logs(hass: HomeAssistant, aioc
             text = json.dumps(dump, default=str)
             assert TOKEN not in text
             assert history_wiring.MASKED in text
+            # The server's address, organisation and bucket go only into an unredacted dump.
+            leaked = [value for value in ("influx.test", org, bucket) if value in text]
+            assert leaked == ([] if redact else ["influx.test", org, bucket])
     assert diagnostics["position_history"]["backend"] == "influxdb"
     assert diagnostics["position_history"]["running"] is False
-    assert TOKEN not in json.dumps(diagnostics, default=str)
-    assert INFLUX_URL not in json.dumps(diagnostics["position_history"])
+    # The whole diagnostics document, not just its position_history part.
+    text = json.dumps(diagnostics, default=str)
+    assert not [value for value in (TOKEN, INFLUX_URL, "influx.test", org, bucket) if value in text]
     assert "refused the token" in caplog.text
     assert TOKEN not in caplog.text
     # Masking works on copies: the live options keep the token.
@@ -659,12 +772,39 @@ def test_helpers():
         {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_RETENTION_DAYS: "junk", CONF_HISTORY_MAX_SIZE_MB: -5},
     )
     assert backend._retention == 7 * 86400
-    assert backend._max_size_mb == 1024
+    assert backend._max_size_mb == 256
     assert history_wiring.build_backend(None, {CONF_HISTORY_BACKEND: "nonsense"}) is None
     # A device without a solve has no ranges; a range without an advert keeps None extras.
-    assert history_wiring.sample_ranges(SimpleNamespace(position_ranges=()), 0.0) == ()
+    assert history_wiring.sample_ranges(SimpleNamespace(position_ranges=()), 0.0, {}, {}) == ()
     bare = SimpleNamespace(position_ranges=(("sc", 1.0, 0.5),))
-    assert history_wiring.sample_ranges(bare, 0.0) == (RangeObs("sc", 1.0, 0.5, 1.0, None, None),)
+    assert history_wiring.sample_ranges(bare, 0.0, {}, {}) == (RangeObs("sc", 1.0, 0.5, 1.0, None, None),)
+
+
+def test_history_range_extras_come_from_the_advert_the_solver_used():
+    """
+    The distance, RSSI and hist_distance of a recorded range all come from one advert.
+
+    Scanner 1 holds a settled advert beyond max_radius (an old MAC of a
+    rotating phone) next to a fresh one in radius. The solver ranges from the
+    fresh one; the history used to pick the settled one (no radius filter) and
+    paired the fresh advert's distance with the settled advert's RSSI and
+    hist_distance.
+    """
+    scanners, anchors = tp._corner_setup()
+    settled = tp._advert(scanners[0], 30.0, stamp=tp.NOW - 2, history=5, source="old_mac")
+    fresh = tp._advert(scanners[0], 4.0, stamp=tp.NOW - 0.5, history=1, source="new_mac")
+    others = [tp._advert(s, 6.0) for s in scanners[1:]]
+    for advert, rssi in ((settled, -95.0), (fresh, -60.0), *((other, -70.0) for other in others)):
+        advert.rssi = rssi
+        advert.hist_distance = list(advert.hist_distance_by_interval)
+    device = tp._device([settled, fresh, *others], scanners[0])
+    positioning.solve_device(device, anchors, tp.NOW, tp.OPTIONS, positioning.TrilatState())
+
+    ranges = {r.scanner_address: r for r in history_wiring.sample_ranges(device, tp.NOW, anchors, tp.OPTIONS)}
+    assert set(ranges) == set(tp.CORNERS)
+    first = ranges[scanners[0].address]
+    assert (first.distance_m, first.rssi, first.hist_distance_m) == (4.0, -60.0, pytest.approx(4.0))
+    assert all(r.rssi == -70.0 and r.hist_distance_m == pytest.approx(6.0) for r in list(ranges.values())[1:])
 
 
 # ---------------------------------------------------------------------------- options step
@@ -712,7 +852,7 @@ def _form_input(**overrides):
         CONF_HISTORY_BACKEND: "off",
         CONF_HISTORY_DEVICES: [],
         CONF_HISTORY_RETENTION_DAYS: 7.0,
-        CONF_HISTORY_MAX_SIZE_MB: 1024.0,
+        CONF_HISTORY_MAX_SIZE_MB: 256.0,
         CONF_HISTORY_INFLUX_VERIFY_SSL: True,
     }
     data.update(overrides)
@@ -752,6 +892,11 @@ async def test_options_step_rejects_bad_numbers(hass: HomeAssistant):
     result = await flow.async_step_position_history(_form_input(**{CONF_HISTORY_RETENTION_DAYS: 0}))
     assert result["type"] == FlowResultType.FORM
     assert result["errors"] == {CONF_HISTORY_RETENTION_DAYS: "history_invalid_number"}
+    # The file goes into every backup: at most 10 GB.
+    result = await flow.async_step_position_history(_form_input(**{CONF_HISTORY_MAX_SIZE_MB: 10_241}))
+    assert result["errors"] == {CONF_HISTORY_MAX_SIZE_MB: "history_invalid_number"}
+    selector = next(v for k, v in result["data_schema"].schema.items() if k == CONF_HISTORY_MAX_SIZE_MB)
+    assert (selector.config["min"], selector.config["max"]) == (10, 10_240)
 
 
 @pytest.mark.parametrize(
@@ -866,7 +1011,9 @@ async def test_options_step_influx_saves_and_keeps_saved_token(hass: HomeAssista
         return AiohttpClientMockResponse(method, url, status=204)
 
     aioclient_mock.post(INFLUX_WRITE, side_effect=answer)
-    flow = await _flow(hass, {CONF_HISTORY_INFLUX_TOKEN: TOKEN})
+    # Saved for the same server (another path and a trailing slash do not make it another one).
+    saved = {CONF_HISTORY_INFLUX_TOKEN: TOKEN, CONF_HISTORY_INFLUX_URL: "http://INFLUX.test:8086/old/"}
+    flow = await _flow(hass, saved)
     user_input = _form_input(**{k: v for k, v in INFLUX_OPTIONS.items() if k != CONF_HISTORY_INFLUX_TOKEN})
     user_input[CONF_HISTORY_INFLUX_URL] = f"  {INFLUX_URL}  "
     result = await flow.async_step_position_history(user_input)
@@ -878,9 +1025,63 @@ async def test_options_step_influx_saves_and_keeps_saved_token(hass: HomeAssista
     assert headers["Authorization"] == f"Token {TOKEN}"
     assert url.query["org"] == "home"
 
-    flow = await _flow(hass, {CONF_HISTORY_INFLUX_TOKEN: TOKEN})
+    flow = await _flow(hass, saved)
     result = await flow.async_step_position_history(user_input | {CONF_HISTORY_INFLUX_TOKEN: " new-token "})
     assert result["data"][CONF_HISTORY_INFLUX_TOKEN] == "new-token"
+
+
+@pytest.mark.parametrize(
+    "new_url",
+    ["http://elsewhere.test:8086", "https://influx.test:8086", "http://influx.test:9999", "http://influx.test"],
+)
+async def test_options_step_never_sends_the_saved_token_to_another_server(hass: HomeAssistant, aioclient_mock, new_url):
+    """A new scheme, host or port needs the token again: the saved one is not sent there."""
+    aioclient_mock.post(f"{new_url}/api/v2/write", status=204)
+    flow = await _flow(hass, _saved_influx_options())
+    user_input = _form_input(**_saved_influx_options())
+    del user_input[CONF_HISTORY_INFLUX_TOKEN]
+    result = await flow.async_step_position_history(user_input | {CONF_HISTORY_INFLUX_URL: new_url})
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {CONF_HISTORY_INFLUX_TOKEN: ERROR_TOKEN_NEW_SERVER}
+    assert aioclient_mock.call_count == 0
+    # Typing the token in goes through.
+    result = await flow.async_step_position_history(
+        user_input | {CONF_HISTORY_INFLUX_URL: new_url, CONF_HISTORY_INFLUX_TOKEN: "other-token"}
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_HISTORY_INFLUX_TOKEN] == "other-token"
+    assert aioclient_mock.mock_calls[0][3]["Authorization"] == "Token other-token"
+
+    # With SQLite chosen, the old server's token is dropped rather than kept for the new URL.
+    flow = await _flow(hass, _saved_influx_options() | {CONF_HISTORY_BACKEND: "sqlite"})
+    result = await flow.async_step_position_history(
+        user_input | {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_INFLUX_URL: new_url}
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert CONF_HISTORY_INFLUX_TOKEN not in result["data"]
+
+
+async def test_options_step_url_with_credentials_is_a_form_error(hass: HomeAssistant, aioclient_mock):
+    flow = await _flow(hass, {})
+    user_input = _form_input(**_saved_influx_options())
+    result = await flow.async_step_position_history(
+        user_input | {CONF_HISTORY_INFLUX_URL: "http://admin:pw@influx.test:8086"}
+    )
+    assert result["errors"] == {CONF_HISTORY_INFLUX_URL: ERROR_URL_CREDENTIALS}
+    assert aioclient_mock.call_count == 0
+
+
+async def test_options_step_redirect_shows_where_it_points(hass: HomeAssistant, aioclient_mock):
+    async def answer(method, url, data):
+        return AiohttpClientMockResponse(method, url, status=302, headers={"Location": "https://sso.test/login?x=1"})
+
+    aioclient_mock.post(INFLUX_WRITE, side_effect=answer)
+    flow = await _flow(hass, {})
+    result = await flow.async_step_position_history(_form_input(**_saved_influx_options()))
+    assert result["type"] == FlowResultType.FORM
+    assert result["errors"] == {"base": ERROR_REDIRECT}
+    assert result["description_placeholders"]["influx_message"] == "HTTP 302 to https://sso.test/login"
+    assert flow.options.get(CONF_HISTORY_BACKEND) is None  # nothing saved
 
 
 async def test_dump_devices_masks_token_on_stand_in():

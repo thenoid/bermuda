@@ -8,10 +8,10 @@ Kept out of coordinator.py so the update loop only needs a couple of calls:
 ``history_devices(options)``
     The allowlist, lower-cased. Empty by default: nothing is recorded until
     the user picks devices.
-``sample_from_device(device, ts, nowstamp)``
+``sample_from_device(device, ts, nowstamp, anchors, options)``
     A :class:`history.PositionSample` from a device's last fix, including its
     raw per-scanner ranges plus, per range, the advert's raw RSSI and the
-    alternative ``hist_distance`` estimate.
+    alternative ``hist_distance`` estimate (from the advert the solver used).
 ``layout_from_anchors(anchors)``
     The placed scanners in the shape ``PositionHistoryRecorder.record_layout`` takes.
 ``mask_secrets(options)``
@@ -41,11 +41,10 @@ from .const import (
     HISTORY_BACKEND_INFLUXDB,
     HISTORY_BACKEND_SQLITE,
     HISTORY_SECRET_KEYS,
-    TRILAT_MAX_AD_AGE,
-    TRILAT_MIN_HISTORY,
 )
 from .history import HistoryBackend, PositionHistoryRecorder, PositionSample, RangeObs, SqliteHistoryBackend
 from .history_influx import InfluxHistoryBackend
+from .positioning import solver_adverts
 from .util import finite_float
 
 if TYPE_CHECKING:
@@ -132,21 +131,24 @@ def geometric_mean(values: Iterable[Any]) -> float | None:
     return math.exp(total / count) if count else None
 
 
-def sample_ranges(device: Any, nowstamp: float) -> tuple[RangeObs, ...]:
+def sample_ranges(
+    device: Any, nowstamp: float, anchors: Mapping[str, Any], options: Mapping[str, Any]
+) -> tuple[RangeObs, ...]:
     """
     The ranges behind the device's last fix as RangeObs, with the advert's raw RSSI and hist_distance mean.
 
     ``device.position_ranges`` holds ``(scanner, distance, age[, weight])``;
     the RSSI (raw, before the scanner's offset) and the geometric mean of the
-    advert's recent ``hist_distance`` come from the same advert the solver
-    used this cycle (``freshest_adverts_by_scanner`` with the solver's
-    arguments). Call it in the cycle of the fix.
+    advert's recent ``hist_distance`` come from the advert the solver used for
+    that range: :func:`positioning.solver_adverts`, with the solver's anchors
+    and options. Call it in the cycle of the fix (same ``nowstamp``).
     """
     position_ranges = getattr(device, "position_ranges", None) or ()
     if not position_ranges:
         return ()
-    freshest = getattr(device, "freshest_adverts_by_scanner", None)
-    adverts = freshest(TRILAT_MAX_AD_AGE, nowstamp, min_history=TRILAT_MIN_HISTORY) if freshest else {}
+    adverts = {}
+    if hasattr(device, "freshest_adverts_by_scanner"):
+        adverts = solver_adverts(device, anchors, nowstamp, options)
     out = []
     for item in position_ranges:
         address, distance, age = item[0], item[1], item[2]
@@ -160,8 +162,14 @@ def sample_ranges(device: Any, nowstamp: float) -> tuple[RangeObs, ...]:
     return tuple(out)
 
 
-def sample_from_device(device: Any, ts: float, nowstamp: float) -> PositionSample:
-    """A history sample from the device's last fix. ``ts`` is wall-clock epoch seconds."""
+def sample_from_device(
+    device: Any, ts: float, nowstamp: float, anchors: Mapping[str, Any], options: Mapping[str, Any]
+) -> PositionSample:
+    """
+    A history sample from the device's last fix. ``ts`` is wall-clock epoch seconds.
+
+    ``anchors`` and ``options`` must be the ones the fix was solved with (see sample_ranges).
+    """
     return PositionSample(
         ts=ts,
         device_address=device.address,
@@ -174,7 +182,7 @@ def sample_from_device(device: Any, ts: float, nowstamp: float) -> PositionSampl
         method=device.position_method,
         status=device.position_status,
         anchors=int(device.position_anchors or 0),
-        ranges=sample_ranges(device, nowstamp),
+        ranges=sample_ranges(device, nowstamp, anchors, options),
     )
 
 

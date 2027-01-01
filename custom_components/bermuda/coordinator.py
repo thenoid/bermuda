@@ -113,7 +113,6 @@ from .const import (
     DOMAIN_PRIVATE_BLE_DEVICE,
     HISTORY_BACKEND_OFF,
     HISTORY_SECRET_KEYS,
-    LOCATION_OPTION_KEYS,
     METADEVICE_IBEACON_DEVICE,
     METADEVICE_TYPE_IBEACON_SOURCE,
     METADEVICE_TYPE_PRIVATE_BLE_SOURCE,
@@ -123,6 +122,7 @@ from .const import (
     PRUNE_TIME_KNOWN_IRK,
     PRUNE_TIME_REDACTIONS,
     PRUNE_TIME_UNKNOWN_IRK,
+    REDACTED_OPTION_KEYS,
     REPAIR_SCANNER_WITHOUT_AREA,
     SAVEOUT_COOLDOWN,
     SIGNAL_DEVICE_NEW,
@@ -1783,7 +1783,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             if device is None or device.position_stamp != nowstamp:
                 # Not known, or not solved this cycle (no new advert): nothing new to record.
                 continue
-            recorder.record(history_wiring.sample_from_device(device, wall, nowstamp))
+            recorder.record(
+                history_wiring.sample_from_device(device, wall, nowstamp, self._trilat_anchors, self.options)
+            )
 
     def _warn_if_history_idle(self, nowstamp: float) -> None:
         """
@@ -2103,15 +2105,16 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             # Positions describe the layout of the home, and redact_data() only
             # rewrites address-like strings, so drop them outright. For the same
             # reason mask the options that locate the home (the map anchor is its
-            # GPS position) or lay it out (the scanner positions).
+            # GPS position) or lay it out (the scanner positions), and the InfluxDB
+            # server's URL, organisation and bucket.
             located_options = None
             for device_out in out.values():
                 for key in [k for k in device_out if k.startswith("position_")]:
                     del device_out[key]
                 device_options = device_out.get("options") if isinstance(device_out, dict) else None
-                if isinstance(device_options, dict) and any(device_options.get(k) for k in LOCATION_OPTION_KEYS):
+                if isinstance(device_options, dict) and any(device_options.get(k) for k in REDACTED_OPTION_KEYS):
                     if located_options is None:
-                        located_options = history_wiring.mask_secrets(device_options, LOCATION_OPTION_KEYS)
+                        located_options = history_wiring.mask_secrets(device_options, REDACTED_OPTION_KEYS)
                     device_out["options"] = located_options
             _stamp_redact = monotonic_time_coarse()
             out = cast("ServiceResponse", self.redact_data(out))

@@ -26,6 +26,15 @@ job may land on any pool thread, the connection is opened with
 runs at most one flush at a time (an ``asyncio.Lock``), and the store guards
 the connection with a ``threading.Lock``.
 
+Backups and removal
+-------------------
+The SQLite file lives in the HA config folder, so Home Assistant's backups
+include it. Around a backup (``backup.py``, HA's backup platform) the recorder
+flushes, the backend stops writing and checkpoints the WAL into the main file
+(``PRAGMA wal_checkpoint(TRUNCATE)``), so the copy is consistent; writes
+resume afterwards. Removing Bermuda deletes the file
+(:func:`remove_sqlite_files`); switching history off keeps it.
+
 Ranges storage
 --------------
 Each sample's ranges are stored as a compact JSON array in the sample row
@@ -67,7 +76,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
 
-from .const import _LOGGER, _LOGGER_SPAM_LESS, DOMAIN
+from .const import _LOGGER, _LOGGER_SPAM_LESS, DEFAULT_HISTORY_MAX_SIZE_MB, DOMAIN
 from .util import finite_float
 
 if TYPE_CHECKING:
@@ -85,6 +94,8 @@ DEFAULT_DEADBAND_M = 0.5  # m, smaller moves (with no state change) are not reco
 DEFAULT_MARKER_TIMEOUT = 5.0  # s record_marker waits for the backend before queueing the marker
 DEFAULT_MAX_PENDING_MARKERS = 200  # markers queued for the next flush at most
 SHUTDOWN_BUDGET = 5.0  # s async_stop waits for marker writes still in flight (InfluxDB gives all writes as long)
+BACKUP_FLUSH_TIMEOUT = 10.0  # s a backup waits for the buffered samples to be written before it starts
+BACKUP_MAX_PAUSE = 3600.0  # s writes stay paused for a backup at most, should its end never be signalled
 
 # What PositionHistoryRecorder.async_record_marker did with a marker.
 MARKER_SAVED = "saved"  # written
@@ -95,7 +106,7 @@ MARKER_FAILED = "failed"  # not stored (refused, the queue is full, or history i
 SQLITE_DIRNAME = DOMAIN
 SQLITE_FILENAME = "position_history.sqlite"
 DEFAULT_RETENTION_DAYS = 7
-DEFAULT_MAX_SIZE_MB = 1024.0  # the oldest samples are deleted once the file's data reaches this
+DEFAULT_MAX_SIZE_MB = float(DEFAULT_HISTORY_MAX_SIZE_MB)  # the oldest samples are deleted once the data reaches this
 _SIZE_TRIM_TARGET = 0.9  # ...down to this fraction of the cap
 DEFAULT_JOURNAL_SIZE_LIMIT = 16 * 1024 * 1024  # bytes the WAL file is truncated to after a checkpoint
 DEFAULT_PURGE_INTERVAL = 3600.0  # s between retention sweeps
@@ -267,6 +278,20 @@ class HistoryBackend(ABC):
         """Persist room outlines. Optional: the default discards them."""
         return True
 
+    # True for a backend that writes a file in the HA config folder (so into HA's backups).
+    local_file = False
+
+    async def async_pre_backup(self) -> None:  # noqa: B027 - an optional hook, deliberately not abstract
+        """
+        A Home Assistant backup is about to copy the config folder: make the files consistent and stop writing.
+
+        Writes return False (transient) until :meth:`resume`. Must not raise.
+        Optional: the default does nothing.
+        """
+
+    def resume(self) -> None:  # noqa: B027 - an optional hook, deliberately not abstract
+        """The backup is over: write again. Optional: the default does nothing."""
+
     def begin_shutdown(self) -> None:  # noqa: B027 - an optional hook, deliberately not abstract
         """
         Called just before the final flush in :meth:`PositionHistoryRecorder.async_stop`.
@@ -328,6 +353,22 @@ def ranges_from_json(text: str | None) -> tuple[RangeObs, ...]:
 def default_sqlite_path(hass: HomeAssistant) -> str:
     """The default history file: ``<config>/bermuda/position_history.sqlite``."""
     return hass.config.path(SQLITE_DIRNAME, SQLITE_FILENAME)
+
+
+def remove_sqlite_files(path: str | Path) -> list[Path]:
+    """
+    Delete the history file at ``path`` and its ``-wal`` and ``-shm`` files. Blocking: run it in an executor.
+
+    Only those exact files: never the folder or anything else in it. Returns
+    the files deleted; a missing one is skipped, and OSError is raised as is.
+    """
+    base = Path(path)
+    removed = []
+    for candidate in (base, base.with_name(base.name + "-wal"), base.with_name(base.name + "-shm")):
+        if candidate.is_file():
+            candidate.unlink()
+            removed.append(candidate)
+    return removed
 
 
 # --------------------------------------------------------------------------------------
@@ -657,6 +698,18 @@ class SqliteHistoryStore:
             self._vacuum()
         return deleted
 
+    def checkpoint(self) -> tuple[int, int, int] | None:
+        """
+        Move everything in the WAL into the main file and empty the WAL (``wal_checkpoint(TRUNCATE)``).
+
+        Returns SQLite's ``(busy, wal pages, pages checkpointed)``, or None if the file is not open.
+        """
+        with self._lock:
+            if self._conn is None:
+                return None
+            row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            return (int(row[0]), int(row[1]), int(row[2]))
+
     def _vacuum(self) -> None:
         """Best effort: hand freed pages back to the file system (auto_vacuum=INCREMENTAL)."""
         with self._lock:
@@ -693,7 +746,13 @@ class SqliteHistoryBackend(HistoryBackend):
     Samples older than ``retention_days`` are deleted (hourly), and once the
     file's data reaches ``max_size_mb`` the oldest samples are deleted to make
     room. Markers and the scanner layout are never deleted.
+
+    For a Home Assistant backup (:meth:`async_pre_backup`) writes are paused:
+    they return False (transient, so the recorder keeps the data) without
+    touching the file, until :meth:`resume` or at most ``BACKUP_MAX_PAUSE`` s.
     """
+
+    local_file = True
 
     def __init__(
         self,
@@ -716,6 +775,11 @@ class SqliteHistoryBackend(HistoryBackend):
         self._last_purge: float | None = None
         self._available = False
         self._stopping = False  # async_stop has begun: a write that fails from now on is not an error
+        self._paused = False  # a backup is copying the file: do not write
+        self._resume_handle: asyncio.TimerHandle | None = None
+        self._jobs = 0  # store calls running in the executor
+        self._idle = asyncio.Event()  # set while no store call is running
+        self._idle.set()
         self.rejected = 0  # samples skipped for bad content
         self.trimmed = 0  # samples deleted by the size cap
 
@@ -751,8 +815,11 @@ class SqliteHistoryBackend(HistoryBackend):
 
     async def _run(self, action: str, func: Callable[..., Any], *args: Any) -> tuple[bool, Any]:
         """Run a store call in the executor, turning sqlite/OS errors into a (False, None) result."""
-        if not self._available:
+        if not self._available or self._paused:
+            # Paused for a backup: transient, the recorder keeps the data for later.
             return False, None
+        self._jobs += 1
+        self._idle.clear()
         try:
             result = await self._hass.async_add_executor_job(func, *args)
         except _ROW_ERRORS as err:
@@ -775,7 +842,55 @@ class SqliteHistoryBackend(HistoryBackend):
                 return False, None
             await self._disable(action, err)
             return False, None
+        finally:
+            self._jobs -= 1
+            if not self._jobs:
+                self._idle.set()
         return True, result
+
+    @property
+    def paused(self) -> bool:
+        """True while writes are paused for a backup."""
+        return self._paused
+
+    async def async_pre_backup(self) -> None:
+        """Stop writing, wait for a write in progress, then checkpoint the WAL into the main file."""
+        self._paused = True
+        if self._resume_handle is not None:
+            self._resume_handle.cancel()
+        self._resume_handle = self._hass.loop.call_later(BACKUP_MAX_PAUSE, self._resume_after_timeout)
+        await self._idle.wait()
+        if not self._store.is_open:
+            return
+        try:
+            result = await self._hass.async_add_executor_job(self._store.checkpoint)
+        except (sqlite3.Error, OSError) as err:
+            # The backup still goes ahead: with writes paused, the file and its WAL do not change.
+            _LOGGER.warning("Position history: could not checkpoint %s before a backup: %s", self._store.path, err)
+            return
+        if result is not None and result[0]:
+            _LOGGER.debug("Position history: %s was busy; the backup includes its WAL file", self._store.path)
+        else:
+            _LOGGER.debug("Position history: %s checkpointed for a backup; writes paused", self._store.path)
+
+    def resume(self) -> None:
+        """Write again after a backup."""
+        if self._resume_handle is not None:
+            self._resume_handle.cancel()
+            self._resume_handle = None
+        if self._paused:
+            self._paused = False
+            _LOGGER.debug("Position history: writes to %s resumed after the backup", self._store.path)
+
+    def _resume_after_timeout(self) -> None:
+        self._resume_handle = None
+        if self._paused:
+            _LOGGER.warning(
+                "Position history: writes to %s were paused for a backup that did not end within %.0f s; writing again",
+                self._store.path,
+                BACKUP_MAX_PAUSE,
+            )
+            self._paused = False
 
     async def async_start(self) -> bool:
         if self._store.is_open:
@@ -840,6 +955,7 @@ class SqliteHistoryBackend(HistoryBackend):
     async def async_stop(self) -> None:
         self._available = False
         self._stopping = True
+        self.resume()  # drops the timer; nothing more is written anyway
         try:
             await self._hass.async_add_executor_job(self._store.close)
         except (sqlite3.Error, OSError) as err:  # pragma: no cover - closing a broken handle
@@ -1183,11 +1299,41 @@ class PositionHistoryRecorder:
             return MARKER_QUEUED
         return self._marker_settled(task)
 
+    async def async_pre_backup(self) -> None:
+        """
+        A Home Assistant backup is starting: write what is buffered, then let the backend pause.
+
+        Only for a backend with a file in the config folder. The flush is
+        bounded by ``BACKUP_FLUSH_TIMEOUT`` (a flush cut short loses nothing:
+        see the class docstring). Samples and markers recorded during the
+        backup wait in the buffer and the marker queue.
+        """
+        if not self.backend.local_file:
+            return
+        if self.running:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(BACKUP_FLUSH_TIMEOUT):
+                    await self.async_flush()
+        await self.backend.async_pre_backup()
+
+    @callback
+    def post_backup(self) -> None:
+        """The backup is over: the backend writes again, starting with what waited."""
+        if not self.backend.local_file:
+            return
+        self.backend.resume()
+        if self.running:
+            self._schedule_flush()
+
     def _marker_settled(self, task: asyncio.Task) -> str:
         """Account for a finished marker write, queueing the marker if it was not written."""
         marker = self._marker_tasks.pop(task, None)
         if marker is None:
-            # Already accounted for (async_stop gave up on it and logged it as dropped).
+            # Already accounted for, by async_stop. It may have settled the write for us: stop
+            # can start after the write finished but before async_record_marker resumes.
+            if task.done() and not task.cancelled() and task.result():
+                return MARKER_SAVED
+            # Otherwise stop gave up on it (logged as dropped) or queued it for its final flush.
             return MARKER_FAILED
         result = None if task.cancelled() else task.result()
         if result:

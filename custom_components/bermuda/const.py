@@ -246,7 +246,9 @@ CONF_HISTORY_DEVICES = "history_devices"
 DOCS[CONF_HISTORY_DEVICES] = "Devices whose positions are recorded to the position history."
 CONF_HISTORY_RETENTION_DAYS, DEFAULT_HISTORY_RETENTION_DAYS = "history_retention_days", 7
 DOCS[CONF_HISTORY_RETENTION_DAYS] = "SQLite history: samples older than this many days are deleted."
-CONF_HISTORY_MAX_SIZE_MB, DEFAULT_HISTORY_MAX_SIZE_MB = "history_max_size_mb", 1024
+# The file goes into every Home Assistant backup, so the default cap is modest.
+CONF_HISTORY_MAX_SIZE_MB, DEFAULT_HISTORY_MAX_SIZE_MB = "history_max_size_mb", 256
+HISTORY_MAX_SIZE_MB_MIN, HISTORY_MAX_SIZE_MB_MAX = 10, 10_240  # the options form's bounds
 DOCS[CONF_HISTORY_MAX_SIZE_MB] = "SQLite history: the oldest samples are deleted once the file reaches this size."
 CONF_HISTORY_INFLUX_URL = "history_influx_url"
 CONF_HISTORY_INFLUX_ORG = "history_influx_org"
@@ -278,6 +280,11 @@ LOCATION_OPTION_KEYS: Final = (CONF_GEO_LATITUDE, CONF_GEO_LONGITUDE, CONF_SCANN
 # geo_scale: positions are always metres (the solver needs them in metres), so a map scale
 # other than 1 could only ever be wrong.
 RETIRED_OPTION_KEYS: Final = ("geo_scale",)
+# The InfluxDB server's address, organisation (often an email address or a name) and bucket.
+# Not secrets, but masked in redacted dumps and diagnostics too: those get posted publicly.
+HISTORY_SERVER_KEYS: Final = (CONF_HISTORY_INFLUX_URL, CONF_HISTORY_INFLUX_ORG, CONF_HISTORY_INFLUX_BUCKET)
+# Every option key a redacted dump or the diagnostics masks (the secrets are masked always).
+REDACTED_OPTION_KEYS: Final = LOCATION_OPTION_KEYS + HISTORY_SERVER_KEYS
 
 # Defaults
 DEFAULT_NAME = DOMAIN

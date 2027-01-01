@@ -30,8 +30,10 @@ from custom_components.bermuda.history_influx import (
     ERROR_INVALID_URL,
     ERROR_NOT_FOUND,
     ERROR_ORG_REQUIRED,
+    ERROR_REDIRECT,
     ERROR_REJECTED,
     ERROR_SSL,
+    ERROR_URL_CREDENTIALS,
     InfluxCheck,
     InfluxHistoryBackend,
     async_validate_influx,
@@ -40,8 +42,11 @@ from custom_components.bermuda.history_influx import (
     is_valid_url,
     layout_lines,
     marker_line,
+    redirect_target,
     safe_url,
     sample_lines,
+    server_origin,
+    url_error,
     write_url,
 )
 
@@ -80,6 +85,30 @@ async def _backend(hass, **kw) -> InfluxHistoryBackend:
 
 def _bodies(aioclient_mock) -> list[str]:
     return [call[2].decode() for call in aioclient_mock.mock_calls]
+
+
+def _spy_allow_redirects(aioclient_mock) -> list:
+    """
+    Record the ``allow_redirects`` argument of every request (aioclient_mock itself ignores it).
+
+    Call it before the first request: the mock session binds ``match_request`` when it is created.
+    """
+    seen = []
+    original = aioclient_mock.match_request
+
+    async def spy(method, url, **kwargs):
+        seen.append(kwargs.get("allow_redirects", "not passed"))
+        return await original(method, url, **kwargs)
+
+    aioclient_mock.match_request = spy
+    return seen
+
+
+def _redirect(status, location):
+    async def side_effect(method, url, data):
+        return AiohttpClientMockResponse(method, url, status=status, headers={"Location": location}, text="moved")
+
+    return side_effect
 
 
 # ---------------------------------------------------------------------------- line protocol
@@ -156,6 +185,24 @@ def test_urls():
     assert not is_valid_url("ftp://h")
     assert not is_valid_url("")
     assert not is_valid_url(None)
+    # The token is the only credential: aiohttp refuses a request with both.
+    assert not is_valid_url("http://user:pw@h:8086/")
+    assert url_error("http://user@h:8086/") == ERROR_URL_CREDENTIALS
+    assert url_error("http://:pw@h:8086/") == ERROR_URL_CREDENTIALS
+    assert url_error("ftp://h") == ERROR_INVALID_URL
+    assert url_error("https://h:8086/influx") is None
+    # The server a token belongs to: scheme, host and port (filled in), never the path.
+    assert server_origin("http://H:8086/a") == server_origin(" http://h:8086 ") == ("http", "h", 8086)
+    assert server_origin("https://h") == ("https", "h", 443)
+    assert server_origin("http://h") != server_origin("https://h")
+    assert server_origin("") is None
+    assert server_origin("h:8086/x") is None
+    assert server_origin(None) is None
+    # Where a redirect points: resolved, without credentials, query or the write path.
+    assert redirect_target(WRITE, "https://influx.test/api/v2/write?org=x") == "https://influx.test"
+    assert redirect_target(WRITE, "/signin?next=1") == "http://influx.test:8086/signin"
+    assert redirect_target(WRITE, "https://u:p@sso.test/login") == "https://sso.test/login"
+    assert redirect_target(WRITE, None) == "no address given"
 
 
 # ---------------------------------------------------------------------------- writes
@@ -246,6 +293,49 @@ async def test_tls_error_disables(hass: HomeAssistant, aioclient_mock, caplog):
     assert not await backend.async_record([_sample()])
     assert not backend.available
     assert "TLS/SSL" in caplog.text
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+async def test_redirect_is_not_followed_and_disables(hass: HomeAssistant, aioclient_mock, caplog, status):
+    """
+    A redirect is a configuration error: never followed, never counted as written.
+
+    Followed, a 302 to a proxy's sign-in page would answer 2xx to a GET (the
+    batch counted as written, nothing stored), and a 307/308 would post the
+    positions to a host nobody configured.
+    """
+    seen = _spy_allow_redirects(aioclient_mock)
+    aioclient_mock.post(WRITE, side_effect=_redirect(status, "https://user:pw@sso.test/signin?rd=secret"))
+    backend = await _backend(hass)
+    with caplog.at_level(logging.DEBUG):
+        assert not await backend.async_record([_sample()])
+        assert not backend.available
+        assert not await backend.async_record([_sample()])
+        assert not await backend.async_record_marker(Marker(T0, None, "sofa", None, 1.0, 2.0))
+    assert aioclient_mock.call_count == 1  # never retried, nothing more sent
+    assert seen == [False]
+    assert backend.rejected == 0  # not refused data: the recorder is told nothing was written
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert f"redirect (HTTP {status} to https://sso.test/signin)" in errors[0]
+    assert "Position history disabled" in errors[0]
+    assert TOKEN not in caplog.text
+    assert "pw" not in caplog.text
+    assert "secret" not in caplog.text
+
+
+async def test_a_request_aiohttp_refuses_to_make_disables_instead_of_raising(
+    hass: HomeAssistant, aioclient_mock, caplog
+):
+    """aiohttp raises ValueError (eg for a URL with a password next to the token): a config error, never raised."""
+    err = ValueError("Cannot combine AUTHORIZATION header with AUTH argument or credentials encoded in URL")
+    aioclient_mock.post(WRITE, side_effect=_responder(err))
+    backend = await _backend(hass)
+    assert not await backend.async_record([_sample()])
+    assert not backend.available
+    assert aioclient_mock.call_count == 1
+    assert "Position history disabled" in caplog.text
+    assert "ValueError" in caplog.text
 
 
 async def test_refused_data_is_counted_and_skipped(hass: HomeAssistant, aioclient_mock, caplog):
@@ -533,6 +623,28 @@ async def test_validate_influx_bad_url_and_tls(hass: HomeAssistant, aioclient_mo
     aioclient_mock.post(WRITE, side_effect=_responder(err))
     check = await async_validate_influx(hass, BASE, "o", "b", TOKEN, verify_ssl=False)
     assert check == InfluxCheck(ERROR_SSL)
+
+
+@pytest.mark.parametrize("status", [302, 307])
+async def test_validate_influx_reports_a_redirect_with_its_target(hass: HomeAssistant, aioclient_mock, status):
+    seen = _spy_allow_redirects(aioclient_mock)
+    aioclient_mock.post(WRITE, side_effect=_redirect(status, "https://influx.example:8086/api/v2/write?org=home"))
+    result = await async_validate_influx(hass, BASE, "home", "bermuda", TOKEN)
+    # The final address to enter instead, without the write path or query.
+    assert result == InfluxCheck(ERROR_REDIRECT, f"HTTP {status} to https://influx.example:8086")
+    assert seen == [False]
+    assert aioclient_mock.call_count == 1
+
+
+async def test_validate_influx_refuses_credentials_in_the_url(hass: HomeAssistant, aioclient_mock):
+    aioclient_mock.post(WRITE, side_effect=_responder(204))
+    check = await async_validate_influx(hass, "http://user:pw@influx.test:8086", "home", "bermuda", TOKEN)
+    assert check == InfluxCheck(ERROR_URL_CREDENTIALS)
+    assert aioclient_mock.call_count == 0
+    # Should aiohttp still refuse the request, that is a form error, not an exception.
+    aioclient_mock.clear_requests()
+    aioclient_mock.post(WRITE, side_effect=_responder(ValueError("refused")))
+    assert await async_validate_influx(hass, BASE, "home", "bermuda", TOKEN) == InfluxCheck(ERROR_INVALID_URL)
 
 
 def test_error_keys_are_translated_and_not_duplicated_as_literals():
