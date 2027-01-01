@@ -14,6 +14,8 @@ turns Bermuda's state into solver input and writes the result back:
 ``collect_ranges(device, anchors, nowstamp, options)``
     One range per placed scanner that heard the device recently, gated to the
     floor of the device's current Area winner (TRILATERATION_PLAN.md section 3.3).
+    The adverts behind them come from ``solver_adverts``, which the position
+    history also uses, so both always see the same advert per scanner.
 
 ``solve_device(...)`` / ``apply_fix(...)``
     Runs the solver, applies display smoothing and writes plain floats, ints and
@@ -158,33 +160,19 @@ def area_floor_id(device: Any) -> str | None:
     return getattr(area_advert.scanner_device, "floor_id", None)
 
 
-def collect_ranges(
+def solver_adverts(
     device: BermudaDevice | Any,
     anchors: Mapping[str, Anchor],
     nowstamp: float,
     options: Mapping[str, Any],
-) -> dict[str, Obs]:
+) -> dict[str, Any]:
     """
-    Return ``{scanner address: Obs}``: at most one range per placed scanner.
+    Return ``{scanner address: advert}``: the advert per placed scanner that the solver ranges from.
 
-    Per TRILATERATION_PLAN.md section 3.3:
-
-    * only scanners that are anchors;
-    * floor gate: only anchors on the floor of the device's Area winner
-      (:func:`area_floor_id`), and none at all without an Area winner. When no
-      anchor has a floor (a home without floors) every anchor is used;
-    * the distance must be within the scanner's ``max_radius`` (or the global
-      CONF_MAX_RADIUS), as for Area selection;
-    * one advert per scanner, from ``device.freshest_adverts_by_scanner``
-      among the adverts passing the filters above: not older than
-      TRILAT_MAX_AD_AGE, with a distance, and a smoothed advert preferred over
-      a fresher unsmoothed one (metadevices hold one advert per source address
-      per scanner). Filtering first means an out-of-radius smoothed advert
-      never hides a fresh in-radius one (plan section 3.3);
-    * the weight is halved for USB/BlueZ scanners, and halved for an advert
-      with fewer than TRILAT_MIN_HISTORY smoothed samples (no smoothed advert
-      for that scanner was available);
-    * the age is clamped to ``[0, TRILAT_MAX_AD_AGE]``.
+    The selection rules are those of :func:`collect_ranges` (floor gate,
+    ``max_radius``, age, a smoothed advert preferred). The position history
+    reads each range's raw RSSI and hist_distance from these adverts, so it
+    must never choose them any other way.
     """
     gated = any(anchor.floor_id is not None for anchor in anchors.values())
     if gated and getattr(device, "area_advert", None) is None:
@@ -203,10 +191,41 @@ def collect_ranges(
             and advert.rssi_distance <= max_radius_of(anchor)
         )
 
-    ranges: dict[str, Obs] = {}
-    for address, advert in device.freshest_adverts_by_scanner(
+    return device.freshest_adverts_by_scanner(
         TRILAT_MAX_AD_AGE, nowstamp, min_history=TRILAT_MIN_HISTORY, accept=usable
-    ).items():
+    )
+
+
+def collect_ranges(
+    device: BermudaDevice | Any,
+    anchors: Mapping[str, Anchor],
+    nowstamp: float,
+    options: Mapping[str, Any],
+) -> dict[str, Obs]:
+    """
+    Return ``{scanner address: Obs}``: at most one range per placed scanner.
+
+    The adverts come from :func:`solver_adverts`. Per TRILATERATION_PLAN.md section 3.3:
+
+    * only scanners that are anchors;
+    * floor gate: only anchors on the floor of the device's Area winner
+      (:func:`area_floor_id`), and none at all without an Area winner. When no
+      anchor has a floor (a home without floors) every anchor is used;
+    * the distance must be within the scanner's ``max_radius`` (or the global
+      CONF_MAX_RADIUS), as for Area selection;
+    * one advert per scanner, from ``device.freshest_adverts_by_scanner``
+      among the adverts passing the filters above: not older than
+      TRILAT_MAX_AD_AGE, with a distance, and a smoothed advert preferred over
+      a fresher unsmoothed one (metadevices hold one advert per source address
+      per scanner). Filtering first means an out-of-radius smoothed advert
+      never hides a fresh in-radius one (plan section 3.3);
+    * the weight is halved for USB/BlueZ scanners, and halved for an advert
+      with fewer than TRILAT_MIN_HISTORY smoothed samples (no smoothed advert
+      for that scanner was available);
+    * the age is clamped to ``[0, TRILAT_MAX_AD_AGE]``.
+    """
+    ranges: dict[str, Obs] = {}
+    for address, advert in solver_adverts(device, anchors, nowstamp, options).items():
         anchor = anchors[address]
         weight = 1.0
         if not getattr(anchor.scanner, "is_remote_scanner", True):

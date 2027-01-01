@@ -1742,7 +1742,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
             if device is None or device.position_stamp != nowstamp:
                 # Not known, or not solved this cycle (no new advert): nothing new to record.
                 continue
-            recorder.record(history_wiring.sample_from_device(device, wall, nowstamp))
+            recorder.record(
+                history_wiring.sample_from_device(device, wall, nowstamp, self._trilat_anchors, self.options)
+            )
 
     def _warn_if_history_idle(self, nowstamp: float) -> None:
         """

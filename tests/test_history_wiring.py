@@ -21,7 +21,7 @@ from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMockResponse
 
-from custom_components.bermuda import history_wiring
+from custom_components.bermuda import history_wiring, positioning
 from custom_components.bermuda.config_flow import BermudaOptionsFlowHandler
 from custom_components.bermuda.const import (
     ADDR_TYPE_PRIVATE_BLE_DEVICE,
@@ -58,6 +58,7 @@ from custom_components.bermuda.history_influx import (
     InfluxHistoryBackend,
 )
 
+from . import test_positioning as tp
 from .const import MOCK_CONFIG
 from .test_history import T0, FakeBackend, _sample
 
@@ -673,9 +674,36 @@ def test_helpers():
     assert backend._max_size_mb == 1024
     assert history_wiring.build_backend(None, {CONF_HISTORY_BACKEND: "nonsense"}) is None
     # A device without a solve has no ranges; a range without an advert keeps None extras.
-    assert history_wiring.sample_ranges(SimpleNamespace(position_ranges=()), 0.0) == ()
+    assert history_wiring.sample_ranges(SimpleNamespace(position_ranges=()), 0.0, {}, {}) == ()
     bare = SimpleNamespace(position_ranges=(("sc", 1.0, 0.5),))
-    assert history_wiring.sample_ranges(bare, 0.0) == (RangeObs("sc", 1.0, 0.5, 1.0, None, None),)
+    assert history_wiring.sample_ranges(bare, 0.0, {}, {}) == (RangeObs("sc", 1.0, 0.5, 1.0, None, None),)
+
+
+def test_history_range_extras_come_from_the_advert_the_solver_used():
+    """
+    The distance, RSSI and hist_distance of a recorded range all come from one advert.
+
+    Scanner 1 holds a settled advert beyond max_radius (an old MAC of a
+    rotating phone) next to a fresh one in radius. The solver ranges from the
+    fresh one; the history used to pick the settled one (no radius filter) and
+    paired the fresh advert's distance with the settled advert's RSSI and
+    hist_distance.
+    """
+    scanners, anchors = tp._corner_setup()
+    settled = tp._advert(scanners[0], 30.0, stamp=tp.NOW - 2, history=5, source="old_mac")
+    fresh = tp._advert(scanners[0], 4.0, stamp=tp.NOW - 0.5, history=1, source="new_mac")
+    others = [tp._advert(s, 6.0) for s in scanners[1:]]
+    for advert, rssi in ((settled, -95.0), (fresh, -60.0), *((other, -70.0) for other in others)):
+        advert.rssi = rssi
+        advert.hist_distance = list(advert.hist_distance_by_interval)
+    device = tp._device([settled, fresh, *others], scanners[0])
+    positioning.solve_device(device, anchors, tp.NOW, tp.OPTIONS, positioning.TrilatState())
+
+    ranges = {r.scanner_address: r for r in history_wiring.sample_ranges(device, tp.NOW, anchors, tp.OPTIONS)}
+    assert set(ranges) == set(tp.CORNERS)
+    first = ranges[scanners[0].address]
+    assert (first.distance_m, first.rssi, first.hist_distance_m) == (4.0, -60.0, pytest.approx(4.0))
+    assert all(r.rssi == -70.0 and r.hist_distance_m == pytest.approx(6.0) for r in list(ranges.values())[1:])
 
 
 # ---------------------------------------------------------------------------- options step
