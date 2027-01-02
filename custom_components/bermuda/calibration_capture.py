@@ -671,6 +671,8 @@ class CalibrationManager:
             "fit_attenuation": call.data[ATTR_FIT_ATTENUATION],
             "max_radius": float(options.get(CONF_MAX_RADIUS, DEFAULT_MAX_RADIUS)),
             "v_max": float(options.get(CONF_MAX_VELOCITY, DEFAULT_MAX_VELOCITY)),
+            # The same solver parameters as the live solve, so the predicted error is the live one.
+            "params": self._coordinator.solver_params,
         }
         try:
             # Pure CPU work (the leave-one-out refits take a while with many spots): keep it off the loop.

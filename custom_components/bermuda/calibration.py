@@ -634,6 +634,7 @@ def evaluate_positions(
     max_radius: float,
     v_max: float = 3.0,
     min_samples: int = DEFAULT_MIN_SAMPLES,
+    params: SolverParams = DEFAULT_PARAMS,
 ) -> tuple[PointError, ...]:
     """Position error at every capture point with the given parameters (see :func:`evaluate_point`)."""
     return tuple(
@@ -646,6 +647,7 @@ def evaluate_positions(
             max_radius=max_radius,
             v_max=v_max,
             min_samples=min_samples,
+            params=params,
         )
         for index, point in enumerate(points)
     )
@@ -672,6 +674,7 @@ def calibrate(
     max_radius: float = 20.0,
     v_max: float = 3.0,
     cross_validate: bool = True,
+    params: SolverParams = DEFAULT_PARAMS,
 ) -> CalibrationReport:
     """
     Fit the parameters and predict what they do to position error.
@@ -681,7 +684,9 @@ def calibrate(
     error: each spot solved with parameters fitted on the other spots only.
     A spot whose held-out fit is impossible (too little data left) gets no
     error and status ``not_enough_data``. Raises :class:`CalibrationError`
-    like :func:`fit`.
+    like :func:`fit`. Every position is solved with ``params``: pass the
+    coordinator's ``solver_params`` so the prediction measures the solver
+    the live pipeline runs.
     """
     current_offsets = dict(current_offsets or {})
     fit_kwargs = {
@@ -692,7 +697,7 @@ def calibrate(
         "regularization": regularization,
         "huber_k": huber_k,
     }
-    eval_kwargs = {"max_radius": max_radius, "v_max": v_max, "min_samples": min_samples}
+    eval_kwargs = {"max_radius": max_radius, "v_max": v_max, "min_samples": min_samples, "params": params}
     result = fit(points, placements, **fit_kwargs)
     proposed_offsets = current_offsets | result.offsets
     current = evaluate_positions(

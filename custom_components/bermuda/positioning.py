@@ -254,8 +254,9 @@ def solve_device(
     """
     Solve one device's position, update ``state`` and write the result onto the device.
 
-    Solves with ``trilateration.solve_ranges`` and ``params`` (the solver's
-    DEFAULT_PARAMS, as the calibration and the offline replay use): the
+    Solves with ``trilateration.solve_ranges`` and ``params`` (the
+    coordinator's ``solver_params``, which the calibration also uses; the
+    solver's DEFAULT_PARAMS unless changed, as the offline replay uses): the
     weighted centroid, refined by least squares when the solver's own gates
     allow it (enough well-spread anchors, and kept only if it beats the
     centroid). The previous raw fix warm-starts it under the solver's
