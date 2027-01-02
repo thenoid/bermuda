@@ -53,6 +53,8 @@ DOMAIN_PRIVATE_BLE_DEVICE = "private_ble_device"
 SIGNAL_DEVICE_NEW = f"{DOMAIN}-device-new"
 SIGNAL_SCANNERS_CHANGED = f"{DOMAIN}-scanners-changed"
 SIGNAL_ROOMS_AVAILABLE = f"{DOMAIN}-rooms-available"
+# The saved scanner positions or room shapes changed without an entry reload.
+SIGNAL_LAYOUT_CHANGED = f"{DOMAIN}-layout-changed"
 
 UPDATE_INTERVAL = 1.05  # Seconds between bluetooth data processing cycles
 # Note: this is separate from the CONF_UPDATE_INTERVAL which allows the

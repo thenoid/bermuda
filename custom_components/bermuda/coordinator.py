@@ -133,6 +133,7 @@ from .const import (
     REPAIR_SCANNER_WITHOUT_AREA,
     SAVEOUT_COOLDOWN,
     SIGNAL_DEVICE_NEW,
+    SIGNAL_LAYOUT_CHANGED,
     SIGNAL_ROOMS_AVAILABLE,
     SIGNAL_SCANNERS_CHANGED,
     TRILAT_STEP_WARN,
@@ -1560,12 +1561,15 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self._refresh_rooms(shapes_changed=rooms_changed)
         # Also records the new layout (including rooms) when history is on.
         self._refresh_trilat_anchors()
+        # An open map fetches the layout once, and this change does not reload the entry.
+        async_dispatcher_send(self.hass, SIGNAL_LAYOUT_CHANGED)
 
     @callback
     def refresh_room_floors(self) -> None:
         """Follow registry moves even when a live sync has no option changes to apply."""
         if self.options[CONF_ROOM_POLYGONS] and self._refresh_rooms(shapes_changed=False):
             self._record_history_layout()
+            async_dispatcher_send(self.hass, SIGNAL_LAYOUT_CHANGED)
 
     def _refresh_rooms(self, *, shapes_changed: bool) -> bool:
         """Reset room tracking only when the effective shapes or their floors change."""
@@ -1646,11 +1650,14 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         tracked (create_sensor) device in ``_positions_wanted`` is solved: one
         with an enabled Position, Position area or map tracker entity, a live
         map subscription, or a selection for position history while it records.
-        A device is solved only if at least one scanner is placed and it has
-        an advert newer than at its last solve. Otherwise its previous fix
-        becomes stale after TRILAT_STALE_AFTER seconds, even if every placed
-        scanner disappears. A device that stops being tracked or wanted has
-        its position cleared. The step is timed, with a (rate-limited)
+        The Position sensors and map trackers are disabled by default, so
+        turning trilateration on costs nothing until one is enabled. An open
+        Bermuda map subscription also counts as a position consumer, for each
+        device it shows, until it is closed. A device is solved only if at
+        least one scanner is placed and it has an advert newer than at its
+        last solve. Otherwise its previous fix becomes stale after
+        TRILAT_STALE_AFTER seconds, even if every placed scanner disappears.
+        A device that stops being tracked or wanted has its position cleared. The step is timed, with a (rate-limited)
         warning if it overruns TRILAT_STEP_WARN.
         """
         started = time.perf_counter()

@@ -483,8 +483,17 @@ Open **Bermuda map** in the sidebar.
   A dot disappears when its position is unavailable or stale.
 - On a phone, tap **Devices** to open the list. Drag to pan and pinch or
   scroll to zoom. **Fit to floor** restores the full view. **Refresh layout**
-  reloads the floor plan and scanner status. A scanner is marked offline if
-  Bermuda hasn't heard it in the last minute.
+  reloads the floor plan and scanner status and keeps your zoom. A scanner
+  is marked offline if Bermuda hasn't heard it in the last minute.
+- Rooms and scanners with no floor, or on a floor that has since been deleted
+  in Home Assistant, appear under an **Unassigned** tab.
+- The open page follows changes, even before you tick a device: when a
+  [NeonPlan sync](#using-a-neonplan-3d-floor-plan) updates the layout, or a
+  drawn room's area moves to another floor, the plan redraws by itself and
+  keeps your zoom, dots and trails. Saving Bermuda's options
+  restarts the integration; the page shows **Reconnecting…** and picks up
+  again when Bermuda is back (it keeps trying every 10 seconds). If you turn
+  the map or trilateration off, it says the map is unavailable instead.
 
 The open page asks Bermuda to calculate positions for your selected devices.
 Closing it releases those requests. You can leave the Position entities, map
@@ -493,7 +502,7 @@ output and history disabled. Trails stay in memory in the page.
 For development, run `node --test tests/frontend/*.test.mjs` from the repository root.
 The [standalone preview](tests/frontend/preview.html) uses invented data.
 Open the local file in Chrome with `--allow-file-access-from-files` for ES
-modules, and append `?dark` to preview the dark theme.
+modules, and append `?dark` to preview the dark theme or `?reload` to watch it reconnect.
 
 ### Map position tracker (latitude/longitude)
 
