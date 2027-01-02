@@ -391,8 +391,10 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self._positions_wanted: frozenset[str] = frozenset()
         # Room shapes (CONF_ROOM_POLYGONS) by floor, for the Position area sensor, and
         # each tracked device's room hysteresis. Shapes of deleted areas are left out, and
-        # a shape without its own floor takes its area's. A live sync replaces these in apply_layout.
-        self._rooms = positioning.build_rooms(self.options, positioning.area_floors(self.ar))
+        # a shape without its own floor takes its area's. Keep the registry snapshot used to
+        # group the rooms so a live sync can detect floor moves without revalidating every shape.
+        self._room_floors = positioning.area_floors(self.ar)
+        self._rooms = positioning.build_rooms(self.options, self._room_floors)
         self._room_state: dict[str, positioning.RoomState] = {}
         # Position history (opt-in, off by default): started by async_start_history() at setup.
         self.history_recorder: PositionHistoryRecorder | None = None
@@ -1552,17 +1554,34 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         """Apply positions, shapes and ownership together, preserving unrelated tracking state."""
         rooms_changed = self.options[CONF_ROOM_POLYGONS] != layout[CONF_ROOM_POLYGONS]
         self.options.update(layout)
-        if rooms_changed:
-            had_rooms = bool(self._rooms)
-            self._rooms = positioning.build_rooms(self.options, positioning.area_floors(self.ar))
-            for address in self._room_state:
-                if device := self.devices.get(address):
-                    positioning.clear_position_area(device)
-            self._room_state.clear()
-            if self._rooms and not had_rooms:
-                async_dispatcher_send(self.hass, SIGNAL_ROOMS_AVAILABLE)
+        self._refresh_rooms(shapes_changed=rooms_changed)
         # Also records the new layout (including rooms) when history is on.
         self._refresh_trilat_anchors()
+
+    @callback
+    def refresh_room_floors(self) -> None:
+        """Follow registry moves even when a live sync has no option changes to apply."""
+        if self.options[CONF_ROOM_POLYGONS] and self._refresh_rooms(shapes_changed=False):
+            self._record_history_layout()
+
+    def _refresh_rooms(self, *, shapes_changed: bool) -> bool:
+        """Reset room tracking only when the effective shapes or their floors change."""
+        floors = positioning.area_floors(self.ar)
+        if not shapes_changed and floors == self._room_floors:
+            return False
+        rooms = positioning.build_rooms(self.options, floors)
+        self._room_floors = floors
+        if rooms == self._rooms:
+            return False
+        had_rooms = bool(self._rooms)
+        self._rooms = rooms
+        for address in self._room_state:
+            if device := self.devices.get(address):
+                positioning.clear_position_area(device)
+        self._room_state.clear()
+        if rooms and not had_rooms:
+            async_dispatcher_send(self.hass, SIGNAL_ROOMS_AVAILABLE)
+        return True
 
     def _refresh_trilat_anchors(self) -> None:
         """

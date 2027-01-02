@@ -38,8 +38,13 @@ SHAPE = [[1, 1], [5, 1], [5, 4]]
 NEONPLAN = {CONF_LAYOUT_SOURCE: "neonplan", CONF_NEONPLAN_PLAN: "plan_b"}
 
 
-def _write_plan(storage: Path, area_id: str, entity_id: str) -> None:
+def _write_store(storage: Path, key: str, data: dict) -> None:
     storage.mkdir(exist_ok=True)
+    store = {"version": 1, "minor_version": 2, "key": key, "data": data}
+    (storage / key).write_text(json.dumps(store), encoding="utf-8")
+
+
+def _write_plan(storage: Path, area_id: str, entity_id: str) -> None:
     index = {"plans": [{"id": "main", "name": None}, {"id": "plan_b", "name": "Plan B"}]}
     floor = {
         "name": "Floor 1",
@@ -54,8 +59,7 @@ def _write_plan(storage: Path, area_id: str, entity_id: str) -> None:
         ("neonplan3d.building", {"building": {"floors": [{"name": "Floor 1", "rooms": [], "placements": []}]}}),
         ("neonplan3d.building.plan_b", {"building": {"floors": [floor]}, "revision": 1}),
     ):
-        store = {"version": 1, "minor_version": 2, "key": key, "data": data}
-        (storage / key).write_text(json.dumps(store), encoding="utf-8")
+        _write_store(storage, key, data)
 
 
 async def test_preview_and_save_selected_plan(hass: HomeAssistant, tmp_path: Path):
@@ -129,7 +133,7 @@ async def test_preview_and_save_selected_plan(hass: HomeAssistant, tmp_path: Pat
         **NEONPLAN,
         CONF_NEONPLAN_OWNED: {"rooms": [room_a], "scanners": [SCANNER_ONE]},
         CONF_SCANNER_POSITIONS: {SCANNER_ONE: {"x": 2, "y": 3, "unique_id": SCANNER_ONE}, SCANNER_TWO: latest_pin},
-        CONF_ROOM_POLYGONS: {room_a: {"floor_id": floor_id, "points": SHAPE}, room_b: saved_shape},
+        CONF_ROOM_POLYGONS: {room_a: {"floor_id": None, "points": SHAPE}, room_b: saved_shape},
     }
     # The manual editors remain usable. Each warns about the rows owned by the plan.
     for form in (
@@ -154,14 +158,26 @@ async def test_preview_and_save_selected_plan(hass: HomeAssistant, tmp_path: Pat
     assert result["data"][CONF_ROOM_POLYGONS] == {room_b: saved_shape}
 
 
-async def test_missing_neonplan_only_allows_manual(hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry, tmp_path):
+@pytest.mark.parametrize("empty_index", [False, True], ids=["not-installed", "empty-index"])
+async def test_no_plans_only_allows_manual(
+    hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry, tmp_path, empty_index
+):
     hass.config.config_dir = str(tmp_path)
+    if empty_index:
+        await hass.async_add_executor_job(
+            _write_store,
+            Path(hass.config.path(".storage")),
+            "neonplan3d.plans",
+            {"plans": [], "trash": [{"id": "plan_b"}]},
+        )
     manager = hass.config_entries.options
     menu = await manager.async_init(setup_bermuda_entry.entry_id)
     assert "layout_source" in menu["menu_options"]
     form = await manager.async_configure(menu["flow_id"], user_input={"next_step_id": "layout_source"})
     assert form["type"] == FlowResultType.FORM
-    assert "not installed" in form["description_placeholders"]["preview"]
+    preview = form["description_placeholders"]["preview"]
+    assert "not installed" in preview and "no plans" in preview
+    assert "choose another plan" not in preview.casefold()
     assert CONF_NEONPLAN_PLAN not in form["data_schema"].schema
     with pytest.raises(vol.Invalid):
         form["data_schema"]({CONF_LAYOUT_SOURCE: "neonplan"})
@@ -172,6 +188,30 @@ async def test_missing_neonplan_only_allows_manual(hass: HomeAssistant, setup_be
         assert result["type"] == FlowResultType.CREATE_ENTRY
         read.assert_not_awaited()
     assert setup_bermuda_entry.options == {CONF_LAYOUT_SOURCE: "manual", CONF_NEONPLAN_PLAN: "main"}
+
+
+async def test_preview_explains_150_corner_room(hass: HomeAssistant, setup_bermuda_entry: MockConfigEntry, tmp_path):
+    """An outline that NeonPlan accepts can exceed Bermuda's per-room limit."""
+    hass.config.config_dir = str(tmp_path)
+    floor_id = fr.async_get(hass).async_create("Floor 1").floor_id
+    area = ar.async_get(hass).async_create("Room A", floor_id=floor_id)
+    points = [[i / 10, (i % 2) / 10] for i in range(148)] + [[14.7, 3], [0, 3]]
+    room = {"area_id": area.id, "name": "Room A", "points": points}
+    building = {"floors": [{"name": "Floor 1", "rooms": [room]}]}
+    await hass.async_add_executor_job(
+        _write_store, Path(hass.config.path(".storage")), "neonplan3d.building", {"building": building, "revision": 1}
+    )
+    manager = hass.config_entries.options
+    menu = await manager.async_init(setup_bermuda_entry.entry_id)
+    form = await manager.async_configure(menu["flow_id"], user_input={"next_step_id": "layout_source"})
+    form = await manager.async_configure(
+        form["flow_id"], user_input={CONF_LAYOUT_SOURCE: "neonplan", CONF_NEONPLAN_PLAN: "main"}
+    )
+    preview = form["description_placeholders"]["preview"]
+    assert "0 of 1 rooms matched" in preview
+    assert "Room A has an invalid outline" in preview
+    assert "too many corners" in preview and "100 corners" in preview
+    assert "room_too_many_points" not in preview
 
 
 async def test_missing_selection_cannot_replace_layout_and_manual_keeps_it(hass: HomeAssistant, tmp_path: Path):
@@ -221,7 +261,7 @@ async def test_switching_to_manual_keeps_a_sync_that_finished_while_form_open(ha
     synced = {
         **NEONPLAN,
         CONF_SCANNER_POSITIONS: {SCANNER_ONE: {"x": 1, "y": 2, "unique_id": SCANNER_ONE}},
-        CONF_ROOM_POLYGONS: {"room_a": {"floor_id": "floor_1", "points": SHAPE}},
+        CONF_ROOM_POLYGONS: {"room_a": {"floor_id": None, "points": SHAPE}},
     }
     owned = {"rooms": ["room_a"], "scanners": [SCANNER_ONE]}
     hass.config_entries.async_update_entry(entry, options={**synced, CONF_NEONPLAN_OWNED: owned})

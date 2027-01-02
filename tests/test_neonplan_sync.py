@@ -14,7 +14,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import floor_registry as fr
 
-from custom_components.bermuda import neonplan, neonplan_sync
+from custom_components.bermuda import neonplan, neonplan_sync, rooms
 from custom_components.bermuda.const import CONF_NEONPLAN_OWNED, CONF_ROOM_POLYGONS, CONF_SCANNER_POSITIONS, DOMAIN
 from custom_components.bermuda.neonplan_sync import async_list_plans, async_plan_mtime, async_read_layout, map_layout
 
@@ -140,11 +140,12 @@ async def test_shapes_missing_areas_and_kept_rows(hass, storage, strings):
     first = areas.async_create("Room A", floor_id=floor.floor_id).id
     other = areas.async_create("Room B", floor_id=floor.floor_id).id
     no_floor = areas.async_create("Room C").id
-    saved = {"floor_id": None, "points": [[1, 0], [4, 2], [3, 3]]}
+    saved = {"floor_id": floor.floor_id, "points": [[1, 0], [4, 2], [3, 3]]}
     options = {CONF_ROOM_POLYGONS: {first: saved, other: saved}}
     await storage(
         MAIN,
         _plan(
+            ha_floor=floor.floor_id,
             rooms=[
                 {"name": "Room A", "area_id": first, "points": POINTS},
                 {"name": "Room C", "area_id": no_floor, "points": POINTS},
@@ -164,16 +165,17 @@ async def test_shapes_missing_areas_and_kept_rows(hass, storage, strings):
     result = await async_read_layout(hass, SimpleNamespace(get_scanners=[]), "main", options)
     assert result.rooms_matched == 2
     assert result.rooms_total == 6
+    # NeonPlan's floor link cannot supply a missing area floor or freeze a matched shape's floor.
     assert result.polygons == {
-        first: {"floor_id": floor.floor_id, "points": POINTS},
+        first: {"floor_id": None, "points": POINTS},
         other: saved,
-        "area_g": {"floor_id": floor.floor_id, "points": POINTS},
+        "area_g": {"floor_id": None, "points": POINTS},
     }
     assert result.owned == {"rooms": ["area_g", first], "scanners": []}
     assert options[CONF_ROOM_POLYGONS][first] == saved
     assert set(result.sentences(strings)) == {
         f"Room E shares area {first} with another room. Only the first valid shape is used.",
-        "Room F has an invalid outline. Check its corners in NeonPlan.",
+        "Room F has an invalid outline. There are too few corners. A room needs at least 3 distinct corners.",
         "The Home Assistant area for Room C has no floor.",
         "Room D links to an unknown Home Assistant area (missing).",
         "Room shapes kept from the manual editor: Room B.",
@@ -196,7 +198,7 @@ async def test_owned_outlines_survive_unusable_area_links(hass, storage, strings
         MAIN,
         _plan(
             rooms=[
-                {"name": "Room A", "area_id": first, "points": POINTS[:2]},
+                {"name": "Room A", "area_id": first, "points": [[0, 0], [1, 1], [2, 2]]},
                 {"name": "Room B", "area_id": no_floor, "points": POINTS},
             ],
             outdoor=[{"name": "Room C", "area_id": "room_c", "points": POINTS}],
@@ -206,10 +208,28 @@ async def test_owned_outlines_survive_unusable_area_links(hass, storage, strings
     assert result.rooms_matched == 0
     assert result.layout_options() == options
     assert set(result.sentences(strings)) == {
-        "Room A has an invalid outline. Check its corners in NeonPlan.",
+        "Room A has an invalid outline. The outline is too small or its corners lie on a line.",
         "The Home Assistant area for Room B has no floor.",
         "Room C links to an unknown Home Assistant area (room_c).",
     }
+
+
+async def test_polygon_reasons_are_translated_in_preview_and_response(strings):
+    """A reason code is an internal detail. Both user-facing summaries explain it."""
+    reasons = {
+        rooms.ERROR_FORMAT: "One or more corners have invalid coordinates.",
+        rooms.ERROR_NOT_FINITE: "Each corner needs two finite coordinates.",
+        rooms.ERROR_SELF_INTERSECTING: "The outline crosses itself.",
+        rooms.ERROR_TOO_MANY: "There are too many corners. Bermuda supports up to 100 corners per room.",
+    }
+    summary = neonplan_sync.LayoutSummary(
+        "ok",
+        "main",
+        problems=[neonplan.Problem("invalid_polygon", {"name": "Room A", "reason": code}) for code in reasons],
+    )
+    expected = [f"Room A has an invalid outline. {text}" for text in reasons.values()]
+    assert summary.sentences(strings) == expected
+    assert summary.response(strings)["problems"] == expected
 
 
 async def test_incomplete_lists_do_not_imply_deletion(hass, monkeypatch):
@@ -246,7 +266,7 @@ async def test_relink_moves_ownership_without_removing_manual_shapes(hass, stora
     }
     await storage(MAIN, _plan(rooms=[{"name": "Room A", "area_id": second, "points": POINTS}]))
     result = await async_read_layout(hass, SimpleNamespace(get_scanners=[]), "main", options)
-    assert result.polygons == {second: saved, manual: saved}
+    assert result.polygons == {second: {"floor_id": None, "points": POINTS}, manual: saved}
     assert result.owned == {"rooms": [second], "scanners": []}
     assert set(result.sentences(strings)) == {
         "No longer in NeonPlan, removed: Room A.",
@@ -263,7 +283,7 @@ async def test_owned_scanner_returns_under_new_address(hass, storage, mock_bermu
     old_key = "aa:bb:cc:dd:ee:09"
     options = {
         CONF_SCANNER_POSITIONS: {old_key: {"x": 7, "y": 8, "unique_id": WIFI}},
-        CONF_ROOM_POLYGONS: {area: {"floor_id": floor.floor_id, "points": POINTS}},
+        CONF_ROOM_POLYGONS: {area: {"floor_id": None, "points": POINTS}},
         CONF_NEONPLAN_OWNED: {"rooms": [area], "scanners": [old_key]},
     }
     coordinator = SimpleNamespace(get_scanners=[])
@@ -323,6 +343,63 @@ async def test_proxy_device_resolution_and_address_migration(hass, storage, mock
         "scanners_total": 1,
         "problems": ["Scanner positions kept from the manual editor: offline."],
     }
+
+
+@pytest.mark.parametrize(
+    ("link", "name", "mismatch"),
+    [
+        ("floor_1", "Level A", None),  # Matching link, different name.
+        # A conflicting link takes precedence even if the displayed names match.
+        (
+            "floor_2",
+            "Floor 1",
+            "proxy_one is pinned on Floor 1 in NeonPlan. That floor links to Floor 2, "
+            "but Home Assistant places the scanner on Floor 1.",
+        ),
+        ("deleted", "lEvEl 1", None),  # Stale link, matching alias.
+        ("deleted", "Level B", "proxy_one is pinned on Level B in NeonPlan but is on Floor 1 in Home Assistant."),
+        (None, "fLOOR 1", None),
+    ],
+)
+async def test_pin_prefers_a_valid_ha_floor_link(hass, storage, mock_bermuda_entry, strings, link, name, mismatch):
+    floors = fr.async_get(hass)
+    first = floors.async_create("Floor 1", aliases={"Level 1"})
+    floors.async_create("Floor 2")
+    entity = _entity(hass, mock_bermuda_entry, "proxy_one", identifiers={(DOMAIN, "proxy_one")})
+    scanner = _scanner(entry_id=entity.device_id, floor_id=first.floor_id)
+    pin = {"entity_id": entity.entity_id, "x": 2, "z": 3}
+    await storage(MAIN, _plan(name=name, ha_floor=link, placements=[pin]))
+    result = await async_read_layout(hass, SimpleNamespace(get_scanners=[scanner]), "main", {})
+    assert result.scanners_placed == 1
+    if mismatch:
+        assert [problem.code for problem in result.problems] == ["floor_mismatch"]
+        assert result.sentences(strings) == [mismatch]
+    else:
+        assert not result.problems
+
+
+@pytest.mark.parametrize(("floor_id", "label"), [("plan_level", "plan_level"), (None, "an unnamed floor")])
+async def test_blank_floor_name_in_both_pin_problems(hass, storage, mock_bermuda_entry, strings, floor_id, label):
+    floor = fr.async_get(hass).async_create("Floor 1")
+    entity = _entity(hass, mock_bermuda_entry, "proxy_one", identifiers={(DOMAIN, "proxy_one")})
+    scanner = _scanner(entry_id=entity.device_id, floor_id=floor.floor_id)
+    await storage(
+        MAIN,
+        _plan(
+            id=floor_id,
+            name="   ",
+            placements=[{"x": 0, "z": 0}],
+            furniture=[{"entity": entity.entity_id, "x": 1, "z": 2}],
+        ),
+    )
+    result = await async_read_layout(hass, SimpleNamespace(get_scanners=[scanner]), "main", {})
+    assert result.sentences(strings) == [
+        f"A pin on {label} has no entity.",
+        f"proxy_one is pinned on {label} in NeonPlan but is on Floor 1 in Home Assistant.",
+    ]
+    if not floor_id:
+        translated = result.sentences({**strings, "unnamed_floor": "Floor X"})
+        assert all("Floor X" in line for line in translated)
 
 
 async def test_pin_problems_and_manual_positions(hass, storage, mock_bermuda_entry, strings):

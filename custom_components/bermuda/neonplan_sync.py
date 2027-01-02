@@ -104,7 +104,21 @@ class LayoutSummary:
         """Plain problem lines for the options preview and the admin action."""
         if self.state != "ok":
             return [strings[self.state]]
-        return [strings[problem.code].format(**problem.params) for problem in self.problems]
+        lines = []
+        for problem in self.problems:
+            # Keep the cached plan language-independent across previews and service calls.
+            params = problem.params.copy()
+            template = strings[problem.code]
+            if problem.code == "invalid_polygon":
+                params["reason"] = strings[params["reason"]]
+            elif problem.code == "placement_no_entity" and not params["floor"]:
+                params["floor"] = strings["unnamed_floor"]
+            elif problem.code == "floor_mismatch":
+                params["plan_floor"] = params["plan_floor"] or strings["unnamed_floor"]
+                if "linked_floor" in params:
+                    template = strings["linked_floor_mismatch"]
+            lines.append(template.format(**params))
+        return lines
 
     def response(self, strings: Mapping[str, str]) -> dict[str, Any]:
         """Explicit allowlist for the admin response. Never include the geometry."""
@@ -233,7 +247,8 @@ def _map_rooms(
             summary.problems.append(neonplan.Problem("area_no_floor", {"name": room.name}))
         else:
             matched.add(area.id)
-            summary.polygons[area.id] = {"floor_id": area.floor_id, "points": [list(pt) for pt in room.points]}
+            # Like manual shapes, follow the area's current floor instead of pinning it here.
+            summary.polygons[area.id] = {"floor_id": None, "points": [list(pt) for pt in room.points]}
     summary.rooms_matched = len(matched)
     # Keep the last usable shape and its ownership through polygon or HA registry errors.
     summary.owned["rooms"] = sorted((previous - removed) | matched)
@@ -247,20 +262,29 @@ def _map_rooms(
     return sorted(area_name(key) for key in removed)
 
 
-def _check_floor(hass: HomeAssistant, scanner: BermudaDevice, plan_floor: str, summary: LayoutSummary) -> None:
+def _check_floor(hass: HomeAssistant, scanner: BermudaDevice, pin: neonplan.Placement, summary: LayoutSummary) -> None:
     """Pins share the same metre frame. Only Home Assistant assigns the scanner's floor."""
     floor_id = getattr(scanner, "floor_id", None)
     if not floor_id and (area_id := getattr(scanner, "area_id", None)):
         if area := ar.async_get(hass).async_get_area(area_id):
             floor_id = area.floor_id
-    floor = fr.async_get(hass).async_get_floor(floor_id) if floor_id else None
+    floors = fr.async_get(hass)
+    floor = floors.async_get_floor(floor_id) if floor_id else None
     name = scanner.name or scanner.address
     if floor is None:
         summary.problems.append(neonplan.Problem("scanner_no_floor", {"name": name}))
-    elif plan_floor.casefold() not in {s.casefold() for s in (floor.name, *floor.aliases)}:
-        summary.problems.append(
-            neonplan.Problem("floor_mismatch", {"name": name, "plan_floor": plan_floor, "ha_floor": floor.name})
-        )
+        return
+
+    # An explicit link takes precedence over names, unless the linked HA floor is gone.
+    linked = floors.async_get_floor(pin.ha_floor_id) if pin.ha_floor_id else None
+    params = {"name": name, "plan_floor": pin.floor_name, "ha_floor": floor.name}
+    if linked is not None:
+        if linked.floor_id == floor.floor_id:
+            return
+        params["linked_floor"] = linked.name
+    elif pin.floor_name.casefold() in {s.casefold() for s in (floor.name, *floor.aliases)}:
+        return
+    summary.problems.append(neonplan.Problem("floor_mismatch", params))
 
 
 def _map_scanners(
@@ -301,7 +325,7 @@ def _map_scanners(
         if address in pinned:
             summary.problems.append(neonplan.Problem("duplicate_scanner", {"name": scanner.name or address}))
             continue
-        _check_floor(hass, scanner, pin.floor_name, summary)
+        _check_floor(hass, scanner, pin, summary)
         pinned[address] = {"x": pin.x, "y": pin.y, "unique_id": scanner_unique_id(scanner)}
     summary.scanners_placed = len(pinned)
     missing = sorted(scanner.name or key for key, scanner in by_address.items() if key not in pinned)
@@ -389,14 +413,13 @@ class LayoutSync:
         self._enabled = coordinator.options[CONF_LAYOUT_SOURCE] == LAYOUT_SOURCE_NEONPLAN
         self._lock = asyncio.Lock()
         self._last: LayoutSummary | None = None
-        self._scanners: dict[str, tuple] = {}
         self._pending_options: dict[str, Any] | None = None
 
     @callback
     def async_start(self) -> None:
         """Register the admin action in both modes, but only watch a plan when opted in."""
         async_register_admin_service(
-            self._hass, DOMAIN, "sync_layout", self.async_service, vol.Schema({}), SupportsResponse.ONLY
+            self._hass, DOMAIN, "sync_layout", self.async_service, vol.Schema({}), SupportsResponse.OPTIONAL
         )
         self._entry.async_on_unload(self._stop)
         if self._enabled:
@@ -421,6 +444,8 @@ class LayoutSync:
     async def async_service(self, call: ServiceCall) -> ServiceResponse:
         """Force a fresh read, including after registry edits that did not touch the plan."""
         summary = await self.async_sync()
+        if not call.return_response:
+            return None
         return summary.response(await async_layout_strings(self._hass))
 
     async def async_sync(self, now: datetime | None = None) -> LayoutSummary:
@@ -446,27 +471,15 @@ class LayoutSync:
                 _LOGGER_SPAM_LESS.warning("neonplan_sync", "Could not sync the NeonPlan layout")
                 return LayoutSummary("unreadable", self._plan_id)
             self._last = summary
-            self._scanners = self._scanner_identities()
             return summary
-
-    def _scanner_identities(self) -> dict[str, tuple]:
-        """A proxy can gain its device id or WiFi MAC after we first see its BLE address."""
-        return {
-            scanner.address: (
-                getattr(scanner, "entry_id", None),
-                scanner_unique_id(scanner),
-                scanner_identifiers(scanner),
-            )
-            for scanner in self._coordinator.get_scanners
-        }
 
     async def _read(self, *, check_mtime: bool) -> LayoutSummary:
         coordinator = self._coordinator
         last = self._last
         if check_mtime and last is not None and await async_plan_mtime(self._hass, self._plan_id) == last.mtime_ns:
-            # Proxies can come online after the first read at startup. Resolve
-            # their pins from the parsed plan without reopening the file.
-            if last.layout is None or self._scanners == self._scanner_identities():
+            # Reuse a read failure until the file changes. A usable plan can
+            # match new scanners and registry edits without reopening the file.
+            if last.layout is None:
                 return last
             return map_layout(
                 self._hass, coordinator, self._plan_id, coordinator.options, last.layout, mtime_ns=last.mtime_ns
@@ -476,6 +489,8 @@ class LayoutSync:
     def _apply(self, summary: LayoutSummary) -> None:
         layout = summary.layout_options()
         if all(self._coordinator.options[key] == rows for key, rows in layout.items()):
+            # An HA area can change floors without changing its saved outline.
+            self._coordinator.refresh_room_floors()
             return
         self._coordinator.apply_layout(layout)
         # HA may call the listener immediately. Arm it first with the exact

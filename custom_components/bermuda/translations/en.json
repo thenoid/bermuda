@@ -1,6 +1,6 @@
 {
   "common": {
-    "layout_not_installed": "NeonPlan 3D is not installed or has no saved plans. Only Manual is available.",
+    "layout_not_installed": "NeonPlan 3D is not installed or has no plans. Only Manual is available.",
     "layout_no_plan": "The selected NeonPlan 3D plan is missing. Choose another plan or switch to Manual.",
     "layout_unreadable": "Bermuda cannot read the NeonPlan 3D data. Check the plan in NeonPlan and try again.",
     "layout_preview": "**Preview**\n\n{rooms_matched} of {rooms_total} rooms matched to Home Assistant areas. {scanners_placed} of {scanners_total} scanners placed.",
@@ -8,7 +8,14 @@
     "layout_manual": "The layout source is manual. Select NeonPlan 3D in Bermuda's options to sync.",
     "layout_room_no_area": "{name} has no Home Assistant area.",
     "layout_duplicate_area": "{name} shares area {area_id} with another room. Only the first valid shape is used.",
-    "layout_invalid_polygon": "{name} has an invalid outline. Check its corners in NeonPlan.",
+    "layout_invalid_polygon": "{name} has an invalid outline. {reason}",
+    "layout_room_points_format": "One or more corners have invalid coordinates.",
+    "layout_room_too_few_points": "There are too few corners. A room needs at least 3 distinct corners.",
+    "layout_room_too_many_points": "There are too many corners. Bermuda supports up to 100 corners per room.",
+    "layout_room_points_not_finite": "Each corner needs two finite coordinates.",
+    "layout_room_degenerate": "The outline is too small or its corners lie on a line.",
+    "layout_room_self_intersecting": "The outline crosses itself.",
+    "layout_unnamed_floor": "an unnamed floor",
     "layout_placement_no_entity": "A pin on {floor} has no entity.",
     "layout_invalid_position": "The pin for {entity_id} has an invalid position.",
     "layout_duplicate_entity": "{entity_id} is pinned more than once. Only its first valid pin is used.",
@@ -22,6 +29,7 @@
     "layout_duplicate_scanner": "{name} is pinned through multiple entities. Only its first pin is used.",
     "layout_scanner_no_floor": "{name} has no Home Assistant floor. Check its area assignment.",
     "layout_floor_mismatch": "{name} is pinned on {plan_floor} in NeonPlan but is on {ha_floor} in Home Assistant.",
+    "layout_linked_floor_mismatch": "{name} is pinned on {plan_floor} in NeonPlan. That floor links to {linked_floor}, but Home Assistant places the scanner on {ha_floor}.",
     "layout_unpinned": "{names} is not pinned in NeonPlan.",
     "layout_unpinned_many": "{count} scanners are not pinned in NeonPlan: {names}.",
     "layout_removed": "No longer in NeonPlan, removed: {names}.",
@@ -156,7 +164,7 @@
       },
       "layout_source": {
         "title": "Layout source",
-        "description": "Bermuda checks your NeonPlan 3D floor plan every minute and never writes to NeonPlan. Pins and linked rooms replace matching manual entries. Removing a pin or unlinking a room removes its imported entry. Offline scanners keep their positions until they reconnect. Other manual entries stay unchanged.\n\nSwitch to Manual to stop syncing and keep the current layout in Bermuda.\n\n{preview}",
+        "description": "Bermuda checks your NeonPlan 3D floor plan every minute and never writes to NeonPlan. Pins and linked rooms replace matching manual entries. Removing a pin or unlinking a room removes its imported entry. Offline scanners keep their positions until they reconnect. Other manual entries stay unchanged.\n\nRooms follow the floor assigned to their Home Assistant area. To check scanner pins, Bermuda uses each floor’s Home Assistant link in NeonPlan or, if unlinked, its name.\n\nSwitch to Manual to stop syncing and keep the current layout in Bermuda.\n\n{preview}",
         "data": {
           "layout_source": "Layout source",
           "neonplan_plan": "NeonPlan 3D floor plan",
@@ -299,7 +307,7 @@
     },
     "sync_layout": {
       "name": "Sync layout",
-      "description": "Reads the selected NeonPlan 3D plan now and updates scanner positions and room shapes. Returns the sync status, counts and any problems. Manual mode leaves the layout unchanged. Requires an administrator or an automation or script."
+      "description": "Reads the selected NeonPlan 3D plan now and updates scanner positions and room shapes. The optional response includes the sync status, counts and any problems. Manual mode leaves the layout unchanged. Requires an administrator or an automation or script."
     },
     "record_marker": {
       "name": "Record marker",

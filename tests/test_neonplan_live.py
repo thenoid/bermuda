@@ -246,6 +246,73 @@ async def test_background_read_change_detection_and_unload(hass, storage, caplog
         assert not hass.services.has_service(DOMAIN, "sync_layout")
 
 
+async def test_poll_follows_area_floor_without_rewriting_the_layout(hass, storage, caplog):
+    """A registry move changes the live rooms, even though the saved shape stays the same."""
+    await hass.async_add_executor_job(_write, storage)
+    entry = await _setup(hass, OPTIONS)
+    coordinator = entry.runtime_data.coordinator
+    poll = entry.runtime_data.layout_sync.async_sync
+    assert entry.options[CONF_ROOM_POLYGONS]["area_a"]["floor_id"] is None
+    assert coordinator._rooms["floor_1"][0].area_id == "area_a"
+    device = coordinator._get_or_create_device(TRACKED)
+    device.position_area_id = "area_a"
+    coordinator._room_state[TRACKED] = positioning.RoomState()
+
+    floor = fr.async_get(hass).async_create("Floor 2")
+    ar.async_get(hass).async_update("area_a", floor_id=floor.floor_id)
+    await hass.async_block_till_done()
+    caplog.clear()
+    caplog.set_level(logging.INFO)
+    with (
+        patch.object(neonplan_sync, "async_read_layout") as read,
+        patch.object(coordinator, "apply_layout", wraps=coordinator.apply_layout) as apply,
+        patch.object(hass.config_entries, "async_update_entry", wraps=hass.config_entries.async_update_entry) as save,
+        patch.object(positioning, "build_rooms", wraps=positioning.build_rooms) as build,
+    ):
+        assert (await poll(TICK)).rooms_matched == 1
+        assert "floor_1" not in coordinator._rooms
+        assert coordinator._rooms[floor.floor_id][0].area_id == "area_a"
+        assert not coordinator._room_state and device.position_area_id is None
+        for _ in range(3):
+            await poll(TICK)
+        build.assert_called_once()
+        read.assert_not_awaited()
+        apply.assert_not_called()
+        save.assert_not_called()
+    assert "NeonPlan" not in caplog.text
+
+
+async def test_poll_remaps_a_missing_area_as_its_registry_entry_is_fixed(hass, storage):
+    """A new area and then a floor assignment update the summary without another plan save."""
+    room = {"name": "Room B", "area_id": "area_b", "points": [[0, 0], [3, 0], [3, 3]]}
+    await hass.async_add_executor_job(_write_floor, storage, 1, {"name": "Floor 1", "rooms": [room]})
+    entry = await _setup(hass, OPTIONS)
+    coordinator = entry.runtime_data.coordinator
+    poll = entry.runtime_data.layout_sync.async_sync
+    assert not coordinator._rooms
+    with (
+        patch.object(neonplan_sync, "async_read_layout") as read,
+        patch.object(coordinator, "apply_layout", wraps=coordinator.apply_layout) as apply,
+        patch.object(hass.config_entries, "async_update_entry", wraps=hass.config_entries.async_update_entry) as save,
+    ):
+        assert [problem.code for problem in (await poll(TICK)).problems] == ["unknown_area"]
+        areas = ar.async_get(hass)
+        area = areas.async_create("Area B")
+        assert [problem.code for problem in (await poll(TICK)).problems] == ["area_no_floor"]
+        apply.assert_not_called()
+        save.assert_not_called()
+        areas.async_update(area.id, floor_id="floor_1")
+        summary = await poll(TICK)
+        await hass.async_block_till_done()
+        assert summary.rooms_matched == 1 and not summary.problems
+        assert coordinator._rooms["floor_1"][0].area_id == area.id
+        assert entry.options[CONF_ROOM_POLYGONS][area.id] == {"floor_id": None, "points": room["points"]}
+        assert entry.runtime_data.coordinator is coordinator
+        read.assert_not_awaited()
+        apply.assert_called_once()
+        save.assert_called_once()
+
+
 async def test_poll_claims_matching_rows_then_removes_and_relinks_rooms(hass, storage):
     """The first sync changes only ownership. Subsequent edits remove only owned shapes."""
     for name in ("Area B", "Area C", "Area D"):
@@ -254,8 +321,8 @@ async def test_poll_claims_matching_rows_then_removes_and_relinks_rooms(hass, st
     room_b = {"name": "Room B", "area_id": "area_b", "points": [[4, 0], [7, 0], [7, 3]]}
     manual_shape = {"floor_id": None, "points": [[8, 0], [11, 0], [11, 3]]}
     shapes = {
-        "area_a": {"floor_id": "floor_1", "points": room_a["points"]},
-        "area_b": {"floor_id": "floor_1", "points": room_b["points"]},
+        "area_a": {"floor_id": None, "points": room_a["points"]},
+        "area_b": {"floor_id": None, "points": room_b["points"]},
         "area_d": manual_shape,
     }
     positions = {SCANNER: {"x": 1, "y": 2, "unique_id": SCANNER}}
@@ -333,6 +400,22 @@ async def test_unpin_after_restoring_saved_ownership(hass, storage, offline):
     assert entry.options == {**OPTIONS, **manual, CONF_NEONPLAN_OWNED: {"rooms": [], "scanners": []}}
     assert coordinator.options[CONF_SCANNER_POSITIONS] == manual[CONF_SCANNER_POSITIONS]
     assert SCANNER not in coordinator._trilat_anchors
+
+
+async def test_service_syncs_without_requesting_a_response(hass, storage):
+    """A script can run the action without a response variable."""
+    await hass.async_add_executor_job(_write, storage)
+    entry = await _setup(hass, OPTIONS)
+    coordinator = entry.runtime_data.coordinator
+    _add_scanner(hass, entry)
+    await hass.async_add_executor_job(_write, storage, 2, 6.25, 11)
+    await hass.services.async_call(DOMAIN, "sync_layout", {}, blocking=True)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.coordinator is coordinator
+    assert coordinator._trilat_anchors[SCANNER].x == 6.25
+    assert coordinator._rooms["floor_1"][0].max_x == 11
+    assert entry.options[CONF_SCANNER_POSITIONS][SCANNER]["x"] == 6.25
+    assert entry.options[CONF_ROOM_POLYGONS]["area_a"]["points"][1] == [11, 0]
 
 
 async def test_service_forces_read_and_response_and_diagnostics_are_private(hass, storage, hass_admin_user):

@@ -984,7 +984,7 @@ class BermudaOptionsFlowHandler(OptionsFlowWithConfigEntry):
         else:
             source = DEFAULT_LAYOUT_SOURCE
             if state == "ok":
-                state = "no_plan"
+                state = "not_installed"
 
         summary = None
         if state == "ok" and source == LAYOUT_SOURCE_NEONPLAN:

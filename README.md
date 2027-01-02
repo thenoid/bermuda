@@ -414,20 +414,26 @@ Home Assistant installation, Bermuda can read your scanner positions and
 room shapes from one of its plans. **Manual** is the default. Bermuda only
 reads NeonPlan's files and saves the merged layout in its own options.
 
-1. In each room's settings in NeonPlan, link the room to its Home Assistant
-   area. Assign the area to a floor in Home Assistant. Named outdoor areas
-   with an area link work too.
-2. For each Bluetooth proxy, place **one entity belonging to that proxy** at
+1. In NeonPlan, link each floor to its Home Assistant floor. Bermuda uses
+   that link to check scanner pins, even if the floors have different names.
+   If the link is missing or points to a deleted floor, Bermuda compares
+   the NeonPlan floor name with the Home Assistant floor name and aliases.
+2. In each room's settings in NeonPlan, link the room to its Home Assistant
+   area. Assign the area to a floor in Home Assistant. The room follows
+   that area if you move it to another floor. Named outdoor areas with an
+   area link work too. Bermuda accepts up to **100 corners per outline**.
+   If the preview reports too many corners, simplify the outline in NeonPlan.
+3. For each Bluetooth proxy, place **one entity belonging to that proxy** at
    its location in NeonPlan. Use an entity pin or link the entity to a
-   furniture item at that spot. Use the same floor names in both apps.
-   Home Assistant determines the floor. NeonPlan's `x` and `z` become
-   Bermuda's `x` and `y` in metres, right and down, with one origin for all floors.
-3. Open **Settings > Devices & services > Bermuda > Configure > Layout source**.
+   furniture item at that spot. The proxy's area in Home Assistant
+   determines its floor. NeonPlan's `x` and `z` become Bermuda's `x` and
+   `y` in metres, right and down, with one origin for all floors.
+4. Open **Settings > Devices & services > Bermuda > Configure > Layout source**.
    Select **NeonPlan 3D** and the plan. Submit with **Save and Close** unticked
    to preview how many rooms matched and how many scanners were placed. Check
    the list for missing links, duplicate pins, floor mismatches, removals and
    entries kept from the manual editors. Tick **Save and Close** and submit to apply.
-4. To estimate positions, turn on **Enable trilateration** under
+5. To estimate positions, turn on **Enable trilateration** under
    **Trilateration: scanner positions**. The layout source doesn't turn it on
    for you. Enable the Position or Position area sensors you want to use.
 
@@ -445,11 +451,14 @@ manual positions and shapes alone.
 - Switching back to **Manual** stops syncing and keeps the current layout
   as manual rows.
 
-Bermuda reads the plan at startup and checks for changes every minute.
+Bermuda reads the plan at startup. Every minute it checks for changes to
+the plan and to area and scanner assignments in Home Assistant. If you
+fix an area assignment, you don't need to save the plan again.
 Changes take effect without reloading Bermuda. If the plan is missing or
 unreadable, the last saved layout stays in use. To refresh immediately,
 run **Bermuda: Sync layout** (`bermuda.sync_layout`) as an administrator in
-**Developer tools > Actions**. The response lists counts and problems
+**Developer tools > Actions**. Scripts and automations can run the action
+without a response variable. The optional response lists counts and problems
 without coordinates.
 
 ### Map position tracker (latitude/longitude)
