@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import sqlite3
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -457,6 +458,25 @@ async def test_record_marker_validation(hass: HomeAssistant, data, key):
     await coordinator.async_stop_history()
 
 
+async def test_record_marker_schema_rejects_non_finite_numbers(hass: HomeAssistant):
+    """x, y and duration_s go through util.finite_number: no huge ints, NaN, infinities or booleans."""
+    _entry, coordinator = await _setup(hass)
+    backend = await _start_fake(hass, coordinator)
+    bad_values = [10**400, float("nan"), float("inf"), -float("inf"), "nan", True]
+    for field in ("x", "y", "duration_s"):
+        for value in bad_values:
+            data = {"label": "a", "x": 1.0, "y": 1.0} | {field: value}
+            with pytest.raises(vol.Invalid):
+                await hass.services.async_call(DOMAIN, "record_marker", data, blocking=True)
+    assert backend.markers == []
+    # The same fields with ordinary numbers go through.
+    await hass.services.async_call(
+        DOMAIN, "record_marker", {"label": "a", "x": "1.5", "y": 2, "duration_s": 60}, blocking=True
+    )
+    assert [(m.x, m.y) for m in backend.markers] == [(1.5, 2.0)]
+    await coordinator.async_stop_history()
+
+
 async def test_record_marker_when_queued_refused_or_not_running(hass: HomeAssistant):
     _entry, coordinator = await _setup(hass)
     backend = await _start_fake(hass, coordinator)
@@ -614,8 +634,16 @@ async def test_backup_pause_ends_by_itself_and_hooks_never_raise(hass: HomeAssis
     assert handle.when() - hass.loop.time() == pytest.approx(history.BACKUP_MAX_PAUSE, abs=60)
     handle.cancel()
     backend._resume_after_timeout()
-    assert not backend.paused
     assert "paused for a backup that did not end" in caplog.text
+    # The backup of this hass has its own safety resume (for backends started during it).
+    assert backend.paused
+    shared = hass.data[history._BACKUP_IN_PROGRESS].handle
+    assert shared.when() - hass.loop.time() == pytest.approx(history.BACKUP_MAX_PAUSE, abs=60)
+    shared.cancel()
+    history._backup_timed_out(hass)
+    assert not history.backup_in_progress(hass)
+    assert not backend.paused
+    assert "a backup did not end within 3600 s" in caplog.text
     await bermuda_backup.async_post_backup(hass)  # late: harmless
 
     # A history that fails to prepare does not stop the backup.
@@ -634,12 +662,196 @@ async def test_backup_leaves_influx_and_off_alone(hass: HomeAssistant, aioclient
     assert recorder.record(_sample(addr=TRACKED))
     await bermuda_backup.async_pre_backup(hass)
     assert aioclient_mock.call_count == 0  # no flush for a backend without a local file
-    await bermuda_backup.async_post_backup(hass)
     assert recorder.buffered == 1
+    # The backup pause is for SQLite only: InfluxDB keeps writing while it runs.
+    assert history.backup_in_progress(hass)
+    assert not hass.data[history._BACKUP_IN_PROGRESS].sqlite, "a backup that never ends would not be logged"
+    assert await recorder.async_flush() == 1
+    assert aioclient_mock.call_count == 1
+    await bermuda_backup.async_post_backup(hass)
+    assert not history.backup_in_progress(hass)
     await coordinator.async_stop_history()
     # History off: nothing to do.
     await bermuda_backup.async_pre_backup(hass)
     await bermuda_backup.async_post_backup(hass)
+
+
+async def test_history_reloaded_during_a_backup_waits_for_its_end(hass: HomeAssistant, sqlite_path):
+    """An options reload between the backup's start and end: the new SQLite history does not touch the file."""
+    entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite", CONF_HISTORY_DEVICES: [TRACKED.upper()]})
+    assert coordinator.history_recorder.record(_sample(addr=TRACKED, ts=T0))
+    await bermuda_backup.async_pre_backup(hass)
+    wal = sqlite_path.with_name(sqlite_path.name + "-wal")
+    before = sqlite_path.read_bytes()
+
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    coordinator = entry.runtime_data.coordinator
+    recorder = coordinator.history_recorder
+    assert recorder is not None
+    assert recorder.running
+    assert recorder.backend.paused, "created during the backup: paused though it took no part in its preparation"
+    assert not recorder.backend._store.is_open, "not even opened until the backup is over"
+    assert recorder.record(_sample(addr=TRACKED, ts=T0 + 60, x=5.0))
+    assert await recorder.async_flush() == 0
+    assert await recorder.async_record_marker(history.Marker(T0 + 61, None, "sofa", None, 1.0, 1.0)) == "queued"
+    assert sqlite_path.read_bytes() == before
+    assert not wal.exists() or wal.stat().st_size == 0
+
+    await bermuda_backup.async_post_backup(hass)
+    assert not recorder.backend.paused
+    await recorder._flush_task
+    assert _rows(sqlite_path, "SELECT COUNT(*) FROM samples") == [(2,)]
+    assert _rows(sqlite_path, "SELECT label FROM markers") == [("sofa",)]
+    assert recorder.stats["dropped"] == 0
+    await coordinator.async_stop_history()
+
+
+async def test_sqlite_history_started_during_a_backup_resumes_at_the_safety_timeout(
+    hass: HomeAssistant, tmp_path, caplog
+):
+    """A backend started mid-backup creates no file until the backup ends, or its safety timeout passes."""
+    await bermuda_backup.async_pre_backup(hass)  # history off: only the backup of this hass is noted
+    assert history.backup_in_progress(hass)
+    path = tmp_path / "new" / "position_history.sqlite"
+    backend = SqliteHistoryBackend(hass, path)
+    recorder = PositionHistoryRecorder(hass, backend, flush_interval=999.0)
+    assert await recorder.async_start()
+    assert recorder.running
+    assert recorder.record(_sample(ts=T0))
+    assert await recorder.async_flush() == 0
+    assert not path.parent.exists(), "neither the folder nor the file is created during the backup"
+
+    # The backup's end is never signalled: the safety timeout ends the pause (fired directly).
+    handle = hass.data[history._BACKUP_IN_PROGRESS].handle
+    assert handle.when() - hass.loop.time() == pytest.approx(history.BACKUP_MAX_PAUSE, abs=60)
+    handle.cancel()
+    history._backup_timed_out(hass)
+    assert "a backup did not end within 3600 s" in caplog.text
+    assert not backend.paused
+    assert await recorder.async_flush() == 1
+    assert _rows(path, "SELECT COUNT(*) FROM samples") == [(1,)]
+    await bermuda_backup.async_post_backup(hass)  # late: harmless
+    await recorder.async_stop()
+
+
+async def test_sqlite_history_started_during_a_backup_that_cannot_open_disables(hass: HomeAssistant, tmp_path, caplog):
+    """The deferred open fails like an open at start: history is disabled, logged once."""
+    blocker = tmp_path / "file"
+    blocker.write_text("not a folder")
+    history.begin_backup(hass)
+    backend = SqliteHistoryBackend(hass, blocker / "position_history.sqlite")
+    recorder = PositionHistoryRecorder(hass, backend, flush_interval=999.0)
+    assert await recorder.async_start()
+    history.end_backup(hass)
+    assert recorder.record(_sample(ts=T0))
+    assert await recorder.async_flush() == 0
+    assert not recorder.running
+    assert caplog.text.count("Position history disabled: could not open") == 1
+    await recorder.async_stop()
+
+
+def _backup_timers(hass: HomeAssistant) -> list[asyncio.TimerHandle]:
+    """The position history's backup safety timers still scheduled on the loop."""
+    names = {"_backup_timed_out", "_resume_after_timeout"}
+    return [
+        handle
+        for handle in hass.loop._scheduled  # noqa: SLF001 - no public view of the loop's timers
+        if not handle.cancelled() and getattr(handle._callback, "__name__", None) in names  # noqa: SLF001
+    ]
+
+
+def _history_records(caplog) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.module in {"history", "backup"}]
+
+
+async def test_backup_waits_for_a_history_file_being_opened(hass: HomeAssistant, tmp_path, monkeypatch):
+    """
+    A SQLite history opening its file (in the executor) when a backup starts: the backup waits for the open.
+
+    The open cannot be stopped half-way (it may create the file or update its
+    schema), so pre_backup waits for it before the copy. Once open, the
+    backend writes nothing (not even its start-up purge) until the backup ends.
+    """
+    backend = SqliteHistoryBackend(hass, tmp_path / "hist.sqlite", clock=lambda: T0)
+    store = backend._store
+    started, release = threading.Event(), threading.Event()
+    real_open, real_insert = store.open, store.insert_samples
+    purges: list[float] = []
+    cutoffs: list[float | None] = []
+
+    def held_open():
+        started.set()
+        assert release.wait(5), "the test never released the open"
+        real_open()
+
+    def noted_insert(samples, cutoff):
+        cutoffs.append(cutoff)
+        return real_insert(samples, cutoff)
+
+    monkeypatch.setattr(store, "open", held_open)
+    monkeypatch.setattr(store, "purge", purges.append)
+    monkeypatch.setattr(store, "insert_samples", noted_insert)
+    start = hass.async_create_task(backend.async_start())
+    assert await hass.async_add_executor_job(started.wait, 5)
+    pre = hass.async_create_task(bermuda_backup.async_pre_backup(hass))
+    try:
+        done, _ = await asyncio.wait([pre], timeout=0.05)
+        assert not done, "the backup went ahead while the file was being opened"
+        assert history.backup_in_progress(hass), "new opens are held off already"
+        assert hass.data[history._BACKUP_IN_PROGRESS].sqlite, "a SQLite history is concerned"
+    finally:
+        release.set()
+    await pre
+    assert await start is True
+    assert store.is_open
+    assert purges == [], "no purge during the backup"
+    assert await backend.async_record([_sample(ts=T0)]) is False
+    assert cutoffs == []
+
+    await bermuda_backup.async_post_backup(hass)
+    assert await backend.async_record([_sample(ts=T0)]) is True
+    assert cutoffs == [T0 - history.DEFAULT_RETENTION_DAYS * 86400.0], "the skipped purge runs with the next write"
+    assert history._OPENING not in hass.data
+    await backend.async_stop()
+    assert not _backup_timers(hass)
+
+
+async def test_history_off_backup_logs_nothing_and_leaves_no_timer(hass: HomeAssistant, caplog):
+    """With history off a backup only notes itself: no log, even if its end is never signalled."""
+    caplog.set_level(logging.DEBUG)
+    _entry, coordinator = await _setup(hass)
+    assert coordinator.history_recorder is None
+    caplog.clear()
+
+    await bermuda_backup.async_pre_backup(hass)
+    assert history.backup_in_progress(hass)
+    assert not hass.data[history._BACKUP_IN_PROGRESS].sqlite
+    await bermuda_backup.async_post_backup(hass)
+    assert not history.backup_in_progress(hass)
+    assert not _backup_timers(hass)
+
+    # A backup whose end never comes: the safety timeout (fired directly) ends it quietly.
+    await bermuda_backup.async_pre_backup(hass)
+    (timer,) = _backup_timers(hass)
+    timer.cancel()
+    history._backup_timed_out(hass)
+    assert not history.backup_in_progress(hass)
+    await bermuda_backup.async_post_backup(hass)  # late: harmless
+    assert _history_records(caplog) == []
+
+
+async def test_backup_timers_are_gone_after_an_unload_and_the_backup_end(hass: HomeAssistant, sqlite_path):
+    """Bermuda unloaded during a backup: its backend's timer goes with it, the backup's own with its end."""
+    entry, coordinator = await _setup(hass, {CONF_HISTORY_BACKEND: "sqlite"})
+    await bermuda_backup.async_pre_backup(hass)
+    assert hass.data[history._BACKUP_IN_PROGRESS].sqlite
+    assert len(_backup_timers(hass)) == 2, "the backend's safety resume and the backup's"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert coordinator.history_recorder is None
+    assert [t._callback.__name__ for t in _backup_timers(hass)] == ["_backup_timed_out"]  # noqa: SLF001
+    await bermuda_backup.async_post_backup(hass)
+    assert not _backup_timers(hass)
+    assert not history.backup_in_progress(hass)
 
 
 async def test_home_assistant_stop_flushes(hass: HomeAssistant, sqlite_path):

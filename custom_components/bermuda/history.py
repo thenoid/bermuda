@@ -32,7 +32,14 @@ The SQLite file lives in the HA config folder, so Home Assistant's backups
 include it. Around a backup (``backup.py``, HA's backup platform) the recorder
 flushes, the backend stops writing and checkpoints the WAL into the main file
 (``PRAGMA wal_checkpoint(TRUNCATE)``), so the copy is consistent; writes
-resume afterwards. Removing Bermuda deletes the file
+resume afterwards. The pause is also kept per Home Assistant instance
+(:func:`begin_backup` / :func:`end_backup`), so a SQLite backend started while
+a backup runs (eg an options reload) neither opens nor writes its file until
+the backup is over. A file whose opening (which may create the file or update
+its schema) is already running in the executor when the backup starts cannot
+be stopped half-way: the backup waits for it (at most ``BACKUP_OPEN_WAIT``
+seconds, without blocking the event loop) before copying, and that backend
+writes nothing more until the backup is over. Removing Bermuda deletes the file
 (:func:`remove_sqlite_files`); switching history off keeps it.
 
 Ranges storage
@@ -96,6 +103,7 @@ DEFAULT_MAX_PENDING_MARKERS = 200  # markers queued for the next flush at most
 SHUTDOWN_BUDGET = 5.0  # s async_stop waits for marker writes still in flight (InfluxDB gives all writes as long)
 BACKUP_FLUSH_TIMEOUT = 10.0  # s a backup waits for the buffered samples to be written before it starts
 BACKUP_MAX_PAUSE = 3600.0  # s writes stay paused for a backup at most, should its end never be signalled
+BACKUP_OPEN_WAIT = 30.0  # s a backup, or a stop, waits at most for a history file that is being opened
 
 # What PositionHistoryRecorder.async_record_marker did with a marker.
 MARKER_SAVED = "saved"  # written
@@ -114,6 +122,11 @@ DEFAULT_BUSY_TIMEOUT = 2.0  # s sqlite waits on a locked database before giving 
 SCHEMA_VERSION = 1
 
 _SECONDS_PER_DAY = 86400.0
+
+# hass.data key: present (a _BackupPause) while a Home Assistant backup is in progress.
+_BACKUP_IN_PROGRESS = f"{DOMAIN}_history_backup"
+# hass.data key: the executor jobs opening a SQLite history file right now (a set, absent when empty).
+_OPENING = f"{DOMAIN}_history_opening"
 
 
 class RangeObs(NamedTuple):
@@ -733,6 +746,82 @@ def _is_busy(err: sqlite3.Error) -> bool:
     return "locked" in text or "busy" in text
 
 
+@dataclass
+class _BackupPause:
+    """The backup of a Home Assistant instance in progress (``hass.data[_BACKUP_IN_PROGRESS]``)."""
+
+    handle: asyncio.TimerHandle  # ends the pause should the backup's end never be signalled
+    sqlite: bool  # a SQLite history was paused for, or started during, this backup
+
+
+def backup_in_progress(hass: HomeAssistant) -> bool:
+    """True between :func:`begin_backup` and :func:`end_backup` (or ``BACKUP_MAX_PAUSE``): SQLite writes wait."""
+    return _BACKUP_IN_PROGRESS in hass.data
+
+
+@callback
+def begin_backup(hass: HomeAssistant, *, sqlite: bool = False) -> None:
+    """
+    A backup is copying the config folder: no SQLite history backend of this hass opens or writes its file.
+
+    Covers backends that did not take part in the backup's preparation (one
+    started during the backup, or not started yet). Ends with
+    :func:`end_backup`, or by itself after ``BACKUP_MAX_PAUSE`` seconds.
+    ``sqlite``: the backup paused a SQLite history. Only then (or if one is
+    opening or starts during the backup) is a backup that never ends logged:
+    with history off or on InfluxDB the pause concerns nothing.
+    """
+    end_backup(hass)
+    hass.data[_BACKUP_IN_PROGRESS] = _BackupPause(
+        hass.loop.call_later(BACKUP_MAX_PAUSE, _backup_timed_out, hass),
+        sqlite or bool(hass.data.get(_OPENING)),
+    )
+
+
+@callback
+def end_backup(hass: HomeAssistant) -> None:
+    """The backup is over: SQLite history backends may write again."""
+    pause: _BackupPause | None = hass.data.pop(_BACKUP_IN_PROGRESS, None)
+    if pause is not None:
+        pause.handle.cancel()
+
+
+async def async_wait_for_opens(hass: HomeAssistant) -> None:
+    """
+    Wait (at most ``BACKUP_OPEN_WAIT`` s) for the SQLite history files being opened right now.
+
+    Called once :func:`begin_backup` stops new opens: an open already running
+    in the executor may create the file or update its schema and cannot be
+    interrupted, so the backup waits for it rather than copy a file that is
+    being written. Never raises.
+    """
+    if not (pending := list(hass.data.get(_OPENING, ()))):
+        return
+    _, late = await asyncio.wait(pending, timeout=BACKUP_OPEN_WAIT)
+    if late:
+        _LOGGER.warning(
+            "Position history: a history file was still being opened %.0f s after a backup started;"
+            " the backup goes ahead and may copy it mid-write",
+            BACKUP_OPEN_WAIT,
+        )
+
+
+def _note_sqlite_during_backup(hass: HomeAssistant) -> None:
+    """A SQLite history starts while a backup is in progress: a backup that never ends concerns it."""
+    if (pause := hass.data.get(_BACKUP_IN_PROGRESS)) is not None:
+        pause.sqlite = True
+
+
+@callback
+def _backup_timed_out(hass: HomeAssistant) -> None:
+    pause: _BackupPause | None = hass.data.pop(_BACKUP_IN_PROGRESS, None)
+    if pause is not None and pause.sqlite:
+        _LOGGER.warning(
+            "Position history: a backup did not end within %.0f s; the history file is written again",
+            BACKUP_MAX_PAUSE,
+        )
+
+
 class SqliteHistoryBackend(HistoryBackend):
     """
     Position history in a local SQLite file, written from HA's executor.
@@ -750,6 +839,12 @@ class SqliteHistoryBackend(HistoryBackend):
     For a Home Assistant backup (:meth:`async_pre_backup`) writes are paused:
     they return False (transient, so the recorder keeps the data) without
     touching the file, until :meth:`resume` or at most ``BACKUP_MAX_PAUSE`` s.
+    They are also paused while :func:`backup_in_progress` is True for this
+    hass; a backend started then opens its file with its first write after
+    the backup. An open that is already running when a backup (or
+    :meth:`async_stop`) begins finishes, but nothing is written after it
+    until the backup is over (and never after a stop: the file is closed
+    again).
     """
 
     local_file = True
@@ -776,6 +871,9 @@ class SqliteHistoryBackend(HistoryBackend):
         self._available = False
         self._stopping = False  # async_stop has begun: a write that fails from now on is not an error
         self._paused = False  # a backup is copying the file: do not write
+        self._open_deferred = False  # started during a backup: open the file with the first write after it
+        self._open_lock = asyncio.Lock()
+        self._opening: asyncio.Future | None = None  # the executor job opening the file, while it runs
         self._resume_handle: asyncio.TimerHandle | None = None
         self._jobs = 0  # store calls running in the executor
         self._idle = asyncio.Event()  # set while no store call is running
@@ -813,14 +911,69 @@ class SqliteHistoryBackend(HistoryBackend):
         with contextlib.suppress(sqlite3.Error, OSError):
             await self._hass.async_add_executor_job(self._store.close)
 
+    async def _open_store(self) -> bool:
+        """
+        Open the file (in the executor); on failure disable history and return False.
+
+        The open is listed in ``hass.data[_OPENING]`` while it runs, so a
+        backup starting meanwhile waits for it (:func:`async_wait_for_opens`).
+        If :meth:`async_stop` ran while it was opening, the file is closed
+        again and False is returned: nothing is written after a stop.
+        """
+        opening = self._hass.async_add_executor_job(self._store.open)
+        self._opening = opening
+        opens: set[asyncio.Future] = self._hass.data.setdefault(_OPENING, set())
+        opens.add(opening)
+        opening.add_done_callback(self._open_done)
+        try:
+            await opening
+        except (sqlite3.Error, OSError, HistorySchemaError) as err:
+            self._open_deferred = False
+            await self._disable("open", err)
+            return False
+        finally:
+            self._opening = None
+        self._open_deferred = False
+        if self._stopping:
+            # async_stop closed the store while it was being opened (maybe before the open got
+            # the connection): close it again, so the file is not left open after the stop.
+            with contextlib.suppress(sqlite3.Error, OSError):
+                await self._hass.async_add_executor_job(self._store.close)
+            _LOGGER.debug("Position history: %s was opened during a stop; closed again", self._store.path)
+            return False
+        _LOGGER.debug("Position history: recording to %s", self._store.path)
+        return True
+
+    def _open_done(self, opening: asyncio.Future) -> None:
+        opens = self._hass.data.get(_OPENING)
+        if opens is not None:
+            opens.discard(opening)
+            if not opens:
+                del self._hass.data[_OPENING]
+
+    async def _open_deferred_store(self) -> bool:
+        """
+        Started during a backup, which is now over: open the file first (once, for every caller).
+
+        False if nothing may be written now: the open failed, or a stop or a
+        new backup began while the file was opening (the recorder keeps the
+        data for after the backup).
+        """
+        async with self._open_lock:
+            if self._open_deferred and not await self._open_store():
+                return False
+        return self._available and not self.paused
+
     async def _run(self, action: str, func: Callable[..., Any], *args: Any) -> tuple[bool, Any]:
         """Run a store call in the executor, turning sqlite/OS errors into a (False, None) result."""
-        if not self._available or self._paused:
+        if not self._available or self.paused:
             # Paused for a backup: transient, the recorder keeps the data for later.
             return False, None
         self._jobs += 1
         self._idle.clear()
         try:
+            if self._open_deferred and not await self._open_deferred_store():
+                return False, None
             result = await self._hass.async_add_executor_job(func, *args)
         except _ROW_ERRORS as err:
             # The record's content, not the file: lose only this record, keep history running.
@@ -850,8 +1003,8 @@ class SqliteHistoryBackend(HistoryBackend):
 
     @property
     def paused(self) -> bool:
-        """True while writes are paused for a backup."""
-        return self._paused
+        """True while writes are paused for a backup (this backend's own pause, or any backup of this hass)."""
+        return self._paused or backup_in_progress(self._hass)
 
     async def async_pre_backup(self) -> None:
         """Stop writing, wait for a write in progress, then checkpoint the WAL into the main file."""
@@ -896,16 +1049,22 @@ class SqliteHistoryBackend(HistoryBackend):
         if self._store.is_open:
             return self._available
         self._stopping = False
-        try:
-            await self._hass.async_add_executor_job(self._store.open)
-        except (sqlite3.Error, OSError, HistorySchemaError) as err:
-            await self._disable("open", err)
+        _note_sqlite_during_backup(self._hass)
+        if backup_in_progress(self._hass):
+            # Opening may create the file or update its schema: not while a backup copies it.
+            self._open_deferred = True
+            self._available = True
+            _LOGGER.debug("Position history: a backup is in progress; %s is opened after it", self._store.path)
+            return True
+        if not await self._open_store():
             return False
         self._available = True
-        _LOGGER.debug("Position history: recording to %s", self._store.path)
         cutoff = self._purge_cutoff_if_due()
         if cutoff is not None:
-            await self._run("purge", self._store.purge, cutoff)
+            # Refused while a backup that began during the open runs: purge with a write after it.
+            ok, _ = await self._run("purge", self._store.purge, cutoff)
+            if not ok:
+                self._last_purge = None
         return self._available
 
     async def async_record(self, samples: Sequence[PositionSample]) -> bool:
@@ -955,7 +1114,11 @@ class SqliteHistoryBackend(HistoryBackend):
     async def async_stop(self) -> None:
         self._available = False
         self._stopping = True
+        self._open_deferred = False
         self.resume()  # drops the timer; nothing more is written anyway
+        if (opening := self._opening) is not None:
+            # The file is being opened: let that finish, so it is closed below (and not left open).
+            await asyncio.wait([opening], timeout=BACKUP_OPEN_WAIT)
         try:
             await self._hass.async_add_executor_job(self._store.close)
         except (sqlite3.Error, OSError) as err:  # pragma: no cover - closing a broken handle
@@ -1033,6 +1196,8 @@ class PositionHistoryRecorder:
         self._max_pending_markers = max(1, int(max_pending_markers))
         # Marker writes that record_marker started and has not accounted for yet.
         self._marker_tasks: dict[asyncio.Task, Marker] = {}
+        # What async_stop made of a marker write it settled, for the record_marker call still waiting on it.
+        self._stop_outcomes: dict[asyncio.Task, str] = {}
         self._stop_timeout = stop_timeout
         self._rooms: dict[str, tuple] | None = None  # the last snapshot queued
         self._rooms_pending: list[RoomEntry] = []
@@ -1260,7 +1425,7 @@ class PositionHistoryRecorder:
         if pending := [task for task in self._marker_tasks if not task.done()]:
             await asyncio.wait(pending, timeout=self._stop_timeout)
         for task in [task for task in self._marker_tasks if task.done()]:
-            self._marker_settled(task)
+            self._stop_outcomes[task] = self._marker_settled(task)
         if not self._marker_tasks:
             return
         late, self._marker_tasks = list(self._marker_tasks.values()), {}
@@ -1330,10 +1495,13 @@ class PositionHistoryRecorder:
         marker = self._marker_tasks.pop(task, None)
         if marker is None:
             # Already accounted for, by async_stop. It may have settled the write for us: stop
-            # can start after the write finished but before async_record_marker resumes.
+            # can start after the write finished but before async_record_marker resumes. Then it
+            # saved, queued (for its final flush) or dropped the marker: answer what it did.
+            if (outcome := self._stop_outcomes.pop(task, None)) is not None:
+                return outcome
             if task.done() and not task.cancelled() and task.result():
                 return MARKER_SAVED
-            # Otherwise stop gave up on it (logged as dropped) or queued it for its final flush.
+            # Otherwise stop gave up on it (logged as dropped).
             return MARKER_FAILED
         result = None if task.cancelled() else task.result()
         if result:
