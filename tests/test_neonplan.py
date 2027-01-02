@@ -45,13 +45,17 @@ def test_plans_and_building_stores():
 def test_shared_frame_including_outdoor_and_furniture():
     floor = {
         "name": "Floor 1",
+        "id": "level_1",
+        "ha_floor": " floor_a ",
         "rooms": [{**ROOM, "points": [*POINTS, POINTS[0]]}],
         "placements": [PIN],
         "outdoor": [{"area_id": "area_a", "points": POINTS}],  # no name
         "unknown": True,
     }
     other = {
-        "name": "Floor 2",
+        "id": "level_2",
+        "name": " ",
+        "ha_floor": "floor_b",
         "elevation": 3.5,
         "outdoor": [{"name": "Area B", "area_id": "area_b", "points": POINTS}],
         "furniture": [{"entity": "sensor.proxy_two", "x": -1, "z": 3}, {"entity": "none"}, {"entity": None}, {}],
@@ -60,14 +64,23 @@ def test_shared_frame_including_outdoor_and_furniture():
     expected = tuple((x, y) for x, y in POINTS)
     assert parsed.rooms_total == 2
     assert parsed.rooms == [
-        np.Room("room_a", "Room A", "Floor 1", expected),
-        np.Room("area_b", "Area B", "Floor 2", expected),
+        np.Room("room_a", "Room A", "Floor 1", expected, "floor_a"),
+        np.Room("area_b", "Area B", "level_2", expected, "floor_b"),
     ]
     assert parsed.placements == [
-        np.Placement("sensor.proxy_one", -1, 3, "Floor 1"),
-        np.Placement("sensor.proxy_two", -1, 3, "Floor 2"),
+        np.Placement("sensor.proxy_one", -1, 3, "Floor 1", "floor_a"),
+        np.Placement("sensor.proxy_two", -1, 3, "level_2", "floor_b"),
     ]
     assert not parsed.problems
+
+
+def test_unusable_floor_links_do_not_suppress_rows():
+    for link in (None, [], "  ", "a" * 256):
+        floor = {"ha_floor": link, "rooms": [ROOM], "placements": [PIN]}
+        parsed = np.parse_building({"floors": [floor]})
+        for row in (parsed.rooms[0], parsed.placements[0]):
+            assert row.floor_name == ""
+            assert row.ha_floor_id == ""
 
 
 def test_missing_links_and_duplicates_keep_first_usable_rows():
@@ -140,13 +153,62 @@ def test_bad_outline_reason(points, reason):
     assert parsed.problems == [np.Problem("invalid_polygon", {"name": "Room A", "reason": reason})]
 
 
+@pytest.mark.parametrize("corners", [100, 101, 150, 200])
+def test_neonplan_outlines_respect_bermuda_corner_limit(corners):
+    # Extra corners along one wall must not be silently simplified to fit.
+    points = [[i, 0] for i in range(corners - 2)] + [[corners - 3, 3], [0, 3]]
+    if corners == 100:
+        points.append(points[0])  # a repeated closing point does not add a corner
+    parsed = np.parse_building({"floors": [{"rooms": [{**ROOM, "points": points}]}]})
+    assert parsed.linked_areas == {"room_a"}
+    assert parsed.complete("floors", "rooms")
+    if corners == 100:
+        assert len(parsed.rooms[0].points) == 100
+        assert not parsed.problems
+    else:
+        assert not parsed.rooms
+        assert parsed.problems == [np.Problem("invalid_polygon", {"name": "Room A", "reason": rooms.ERROR_TOO_MANY})]
+
+
+def test_each_floor_gets_its_own_room_and_item_limits():
+    floors = []
+    for level in (1, 2):
+        floor = {
+            "name": f"Floor {level}",
+            "rooms": [{**ROOM, "area_id": f"room_{level}_{n}"} for n in range(120)],
+            "furniture": [{}] * 600 + [{"entity": f"sensor.proxy_{level}", "x": 2, "z": 3}],
+        }
+        floors.append(floor)
+    parsed = np.parse_building({"floors": floors})
+    assert len(parsed.rooms) == parsed.rooms_total == 240
+    assert parsed.rooms[-1].area_id == "room_2_119"
+    assert [pin.entity_id for pin in parsed.placements] == ["sensor.proxy_1", "sensor.proxy_2"]
+    assert parsed.complete("floors", "rooms", "outdoor", "placements", "furniture")
+    assert not parsed.problems
+
+
+def test_overflow_is_local_to_one_list_on_one_floor():
+    outdoor = {"name": "Area A", "area_id": "area_a", "points": POINTS}
+    floor = {
+        "outdoor": [{}] * 999 + [outdoor],
+        "furniture": [{}] * 1000 + [{"entity": "sensor.proxy_two", "x": 2, "z": 3}],
+    }
+    next_floor = {"furniture": [{"entity": "sensor.proxy_three", "x": 4, "z": 5}]}
+    parsed = np.parse_building({"floors": [floor, next_floor]})
+    assert [room.area_id for room in parsed.rooms] == ["area_a"]
+    assert [pin.entity_id for pin in parsed.placements] == ["sensor.proxy_three"]
+    assert parsed.complete("floors", "rooms", "outdoor")
+    assert not parsed.complete("floors", "placements", "furniture")
+    assert parsed.problems == [np.Problem("limit_exceeded", {"field": "furniture"})]
+
+
 def test_caps_before_processing_rows():
     assert len(np.list_plans({"plans": [{"id": f"p{i}"} for i in range(500)]})) == np.MAX_PLANS
     floor = {"rooms": [ROOM] * 100_000, "placements": [PIN] * 100_000}
-    # The work bound applies across floors even when everything hits the limit.
     parsed = np.parse_building({"floors": [floor] * 100_000})
-    assert parsed.rooms_total == np.MAX_ROOMS
-    assert sum(issue.code == "duplicate_entity" for issue in parsed.problems) == np.MAX_ITEMS - 1
+    assert parsed.rooms_total == np.MAX_FLOORS * np.MAX_ROOMS
+    assert sum(issue.code == "duplicate_entity" for issue in parsed.problems) == np.MAX_FLOORS * np.MAX_ITEMS - 1
+    assert not parsed.complete("floors")
     assert {p.params["field"] for p in parsed.problems if p.code == "limit_exceeded"} == {
         "floors",
         "rooms",

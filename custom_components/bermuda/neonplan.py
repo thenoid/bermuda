@@ -22,8 +22,8 @@ _BUILDING_KEY = "neonplan3d.building"
 _PLAN_ID = re.compile(r"[a-z0-9_]{1,32}")
 MAX_PLANS = 50
 MAX_FLOORS = 20
-# Bound the work even for a damaged store. Check polygons as a whole, never
-# truncate their corners to fit Bermuda's own limit.
+# NeonPlan limits each list separately on each floor. Outdoor areas use
+# the item limit, even though Bermuda processes them as room shapes.
 MAX_ROOMS = 200
 MAX_ITEMS = 1000
 MAX_COORD = 1000
@@ -37,6 +37,7 @@ class Room:
     name: str
     floor_name: str
     points: tuple[rooms.Point, ...]
+    ha_floor_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +48,7 @@ class Placement:
     x: float
     y: float
     floor_name: str
+    ha_floor_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,14 +115,12 @@ def unwrap_building(store: Any) -> dict[str, Any] | None:
     return building
 
 
-def _records(data: dict, key: str, remaining: dict[str, int], problems: list[Problem]) -> Iterator[dict]:
-    """Charge all rows, even malformed ones, against the building-wide budget for this field."""
+def _records(data: dict, key: str, limit: int, problems: list[Problem]) -> Iterator[dict]:
+    """Bound each list before processing it and flag incomplete results."""
     rows = data.get(key, [])
     if not isinstance(rows, list):
         problems.append(Problem("invalid_data", {"field": key}))
         return
-    limit = remaining[key]
-    remaining[key] = max(0, limit - len(rows))
     if len(rows) > limit:
         problems.append(Problem("limit_exceeded", {"field": key}))
     for row in rows[:limit]:
@@ -138,7 +138,8 @@ def _coordinate(value: Any) -> bool:
 def _outline(points: Any) -> tuple[rooms.Point, ...]:
     if not isinstance(points, list):
         raise rooms.PolygonError(rooms.ERROR_FORMAT)
-    if len(points) > rooms.MAX_POINTS + 1:  # allow a repeated closing corner
+    # Allow a repeated closing corner. Never truncate longer outlines to fit Bermuda.
+    if len(points) > rooms.MAX_POINTS + 1:
         raise rooms.PolygonError(rooms.ERROR_TOO_MANY)
     for point in points:
         if not isinstance(point, list | tuple) or len(point) != 2 or not all(map(_coordinate, point)):
@@ -154,19 +155,13 @@ def parse_building(building: Any) -> Layout:
         problems.append(Problem("invalid_data", {"field": "floors"}))
         return layout
 
-    remaining = {
-        "floors": MAX_FLOORS,
-        "rooms": MAX_ROOMS,
-        "outdoor": MAX_ROOMS,
-        "placements": MAX_ITEMS,
-        "furniture": MAX_ITEMS,
-    }
     areas: set[str] = set()
     entities: set[str] = set()
-    for floor in _records(building, "floors", remaining, problems):
-        floor_name = _text(floor.get("name"))
-        for key in ("rooms", "outdoor"):
-            for row in _records(floor, key, remaining, problems):
+    for floor in _records(building, "floors", MAX_FLOORS, problems):
+        floor_name = _text(floor.get("name")) or _text(floor.get("id"))
+        ha_floor_id = _text(floor.get("ha_floor"))
+        for key, limit in (("rooms", MAX_ROOMS), ("outdoor", MAX_ITEMS)):
+            for row in _records(floor, key, limit, problems):
                 name = _text(row.get("name"))
                 if key == "outdoor" and not name:
                     continue  # scenery
@@ -186,10 +181,10 @@ def parse_building(building: Any) -> Layout:
                     problems.append(Problem("invalid_polygon", {"name": name, "reason": err.code}))
                     continue
                 areas.add(area_id)
-                layout.rooms.append(Room(area_id, name, floor_name, points))
+                layout.rooms.append(Room(area_id, name, floor_name, points, ha_floor_id))
 
         for key, link in (("placements", "entity_id"), ("furniture", "entity")):
-            for row in _records(floor, key, remaining, problems):
+            for row in _records(floor, key, MAX_ITEMS, problems):
                 entity_id = _text(row.get(link))
                 if not entity_id or entity_id == "none":
                     if key == "placements":
@@ -203,5 +198,5 @@ def parse_building(building: Any) -> Layout:
                     problems.append(Problem("invalid_position", {"entity_id": entity_id}))
                     continue
                 entities.add(entity_id)
-                layout.placements.append(Placement(entity_id, float(x), float(z), floor_name))
+                layout.placements.append(Placement(entity_id, float(x), float(z), floor_name, ha_floor_id))
     return layout
