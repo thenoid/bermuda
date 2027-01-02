@@ -1,4 +1,41 @@
 {
+  "common": {
+    "layout_not_installed": "NeonPlan 3D is not installed or has no plans. Only Manual is available.",
+    "layout_no_plan": "The selected NeonPlan 3D plan is missing. Choose another plan or switch to Manual.",
+    "layout_unreadable": "Bermuda cannot read the NeonPlan 3D data. Check the plan in NeonPlan and try again.",
+    "layout_preview": "**Preview**\n\n{rooms_matched} of {rooms_total} rooms matched to Home Assistant areas. {scanners_placed} of {scanners_total} scanners placed.",
+    "layout_override": "**NeonPlan 3D overrides edits to the scanners it pins and the room shapes it provides.** You can still edit the others here.",
+    "layout_manual": "The layout source is manual. Select NeonPlan 3D in Bermuda's options to sync.",
+    "layout_room_no_area": "{name} has no Home Assistant area.",
+    "layout_duplicate_area": "{name} shares area {area_id} with another room. Only the first valid shape is used.",
+    "layout_invalid_polygon": "{name} has an invalid outline. {reason}",
+    "layout_room_points_format": "One or more corners have invalid coordinates.",
+    "layout_room_too_few_points": "There are too few corners. A room needs at least 3 distinct corners.",
+    "layout_room_too_many_points": "There are too many corners. Bermuda supports up to 100 corners per room.",
+    "layout_room_points_not_finite": "Each corner needs two finite coordinates.",
+    "layout_room_degenerate": "The outline is too small or its corners lie on a line.",
+    "layout_room_self_intersecting": "The outline crosses itself.",
+    "layout_unnamed_floor": "an unnamed floor",
+    "layout_placement_no_entity": "A pin on {floor} has no entity.",
+    "layout_invalid_position": "The pin for {entity_id} has an invalid position.",
+    "layout_duplicate_entity": "{entity_id} is pinned more than once. Only its first valid pin is used.",
+    "layout_invalid_data": "NeonPlan has invalid data in {field}.",
+    "layout_limit_exceeded": "NeonPlan has too many entries in {field}. Some were skipped.",
+    "layout_unknown_area": "{name} links to an unknown Home Assistant area ({area_id}).",
+    "layout_area_no_floor": "The Home Assistant area for {name} has no floor.",
+    "layout_unknown_entity": "The pin for {entity_id} refers to an unknown Home Assistant entity.",
+    "layout_not_scanner": "{entity_id} does not belong to a Bermuda scanner.",
+    "layout_ambiguous_scanner": "{entity_id} matches more than one Bermuda scanner. Its pin was skipped.",
+    "layout_duplicate_scanner": "{name} is pinned through multiple entities. Only its first pin is used.",
+    "layout_scanner_no_floor": "{name} has no Home Assistant floor. Check its area assignment.",
+    "layout_floor_mismatch": "{name} is pinned on {plan_floor} in NeonPlan but is on {ha_floor} in Home Assistant.",
+    "layout_linked_floor_mismatch": "{name} is pinned on {plan_floor} in NeonPlan. That floor links to {linked_floor}, but Home Assistant places the scanner on {ha_floor}.",
+    "layout_unpinned": "{names} is not pinned in NeonPlan.",
+    "layout_unpinned_many": "{count} scanners are not pinned in NeonPlan: {names}.",
+    "layout_removed": "No longer in NeonPlan, removed: {names}.",
+    "layout_manual_positions": "Scanner positions kept from the manual editor: {names}.",
+    "layout_manual_rooms": "Room shapes kept from the manual editor: {names}."
+  },
   "config": {
     "step": {
       "user": {
@@ -53,6 +90,17 @@
     "step": {
       "init": {
         "title": "Configure Bermuda",
+        "menu_options": {
+          "globalopts": "Global Options",
+          "selectdevices": "Select Devices",
+          "calibration1_global": "Calibration 1: Global",
+          "calibration2_scanners": "Calibration 2: Scanner RSSI Offsets",
+          "layout_source": "Layout source",
+          "trilat_positions": "Trilateration: scanner positions",
+          "room_shapes": "Room shapes (Position area)",
+          "position_history": "Position history",
+          "map_output": "Map output (latitude/longitude)"
+        },
         "description": "Bermuda can currently see:\n- {device_counter_active} active out of {device_counter_devices} bluetooth devices.\n- {scanner_counter_active} active out of {scanner_counter_scanners} bluetooth scanner devices.\n\n{status}"
       },
       "globalopts": {
@@ -114,9 +162,22 @@
           "scanner_info": "Leave at zero to accept the global default, or enter a non-zero number to offset the rssi reported by that scanner. Adjust until the estimated distance above matches the actual distance between that scanner and the selected transmitting device. Negative values will increase the distance, positive values will decrease it."
         }
       },
+      "layout_source": {
+        "title": "Layout source",
+        "description": "Bermuda checks your NeonPlan 3D floor plan every minute and never writes to NeonPlan. Pins and linked rooms replace matching manual entries. Removing a pin or unlinking a room removes its imported entry. Offline scanners keep their positions until they reconnect. Other manual entries stay unchanged.\n\nRooms follow the floor assigned to their Home Assistant area. To check scanner pins, Bermuda uses each floor’s Home Assistant link in NeonPlan or, if unlinked, its name.\n\nSwitch to Manual to stop syncing and keep the current layout in Bermuda.\n\n{preview}",
+        "data": {
+          "layout_source": "Layout source",
+          "neonplan_plan": "NeonPlan 3D floor plan",
+          "save_and_close": "Save and Close"
+        },
+        "data_description": {
+          "neonplan_plan": "Select the plan where you linked rooms to Home Assistant areas and pinned an entity for each scanner.",
+          "save_and_close": "Leave unticked and submit to preview the selected plan. Tick and submit to save."
+        }
+      },
       "trilat_positions": {
         "title": "Trilateration: scanner positions",
-        "description": "Experimental. Bermuda can estimate a rough x/y position for each tracked device from its distances to scanners whose positions you enter here. Expect errors of a few metres: it is meant for a dot on a floorplan, not better room tracking. Calibrate your RSSI offsets first.\n\nUse one set of coordinates in metres for the whole home (the same origin on every floor). Only scanners on the same floor as a device's current Area are used, so each floor needs at least 3 placed scanners. Give each placed scanner an `x` and a `y` in metres (as indented `x: 1.5` and `y: 4` lines under its name), and set unplaced scanners to `null`. Click Submit to preview, and tick Save and Close to save.\n\n{suffix}",
+        "description": "{override}Experimental. Bermuda can estimate a rough x/y position for each tracked device from its distances to scanners whose positions you enter here. Expect errors of a few metres: it is meant for a dot on a floorplan, not better room tracking. Calibrate your RSSI offsets first.\n\nUse one set of coordinates in metres for the whole home (the same origin on every floor). Only scanners on the same floor as a device's current Area are used, so each floor needs at least 3 placed scanners. Give each placed scanner an `x` and a `y` in metres (as indented `x: 1.5` and `y: 4` lines under its name), and set unplaced scanners to `null`. Click Submit to preview, and tick Save and Close to save.\n\n{suffix}",
         "data": {
           "trilat_enabled": "Enable trilateration",
           "scanner_positions": "Scanner positions (metres)",
@@ -130,7 +191,7 @@
       },
       "room_shapes": {
         "title": "Room shapes (Position area)",
-        "description": "Experimental. Draw the outline of each room so Bermuda can tell which room a device's estimated position is in, including rooms without a scanner. The result is a separate, disabled-by-default **Position area** sensor per device; the Area sensor is never changed. Needs trilateration to be on, with scanner positions entered.\n\nUse the same coordinates in metres as your scanner positions. Pick an area and Submit to enter or change its outline. Changes are collected here; tick Save and Close and Submit to save them all (this reloads Bermuda).\n\n{suffix}",
+        "description": "{override}Experimental. Draw the outline of each room so Bermuda can tell which room a device's estimated position is in, including rooms without a scanner. The result is a separate, disabled-by-default **Position area** sensor per device; the Area sensor is never changed. Needs trilateration to be on, with scanner positions entered.\n\nUse the same coordinates in metres as your scanner positions. Pick an area and Submit to enter or change its outline. Changes are collected here; tick Save and Close and Submit to save them all (this reloads Bermuda).\n\n{suffix}",
         "data": {
           "room_area": "Area to edit",
           "save_and_close": "Save and Close"
@@ -142,7 +203,7 @@
       },
       "room_shape_edit": {
         "title": "Room shape: {area}",
-        "description": "Enter the corners of **{area}** in order around the room, as `x,y` pairs in metres separated by `;` (or one per line), for example `0,0; 4.2,0; 4.2,3.5; 0,3.5`. Measure inside the walls; rooms may touch but should not overlap. Rooms with holes are not supported: draw an L-shaped or other outline instead. Leave the corners empty to delete this room's shape.\n\n{suffix}",
+        "description": "{override}Enter the corners of **{area}** in order around the room, as `x,y` pairs in metres separated by `;` (or one per line), for example `0,0; 4.2,0; 4.2,3.5; 0,3.5`. Measure inside the walls; rooms may touch but should not overlap. Rooms with holes are not supported: draw an L-shaped or other outline instead. Leave the corners empty to delete this room's shape.\n\n{suffix}",
         "data": {
           "room_points": "Corners (x,y in metres)",
           "room_floor": "Floor"
@@ -243,6 +304,10 @@
           "description": "Set to TRUE to ensure MAC addresses are redacted in output for privacy."
         }
       }
+    },
+    "sync_layout": {
+      "name": "Sync layout",
+      "description": "Reads the selected NeonPlan 3D plan now and updates scanner positions and room shapes. The optional response includes the sync status, counts and any problems. Manual mode leaves the layout unchanged. Requires an administrator or an automation or script."
     },
     "record_marker": {
       "name": "Record marker",
@@ -352,6 +417,12 @@
     }
   },
   "selector": {
+    "layout_source": {
+      "options": {
+        "manual": "Manual",
+        "neonplan": "NeonPlan 3D"
+      }
+    },
     "history_backend": {
       "options": {
         "off": "Off",

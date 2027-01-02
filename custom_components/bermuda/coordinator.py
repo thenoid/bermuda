@@ -83,8 +83,11 @@ from .const import (
     CONF_HISTORY_INFLUX_VERIFY_SSL,
     CONF_HISTORY_MAX_SIZE_MB,
     CONF_HISTORY_RETENTION_DAYS,
+    CONF_LAYOUT_SOURCE,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
+    CONF_NEONPLAN_OWNED,
+    CONF_NEONPLAN_PLAN,
     CONF_REF_POWER,
     CONF_ROOM_POLYGONS,
     CONF_RSSI_OFFSETS,
@@ -103,8 +106,10 @@ from .const import (
     DEFAULT_HISTORY_INFLUX_VERIFY_SSL,
     DEFAULT_HISTORY_MAX_SIZE_MB,
     DEFAULT_HISTORY_RETENTION_DAYS,
+    DEFAULT_LAYOUT_SOURCE,
     DEFAULT_MAX_RADIUS,
     DEFAULT_MAX_VELOCITY,
+    DEFAULT_NEONPLAN_PLAN,
     DEFAULT_REF_POWER,
     DEFAULT_SMOOTHING_SAMPLES,
     DEFAULT_TRILAT_ENABLED,
@@ -126,6 +131,7 @@ from .const import (
     REPAIR_SCANNER_WITHOUT_AREA,
     SAVEOUT_COOLDOWN,
     SIGNAL_DEVICE_NEW,
+    SIGNAL_ROOMS_AVAILABLE,
     SIGNAL_SCANNERS_CHANGED,
     TRILAT_STEP_WARN,
     UPDATE_INTERVAL,
@@ -308,6 +314,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self.options[CONF_RSSI_OFFSETS] = {}
         self.options[CONF_SCANNER_IDENTITIES] = {}
         self.options[CONF_TRILAT_ENABLED] = DEFAULT_TRILAT_ENABLED
+        self.options[CONF_LAYOUT_SOURCE] = DEFAULT_LAYOUT_SOURCE
+        self.options[CONF_NEONPLAN_PLAN] = DEFAULT_NEONPLAN_PLAN
+        self.options[CONF_NEONPLAN_OWNED] = {}
         self.options[CONF_SCANNER_POSITIONS] = {}
         self.options[CONF_ROOM_POLYGONS] = {}
         self.options[CONF_HISTORY_BACKEND] = DEFAULT_HISTORY_BACKEND
@@ -343,6 +352,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                     CONF_RSSI_OFFSETS,
                     CONF_SCANNER_IDENTITIES,
                     CONF_TRILAT_ENABLED,
+                    CONF_LAYOUT_SOURCE,
+                    CONF_NEONPLAN_PLAN,
+                    CONF_NEONPLAN_OWNED,
                     CONF_SCANNER_POSITIONS,
                     CONF_ROOM_POLYGONS,
                     CONF_HISTORY_BACKEND,
@@ -379,8 +391,10 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         self._positions_wanted: frozenset[str] = frozenset()
         # Room shapes (CONF_ROOM_POLYGONS) by floor, for the Position area sensor, and
         # each tracked device's room hysteresis. Shapes of deleted areas are left out, and
-        # a shape without its own floor takes its area's. Options changes reload the entry.
-        self._rooms = positioning.build_rooms(self.options, positioning.area_floors(self.ar))
+        # a shape without its own floor takes its area's. Keep the registry snapshot used to
+        # group the rooms so a live sync can detect floor moves without revalidating every shape.
+        self._room_floors = positioning.area_floors(self.ar)
+        self._rooms = positioning.build_rooms(self.options, self._room_floors)
         self._room_state: dict[str, positioning.RoomState] = {}
         # Position history (opt-in, off by default): started by async_start_history() at setup.
         self.history_recorder: PositionHistoryRecorder | None = None
@@ -1535,12 +1549,46 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 )
             scanner.rssi_offset = offset
 
+    @callback
+    def apply_layout(self, layout: dict[str, dict]) -> None:
+        """Apply positions, shapes and ownership together, preserving unrelated tracking state."""
+        rooms_changed = self.options[CONF_ROOM_POLYGONS] != layout[CONF_ROOM_POLYGONS]
+        self.options.update(layout)
+        self._refresh_rooms(shapes_changed=rooms_changed)
+        # Also records the new layout (including rooms) when history is on.
+        self._refresh_trilat_anchors()
+
+    @callback
+    def refresh_room_floors(self) -> None:
+        """Follow registry moves even when a live sync has no option changes to apply."""
+        if self.options[CONF_ROOM_POLYGONS] and self._refresh_rooms(shapes_changed=False):
+            self._record_history_layout()
+
+    def _refresh_rooms(self, *, shapes_changed: bool) -> bool:
+        """Reset room tracking only when the effective shapes or their floors change."""
+        floors = positioning.area_floors(self.ar)
+        if not shapes_changed and floors == self._room_floors:
+            return False
+        rooms = positioning.build_rooms(self.options, floors)
+        self._room_floors = floors
+        if rooms == self._rooms:
+            return False
+        had_rooms = bool(self._rooms)
+        self._rooms = rooms
+        for address in self._room_state:
+            if device := self.devices.get(address):
+                positioning.clear_position_area(device)
+        self._room_state.clear()
+        if rooms and not had_rooms:
+            async_dispatcher_send(self.hass, SIGNAL_ROOMS_AVAILABLE)
+        return True
+
     def _refresh_trilat_anchors(self) -> None:
         """
         Resolve the saved scanner positions onto the current scanners.
 
-        Like the RSSI offsets this runs only when the scanner list is rebuilt (and
-        at init); a position saved under an address the scanner no longer uses is
+        Runs at init, when the scanner list is rebuilt and on layout changes.
+        A position saved under an address the scanner no longer uses is
         found again by its stored unique_id, see positioning.build_anchors.
         """
         self._trilat_anchors = positioning.build_anchors(self)
