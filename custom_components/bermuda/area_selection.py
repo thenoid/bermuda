@@ -86,11 +86,11 @@ same number of ranks: as many as the floor with fewer ranks has
 ``score_on(k)``). A floor's own ``score`` uses all its ``min(3, known)``
 ranks, and the 2nd and 3rd nearest of a big floor can only be farther than its
 nearest, so comparing a 3-rank score with a 2- or 1-rank one would favour small
-floors for being small: a 2-proxy garage at 2.0 and 3.0 m (2.40) would beat a
+floors for being small: a 2-proxy annex at 2.0 and 3.0 m (2.40) would beat a
 first floor heard at 1.5, 4 and 6 m (3.08) although the nearest proxy is on the
 first floor. On 2 ranks that is 2.40 vs 2.50, inside the margin below.
 
-So a small floor is not penalised for scanners it does not have (the garage
+So a small floor is not penalised for scanners it does not have (the annex
 is compared on 2 distances, a one-scanner shed on 1), and not favoured either.
 Big floors are not favoured for being big: at most their best 3 count. A floor
 is only penalised for scanners it has that are *not* hearing the device, which
@@ -104,7 +104,7 @@ Floor A *beats* floor B when A scores more than ``FLOOR_VOTE_MARGIN`` (10%)
 below B on their common ranks (``beats``). Because the number of ranks depends
 on the pair, the scores are not one ladder and "beats" is not transitive: a
 1-scanner shed can beat a 10-scanner first floor on 1 rank, a 2-scanner
-garage beats the shed on 1 rank, and the first floor beats the garage on 2
+annex beats the shed on 1 rank, and the first floor beats the annex on 2
 ranks. Moving to whichever floor beats the current one would then go round
 that circle for ever on constant readings. So the vote compares each floor
 with one *reference* floor (``choose_floor``) and only moves to a floor that
@@ -128,8 +128,8 @@ best floor is found from the nearest floor as reference, and is the nearest
 floor itself if no unbeaten floor beats it). After ``FLOOR_VOTE_CYCLES`` (3)
 consecutive beaten refreshes (about 3 s at the usual 1.05 s update interval) the
 floor changes to that refresh's best floor. The streak counts beatings by *any*
-floor, so two floors taking turns at being best (the garage and outside at the
-garage door) still unseat a floor they both clearly beat. A refresh that is not
+floor, so two floors taking turns at being best (the annex and outside at the
+annex door) still unseat a floor they both clearly beat. A refresh that is not
 beaten resets the streak, so a device on the stairs whose scores wobble around
 each other stays put. While the current floor is held but nothing on it is
 heard, the race only sees that floor's (stale) adverts, so it keeps the
@@ -152,7 +152,7 @@ the chosen floor (marked ``*``; a held current floor with nothing heard shows
 as ``Name* -``) and then the others in the order they compare with it (lowest
 ``score_ratio`` first), each with heard/known scanners, then any challenger's
 streak. A floor compared with the chosen one on fewer ranks than either has
-also shows both compared scores, eg ``Garage 2.40 (2/2) [top 2: 2.40 vs
+also shows both compared scores, eg ``Annex 2.40 (2/2) [top 2: 2.40 vs
 2.50]``. When a switch is recorded, the full summary is also kept in
 ``device.diag_area_switch_floors``, which the Area Switch Diagnostic sensor
 shows as its ``floor_vote`` attribute (it only changes on a switch, so it adds no
@@ -825,7 +825,7 @@ class FloorVote:
         not comparable across floors of different sizes). ``limit`` keeps that
         many floors, the chosen one included. A floor compared on fewer ranks
         than either floor shows gets the compared scores too, eg
-        ``Garage 2.40 (2/2) [top 2: 2.40 vs 2.50]``.
+        ``Annex 2.40 (2/2) [top 2: 2.40 vs 2.50]``.
         """
         scores = self.scores
         chosen = self.chosen

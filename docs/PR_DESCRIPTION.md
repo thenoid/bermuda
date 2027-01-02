@@ -64,8 +64,12 @@ scanner, through room shapes.
   Position area or Map position entities are created, and entities created
   earlier are removed from the registry when the option is turned off again.
   The Bermuda map panel is registered only while both `trilat_enabled` and
-  `map_panel` are on, and NeonPlan's files are read only while
-  `layout_source` is "neonplan".
+  `map_panel` are on. NeonPlan's files are synced (at setup, on the poll
+  timer and by `bermuda.sync_layout`) only while `layout_source` is
+  "neonplan". In manual mode they are read only when an administrator opens
+  the Layout source options step: it lists NeonPlan's plans each time it is
+  shown, and reads the chosen plan to preview it if NeonPlan is picked there
+  (nothing is saved unless the step is saved with NeonPlan selected).
 - The area race was extracted into `area_selection.py` as a pure refactor,
   pinned first by characterization tests
   (`tests/test_area_selection.py`), before the floor vote was added behind its
@@ -181,11 +185,10 @@ Home Assistant side:
 | Menu entry | Options (defaults) |
 |---|---|
 | Global Options | `floor_vote` (False) |
-| Trilateration: scanner positions | `trilat_enabled` (False), `scanner_positions` ({}) |
+| Trilateration: scanner positions | `trilat_enabled` (False), `scanner_positions` ({}), `map_panel` (False: show the Bermuda map in the sidebar) |
 | Room shapes (Position area) | `room_polygons` ({}) |
 | Position history | `history_backend` ("off"), `history_devices` ([]), `history_retention_days` (7), `history_max_size_mb` (256), `history_influx_url`, `history_influx_org`, `history_influx_bucket`, `history_influx_token`, `history_influx_verify_ssl` (True) |
 | Layout source | `layout_source` ("manual"; or "neonplan"), `neonplan_plan` ("main") |
-| Trilateration: scanner positions | `map_panel` (False): show the Bermuda map in the sidebar |
 | Map output (latitude/longitude) | `geo_enabled` (False), `geo_latitude` / `geo_longitude` (None: HA's home location), `geo_rotation` (0), `geo_y_down` (True) |
 
 Plus `scanner_identities` ({}), written alongside `rssi_offsets`, and
@@ -286,9 +289,10 @@ These apply whether or not trilateration is enabled:
 
 ## Testing
 
-- The suite grows from 78 to 913 tests, all passing with the CI flags
-  (`--timeout=9 -n auto`). New tests are deterministic (seeded where random)
-  and each finishes well under the timeout.
+- The suite grows from 78 tests upstream to over a thousand, and the full
+  suite passes with the CI flags (`--timeout=9 -n auto`). New tests are
+  deterministic (seeded where random) and each finishes well under the
+  timeout.
 - Characterization tests for the area race were written and passing before
   `area_selection.py` was extracted, and pass unchanged after it, so the
   extraction and the floor vote (off) are shown not to change which scanner

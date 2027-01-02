@@ -78,7 +78,7 @@ data:
   shows in Bermuda).
 - `floor` is required when every placed scanner is in an area with a floor.
   Leave it out for a spot among scanners whose areas have no floor (say an
-  outdoor or garage area): those scanners pair only with floorless spots,
+  outdoor area or an outbuilding): those scanners pair only with floorless spots,
   the same way positioning uses them.
 - **Stand still** for the whole `duration_s`. The action finishes when the
   time is up and shows a summary: how many readings each scanner gave, and
