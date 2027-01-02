@@ -43,7 +43,7 @@ class BermudaData:
 
     coordinator: BermudaDataUpdateCoordinator
     layout_sync: LayoutSync
-    map_subscriptions: set[Callable[[], None]] = field(default_factory=set)
+    map_subscriptions: set[Callable[[str], None]] = field(default_factory=set)
 
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)

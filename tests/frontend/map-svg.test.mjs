@@ -39,4 +39,7 @@ test("names and identifiers cannot inject SVG markup", () => {
   assert.match(svg, /class="pin offline"/);
   assert.match(svg, /Demo &quot;A&quot; &amp; &lt;title&gt; · Offline/);
   assert.doesNotMatch(svg, /id="unexpected|Demo "A"/);
+  const img = drawPlan({ ...plan, rooms: [{ ...plan.rooms[0], name: "<img src=x onerror=alert(1)>" }] });
+  assert.doesNotMatch(img, /<img/);
+  assert.match(img, /&lt;img src=x onerror=alert\(1\)&gt;/);
 });

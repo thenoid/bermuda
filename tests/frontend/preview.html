@@ -20,7 +20,8 @@
 <body>
 <bermuda-map-panel></bermuda-map-panel>
 <!-- Open this file with Chrome --allow-file-access-from-files so local ES modules can load.
-     Add ?dark for night mode, ?empty for no selection, or ?error to exercise the retry state. -->
+     Add ?dark for night mode, ?empty for no selection, ?error for the unavailable state,
+     ?reload to watch the panel reconnect after an options save, or ?unassigned for a room on a deleted floor. -->
 <script type="module">
   import "../../custom_components/bermuda/frontend/bermuda-map-panel.js";
 
@@ -47,13 +48,24 @@
   const devices = ["Demo Phone", "Demo Watch", "Demo Tag"].map((name, i) => ({
     name, address: `demo-${i}`, published: true,
   }));
+  if (params.has("unassigned")) {
+    // The server files rooms and scanners on a deleted floor under "Unassigned".
+    floors.push({ name: "Unassigned", level: null, floor_id: null });
+    rooms.push({ points: [[15, 0], [19, 0], [19, 4], [15, 4]], area_id: "6", name: "Room G", floor_id: null });
+  }
   const layout = { floors, rooms, scanners, devices, units: "m", version: "preview" };
+  // With ?reload the integration reloads 3 s in, and is away for the first retry.
+  let away = 0;
   const connection = {
     async sendMessagePromise() {
-      if (params.has("error")) throw { code: "not_enabled" };
+      if (params.has("error") || away-- > 0) throw { code: "not_enabled" };
       return layout;
     },
     async subscribeMessage(cb, { addresses }) {
+      if (params.has("reload")) {
+        params.delete("reload");
+        setTimeout(() => { away = 1; cb({ devices: [], error: "reloading" }); }, 3000);
+      }
       const update = () => {
         const t = performance.now() / 4400;
         const positions = [

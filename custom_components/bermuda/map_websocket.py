@@ -5,14 +5,25 @@ from __future__ import annotations
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
+import voluptuous as vol
 from bluetooth_data_tools import monotonic_time_coarse
 from homeassistant.components import websocket_api
 from homeassistant.core import callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 
 from . import positioning
 from .area_selection import FLOOR_VOTE_ROSTER_MAX_AGE
-from .const import ADDR_TYPE_PRIVATE_BLE_DEVICE, CONF_MAP_PANEL, CONF_TRILAT_ENABLED, DOMAIN, VERSION
+from .const import (
+    ADDR_TYPE_PRIVATE_BLE_DEVICE,
+    CONF_MAP_PANEL,
+    CONF_TRILAT_ENABLED,
+    DEFAULT_MAP_PANEL,
+    DEFAULT_TRILAT_ENABLED,
+    DOMAIN,
+    SIGNAL_LAYOUT_CHANGED,
+    VERSION,
+)
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -22,6 +33,10 @@ if TYPE_CHECKING:
     from .coordinator import BermudaDataUpdateCoordinator
 
 MAX_DEVICES = 50
+# Sent as the "error" of a final subscription event. The panel retries after
+# "reloading" and stops after "not_enabled".
+CLOSE_NOT_ENABLED = "not_enabled"
+CLOSE_RELOADING = "reloading"
 
 
 @callback
@@ -33,9 +48,20 @@ def async_register_commands(hass: HomeAssistant) -> None:
 
 @callback
 def async_close_subscriptions(entry: BermudaConfigEntry) -> None:
-    """Notify remaining clients and release all map consumers on entry unload."""
+    """
+    Notify remaining clients and release all map consumers on entry unload.
+
+    Saving any option reloads the entry, and the entry options already hold the
+    new values here. Clients are told to reconnect unless the map was turned
+    off or the entry is being disabled.
+    """
+    options = entry.options
+    enabled = options.get(CONF_TRILAT_ENABLED, DEFAULT_TRILAT_ENABLED) and options.get(
+        CONF_MAP_PANEL, DEFAULT_MAP_PANEL
+    )
+    code = CLOSE_RELOADING if enabled and entry.disabled_by is None else CLOSE_NOT_ENABLED
     for close in tuple(entry.runtime_data.map_subscriptions):
-        close()
+        close(code)
 
 
 def _enabled_entry(
@@ -48,7 +74,7 @@ def _enabled_entry(
             return entry
     connection.send_error(
         msg_id,
-        "not_enabled",
+        CLOSE_NOT_ENABLED,
         "The Bermuda map is not enabled.",
         translation_domain=DOMAIN,
         translation_key="map_not_enabled",
@@ -69,6 +95,11 @@ def _devices(coordinator: BermudaDataUpdateCoordinator) -> dict[str, BermudaDevi
     return devices
 
 
+def _floor_id(coordinator: BermudaDataUpdateCoordinator, floor_id: str | None) -> str | None:
+    """Show items on a deleted floor with those that have no floor, so the map still draws them."""
+    return floor_id if floor_id is not None and coordinator.fr.async_get_floor(floor_id) else None
+
+
 def _layout(coordinator: BermudaDataUpdateCoordinator) -> dict[str, Any]:
     """Use the solver's scanner identities and the Position area sensor's room rules."""
     now = monotonic_time_coarse()
@@ -82,7 +113,7 @@ def _layout(coordinator: BermudaDataUpdateCoordinator) -> dict[str, Any]:
                 "name": scanner.name,
                 "x": anchor.x,
                 "y": anchor.y,
-                "floor_id": anchor.floor_id,
+                "floor_id": _floor_id(coordinator, anchor.floor_id),
                 "online": age is not None and age <= FLOOR_VOTE_ROSTER_MAX_AGE,
                 "last_seen_s": age,
             }
@@ -92,7 +123,7 @@ def _layout(coordinator: BermudaDataUpdateCoordinator) -> dict[str, Any]:
         {
             "area_id": area_id,
             "name": coordinator.ar.async_get_area(area_id).name,
-            "floor_id": room.floor_id,
+            "floor_id": _floor_id(coordinator, room.floor_id),
             "points": room.points,
         }
         for area_id, room in shapes.items()
@@ -106,7 +137,7 @@ def _layout(coordinator: BermudaDataUpdateCoordinator) -> dict[str, Any]:
     ]
     floors.sort(key=lambda f: (f["level"] is None, f["level"], f["name"].casefold()))
     if None in used:
-        floors.append({"floor_id": None, "name": "No floor", "level": None})
+        floors.append({"floor_id": None, "name": "Unassigned", "level": None})
 
     devices = []
     for address, device in _devices(coordinator).items():
@@ -144,7 +175,7 @@ def _position(coordinator: BermudaDataUpdateCoordinator, address: str, device_id
     return {
         "address": address,
         "status": positioning.shown_status(device, now),
-        "floor_id": device.position_floor_id if device else None,
+        "floor_id": _floor_id(coordinator, device.position_floor_id) if device else None,
         "x": device.position_x if published else None,
         "y": device.position_y if published else None,
         "accuracy": device.position_accuracy if published else None,
@@ -155,27 +186,32 @@ def _position(coordinator: BermudaDataUpdateCoordinator, address: str, device_id
     }
 
 
-@websocket_api.websocket_command({"type": f"{DOMAIN}/map/subscribe", "addresses": list})
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/map/subscribe", vol.Required("addresses"): list})
 @websocket_api.require_admin
 @callback
 def websocket_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
-    """Send an initial snapshot then one event per coordinator update."""
+    """
+    Send an initial snapshot then one event per coordinator update, and say when the layout changes.
+
+    An open page subscribes with no addresses before any device is picked, so it
+    still hears about layout changes and reloads. Then no update is sent.
+    """
     msg_id = msg["id"]
     if not (entry := _enabled_entry(hass, connection, msg_id)):
         return
     coordinator = entry.runtime_data.coordinator
     subscriptions = entry.runtime_data.map_subscriptions
     devices = _devices(coordinator)
-    addresses = msg.get("addresses", [])
+    addresses = msg["addresses"]
     if (
-        not 1 <= len(addresses) <= MAX_DEVICES
+        len(addresses) > MAX_DEVICES
         or any(not isinstance(a, str) or a not in devices for a in addresses)
         or len(set(addresses)) != len(addresses)
     ):
         connection.send_error(
             msg_id,
             websocket_api.ERR_INVALID_FORMAT,
-            "Choose between 1 and 50 distinct tracked devices from the Bermuda map.",
+            "Choose up to 50 distinct tracked devices from the Bermuda map.",
             translation_domain=DOMAIN,
             translation_key="map_invalid_devices",
         )
@@ -183,16 +219,23 @@ def websocket_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveCon
     selected = {address: devices[address].address for address in addresses}
 
     @callback
-    def send_snapshot() -> None:
+    def send_snapshot(*, always: bool = False) -> None:
         # The account can lose its administrator role while the page is open.
         if not connection.user.is_admin:
             close()
+            return
+        if not selected and not always:
             return
         now = monotonic_time_coarse()
         connection.send_event(
             msg_id,
             {"devices": [_position(coordinator, address, device_id, now) for address, device_id in selected.items()]},
         )
+
+    @callback
+    def layout_changed() -> None:
+        # A layout sync applies new positions and rooms without reloading the entry.
+        connection.send_event(msg_id, {"layout_changed": True})
 
     @callback
     def unsubscribe() -> None:
@@ -202,15 +245,16 @@ def websocket_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveCon
                 remove()
 
     @callback
-    def close() -> None:
+    def close(code: str = CLOSE_NOT_ENABLED) -> None:
         unsubscribe()
         # A later unsubscribe from the client should succeed without retaining the old coordinator.
         connection.subscriptions[msg_id] = lambda: None
-        connection.send_event(msg_id, {"devices": [], "error": "not_enabled"})
+        connection.send_event(msg_id, {"devices": [], "error": code})
 
     removers = [coordinator.async_add_position_consumer(device_id) for device_id in selected.values()]
     removers.append(coordinator.async_add_listener(send_snapshot))
+    removers.append(async_dispatcher_connect(hass, SIGNAL_LAYOUT_CHANGED, layout_changed))
     subscriptions.add(close)
     connection.subscriptions[msg_id] = unsubscribe
     connection.send_result(msg_id)
-    send_snapshot()
+    send_snapshot(always=True)

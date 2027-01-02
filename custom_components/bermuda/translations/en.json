@@ -39,11 +39,12 @@
     "map_menu": "Open sidebar",
     "map_live": "Live",
     "map_loading": "Connecting…",
+    "map_reconnecting": "Reconnecting…",
     "map_refresh": "Refresh layout",
     "map_error": "Unable to load Bermuda map. Check your connection and administrator access, then refresh.",
     "map_disabled": "Bermuda map is unavailable. Check that trilateration and the sidebar map are enabled, then refresh.",
     "map_floors": "Floors",
-    "map_no_floor": "No floor",
+    "map_no_floor": "Unassigned",
     "map_devices": "Devices",
     "map_search": "Search devices",
     "map_show": "Show on map",
@@ -473,7 +474,7 @@
       "message": "The Bermuda map is not enabled."
     },
     "map_invalid_devices": {
-      "message": "Choose between 1 and 50 distinct tracked devices from the Bermuda map."
+      "message": "Choose up to 50 distinct tracked devices from the Bermuda map."
     },
     "history_off": {
       "message": "Position history is off. Turn it on in Bermuda's options (Position history) first."

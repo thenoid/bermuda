@@ -1,71 +1,15 @@
 import { bounds, fit, pan, scaleBar, toFeet, trimTrail, zoom } from "./map-geometry.js";
-import { drawPlan, escapeText as esc, TRAIL_MS } from "./map-svg.js";
+import { deviceRow, details, selectPrompt, template } from "./map-html.js";
+import { MapSession, noticeText, planView } from "./map-state.js";
+import { drawPlan, TRAIL_MS } from "./map-svg.js";
 
 const colors = ["#2975ed", "#d56420", "#9951dc", "#109787", "#e64e83", "#788833"];
 const maxDevices = 50;
 const hasPoint = fix => Number.isFinite(fix?.x) && Number.isFinite(fix?.y);
-const icon = path => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${path}"/></svg>`;
-const layers = icon("M2 7l10-5 10 5-10 5z M2 12l10 5 10-5 M2 17l10 5 10-5");
-const button = (id, title, path) =>
-  `<button id="${id}" title="${esc(title)}" aria-label="${esc(title)}">${icon(path)}</button>`;
-
-function template(s) {
-  const css = new URL("./map.css", import.meta.url);
-  return `<link rel="stylesheet" href="${css}">
-    <header>
-      ${button("menu", s.menu, "M3 6h18 M3 12h18 M3 18h18")}
-      <h1>${esc(s.title)}</h1>
-      <span id="live" hidden>${esc(s.live)}</span>
-      <div class="units">
-        <button id="m" title="${esc(s.metres)}">m</button>
-        <button id="ft" title="${esc(s.feet)}">ft</button>
-      </div>
-      ${button("refresh", s.refresh, "M20 11a8 8 0 1 0-2 7 M20 4v7h-7")}
-      <button id="toggle" aria-controls="picker" aria-expanded="false">
-        ${icon("M3 6h4m4 0h10 M3 18h10m4 0h4 M7 3v6h4V3z M13 15v6h4v-6z")}${esc(s.devices)}
-      </button>
-    </header>
-    <main>
-      <section class="plan">
-        <div class="floors">${layers}<nav aria-label="${esc(s.floors)}"></nav>
-          <div class="legend" title="${esc(s.scanners)}">
-            <strong>${esc(s.scanners)}</strong>
-            <span class="online">${esc(s.online)}</span><span class="offline">${esc(s.offline)}</span>
-          </div>
-        </div>
-        <div id="viewport">
-          <svg id="map" aria-label="${esc(s.title)}"></svg>
-          <div id="notice" role="status"></div>
-          <div class="tools">
-            <span id="scale"></span>
-            <div class="zoom">
-              ${button("out", s.zoom_out, "M5 12h14")}
-              ${button("in", s.zoom_in, "M5 12h14 M12 5v14")}
-              ${button("fit", s.fit, "M4 9V4h5 M15 4h5v5 M20 15v5h-5 M9 20H4v-5")}
-            </div>
-          </div>
-        </div>
-      </section>
-      <aside>
-        <section id="picker">
-          <div class="heading">
-            <h2>${esc(s.devices)}</h2><span id="count"></span>
-            ${button("close", s.close, "M5 5l14 14 M19 5L5 19")}
-          </div>
-          <label class="search">${icon("M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6")}
-            <input type="search" aria-label="${esc(s.search)}" placeholder="${esc(s.search)}"></label>
-          <div id="list"></div><p id="hint" hidden></p>
-        </section>
-        <section id="details" aria-label="${esc(s.position)}"></section>
-      </aside>
-    </main>`;
-}
-
 class BermudaMapPanel extends HTMLElement {
   root = this.attachShadow({ mode: "open" });
   $ = selector => this.root.querySelector(selector);
   resize = new ResizeObserver(() => this.fitFloor());
-  generation = 0;
   selected = new Set();
   devices = new Map();
 
@@ -89,10 +33,11 @@ class BermudaMapPanel extends HTMLElement {
   start() {
     if (!this.isConnected || !this.strings || !this.connection || this.running) return;
     this.running = true;
-    this.root.innerHTML = template(this.strings);
+    this.session = new MapSession(this.connection, this);
+    this.root.innerHTML = template(this.strings, new URL("./map.css", import.meta.url));
     this.svg = this.$("#map");
     this.resize.observe(this.svg);
-    this.$("#refresh").onclick = this.load;
+    this.$("#refresh").onclick = this.session.refresh;
     this.$("#menu").onclick = () => this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true }));
     this.$("#toggle").onclick = () => this.drawer(!this.hasAttribute("open"));
     this.$("#close").onclick = () => this.drawer(false);
@@ -105,9 +50,9 @@ class BermudaMapPanel extends HTMLElement {
     this.$("#in").onclick = () => this.magnify(1.4);
     this.$("#out").onclick = () => this.magnify(1 / 1.4);
     this.gestures();
-    this.connection.addEventListener?.("ready", this.load);
-    this.connection.addEventListener?.("disconnected", this.offline);
-    this.load();
+    this.connection.addEventListener?.("ready", this.session.resume);
+    this.connection.addEventListener?.("disconnected", this.session.offline);
+    this.session.load();
   }
 
   drawer(open) {
@@ -122,9 +67,9 @@ class BermudaMapPanel extends HTMLElement {
     if (!this.running) return;
     this.running = false;
     this.resize.disconnect();
-    this.connection.removeEventListener?.("ready", this.load);
-    this.connection.removeEventListener?.("disconnected", this.offline);
-    this.stop();
+    this.connection.removeEventListener?.("ready", this.session.resume);
+    this.connection.removeEventListener?.("disconnected", this.session.offline);
+    this.session.close();
     this.clearPlan();
     this.root.replaceChildren();
   }
@@ -139,16 +84,29 @@ class BermudaMapPanel extends HTMLElement {
     this.$("#scale").textContent = "";
   }
 
-  stop() {
-    // A previous request may still be in flight when the selection changes.
-    this.generation++;
-    this.unsubscribe?.();
-    this.unsubscribe = null;
+  get attempts() { return this.session.attempts; }
+  addresses() { return [...this.selected]; }
+
+  onLoad() {
+    this.error = "";
+    this.$("#live").hidden = true;
+    this.$("#notice").textContent = noticeText({ attempts: this.attempts, strings: this.strings });
   }
 
-  offline = () => this.fail();
-  fail(code) {
-    this.stop();
+  onChange() { this.render(); }
+  onSnapshot(fixes) { this.snapshot(fixes); }
+
+  // Keep the plan on screen while Bermuda reloads, but not the old positions.
+  onRetry() {
+    this.error = "";
+    for (const d of this.devices.values()) {
+      d.fix = null;
+      d.trail = [];
+    }
+    this.render();
+  }
+
+  onFail(code) {
     this.error = code === "not_enabled" ? this.strings.disabled : this.strings.error;
     // The session may have lost admin access. Discard the plan as well as the fixes.
     this.clearPlan();
@@ -156,66 +114,41 @@ class BermudaMapPanel extends HTMLElement {
     this.render();
   }
 
-  load = async () => {
-    this.stop();
-    const request = this.generation;
+  onLayout(layout) {
     this.error = "";
-    this.$("#live").hidden = true;
-    this.$("#notice").textContent = this.strings.loading;
+    this.layout = layout;
+    this.units ??= layout.units;
+    // A layout change refetches the plan. Keep the dots and trails until the next update.
+    const previous = this.devices;
+    this.devices = new Map(layout.devices.map((d, i) => {
+      const color = colors[i] || `hsl(${(137 * i) % 360} 65% 48%)`;
+      const { fix = null, trail = [] } = previous.get(d.address) || {};
+      return [d.address, { ...d, color, fix, trail }];
+    }));
     try {
-      const layout = await this.connection.sendMessagePromise({ type: "bermuda/map/layout" });
-      if (request !== this.generation) return;
-      this.layout = layout;
-      this.units ??= layout.units;
-      this.devices = new Map(layout.devices.map((d, i) => {
-        const color = colors[i] || `hsl(${(137 * i) % 360} 65% 48%)`;
-        return [d.address, { ...d, color, trail: [] }];
-      }));
-      try {
-        const saved = JSON.parse(localStorage.getItem(this.storageKey));
-        if (Array.isArray(saved)) this.selected = new Set(saved);
-      } catch { /* Browser storage can be disabled. */ }
-      this.selected = new Set([...this.selected].filter(a => this.devices.has(a)).slice(0, maxDevices));
-      if (!this.selected.has(this.active)) this.active = this.selected.values().next().value;
-      this.buildList();
-      const nav = this.$("nav");
-      nav.replaceChildren();
-      layout.floors.forEach(({ floor_id, name }) => {
-        const tab = document.createElement("button");
-        tab.textContent = floor_id == null ? this.strings.no_floor : name;
-        tab.onclick = () => {
-          const visible = [...this.selected].map(a => this.devices.get(a))
-            .filter(d => hasPoint(d.fix) && d.fix.floor_id === floor_id);
-          if (!visible.some(d => d.address === this.active)) this.active = visible[0]?.address;
-          this.showFloor(floor_id);
-          this.render();
-        };
-        nav.append(tab);
-      });
-      this.showFloor(layout.floors.some(f => f.floor_id === this.floor) ? this.floor : layout.floors[0]?.floor_id);
-      this.subscribe();
-    } catch (err) {
-      if (request === this.generation) this.fail(err.code);
-    }
-  };
-
-  async subscribe() {
-    this.stop();
-    const request = this.generation;
-    this.error = "";
+      const saved = JSON.parse(localStorage.getItem(this.storageKey));
+      if (Array.isArray(saved)) this.selected = new Set(saved);
+    } catch { /* Browser storage can be disabled. */ }
+    this.selected = new Set([...this.selected].filter(a => this.devices.has(a)).slice(0, maxDevices));
+    if (!this.selected.has(this.active)) this.active = this.selected.values().next().value;
+    this.buildList();
+    const nav = this.$("nav");
+    nav.replaceChildren();
+    layout.floors.forEach(({ floor_id, name }) => {
+      const tab = document.createElement("button");
+      tab.textContent = floor_id == null ? this.strings.no_floor : name;
+      tab.onclick = () => {
+        const visible = [...this.selected].map(a => this.devices.get(a))
+          .filter(d => hasPoint(d.fix) && d.fix.floor_id === floor_id);
+        if (!visible.some(d => d.address === this.active)) this.active = visible[0]?.address;
+        this.showFloor(floor_id);
+        this.render();
+      };
+      nav.append(tab);
+    });
+    const { floor, fit } = planView({ floors: layout.floors, floor: this.floor, view: this.view });
+    this.showFloor(floor, fit);
     this.render();
-    if (!this.selected.size) return;
-    try {
-      const unsubscribe = await this.connection.subscribeMessage(event => {
-        if (request !== this.generation) return;
-        if (event.error) this.fail(event.error);
-        else this.snapshot(event.devices);
-      }, { type: "bermuda/map/subscribe", addresses: [...this.selected] });
-      if (request === this.generation) this.unsubscribe = unsubscribe;
-      else unsubscribe();
-    } catch (err) {
-      if (request === this.generation) this.fail(err.code);
-    }
   }
 
   snapshot(fixes) {
@@ -241,9 +174,7 @@ class BermudaMapPanel extends HTMLElement {
       const row = document.createElement("div");
       row.className = "device";
       row.style.setProperty("--device", d.color);
-      row.innerHTML = `<button title="${esc(d.name)}"><i></i>
-        <span><strong>${esc(d.name)}</strong><small></small></span></button>
-        <input type="checkbox" aria-label="${esc(this.strings.show)} · ${esc(d.name)}">`;
+      row.innerHTML = deviceRow(d, this.strings);
       d.row = row;
       d.check = row.querySelector("input");
       d.check.checked = this.selected.has(d.address);
@@ -282,7 +213,8 @@ class BermudaMapPanel extends HTMLElement {
     }
     try { localStorage.setItem(this.storageKey, JSON.stringify([...this.selected])); } catch { /* Optional. */ }
     this.filter();
-    this.subscribe();
+    this.render();
+    this.session.select();
   }
 
   select(address) {
@@ -293,14 +225,14 @@ class BermudaMapPanel extends HTMLElement {
     this.render();
   }
 
-  showFloor(id) {
+  showFloor(id, fit = true) {
     this.floor = id;
     const onFloor = item => item.floor_id === id;
     this.rooms = this.layout.rooms.filter(onFloor);
     this.scanners = this.layout.scanners.filter(onFloor);
     this.$("nav").querySelectorAll("button").forEach((tab, i) =>
       tab.setAttribute("aria-pressed", onFloor(this.layout.floors[i])));
-    this.fitFloor();
+    if (fit) this.fitFloor();
   }
 
   fitFloor() {
@@ -375,9 +307,9 @@ class BermudaMapPanel extends HTMLElement {
 
   render() {
     const s = this.strings;
-    this.$("#live").hidden = !!this.error || !this.selected.size;
-    this.$("#notice").textContent = this.error || (!this.layout?.scanners.length ? s.no_positions :
-      !this.selected.size ? s.pick : "");
+    this.$("#live").hidden = !!this.error || !!this.attempts || !this.selected.size;
+    this.$("#notice").textContent = noticeText({ error: this.error, attempts: this.attempts, layout: this.layout,
+      selected: this.selected.size, strings: s });
     this.$("#count").textContent = s.selected.replace("{count}", this.selected.size);
     for (const unit of ["m", "ft"]) this.$("#" + unit).setAttribute("aria-pressed", unit === this.units);
     for (const d of this.devices.values()) {
@@ -389,29 +321,13 @@ class BermudaMapPanel extends HTMLElement {
       if (summary.textContent !== description) summary.textContent = description;
     }
     const current = this.devices.get(this.active);
-    const details = this.$("#details");
-    const content = current ? this.details(current) : `<p>${esc(s.select)}</p>`;
-    if (details.innerHTML !== content) details.innerHTML = content;
+    const panel = this.$("#details");
+    const content = current ? details({
+      device: current, description: this.description(current), fix: hasPoint(current.fix) ? current.fix : null,
+      scanners: this.layout.scanners, distance: this.distance, strings: s,
+    }) : selectPrompt(s);
+    if (panel.innerHTML !== content) panel.innerHTML = content;
     this.draw();
-  }
-
-  details(d) {
-    const s = this.strings;
-    const heading = `<div class="heading" style="--device:${d.color}"><i></i>
-      <h2>${esc(d.name)}</h2><span>${esc(this.description(d))}</span></div>`;
-    const fix = d.fix;
-    if (!hasPoint(fix)) return heading;
-    const anchors = fix.anchors.map(a => {
-      const scanner = this.layout.scanners.find(sc => sc.address === a.address);
-      return `<li><span>${esc(scanner?.name || a.address)}</span><strong>${this.distance(a.distance)}</strong></li>`;
-    });
-    return `${heading}
-      <div class="metrics">
-        <div>X<strong>${this.distance(fix.x)}</strong></div>
-        <div>Y<strong>${this.distance(fix.y)}</strong></div>
-        <div>${esc(s.accuracy)}<strong>± ${this.distance(fix.accuracy)}</strong></div>
-      </div>
-      <div class="anchors"><h3>${esc(s.anchors)} · ${anchors.length}</h3><ul>${anchors.join("")}</ul></div>`;
   }
 
   draw() {
