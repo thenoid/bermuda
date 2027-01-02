@@ -34,7 +34,42 @@
     "layout_unpinned_many": "{count} scanners are not pinned in NeonPlan: {names}.",
     "layout_removed": "No longer in NeonPlan, removed: {names}.",
     "layout_manual_positions": "Scanner positions kept from the manual editor: {names}.",
-    "layout_manual_rooms": "Room shapes kept from the manual editor: {names}."
+    "layout_manual_rooms": "Room shapes kept from the manual editor: {names}.",
+    "map_title": "Bermuda map",
+    "map_menu": "Open sidebar",
+    "map_live": "Live",
+    "map_loading": "Connecting…",
+    "map_refresh": "Refresh layout",
+    "map_error": "Unable to load Bermuda map. Check your connection and administrator access, then refresh.",
+    "map_disabled": "Bermuda map is unavailable. Check that trilateration and the sidebar map are enabled, then refresh.",
+    "map_floors": "Floors",
+    "map_no_floor": "No floor",
+    "map_devices": "Devices",
+    "map_search": "Search devices",
+    "map_show": "Show on map",
+    "map_close": "Close",
+    "map_selected": "{count} selected",
+    "map_no_match": "No matching devices",
+    "map_no_devices": "Choose devices to track in Bermuda options.",
+    "map_pick": "Pick devices to show",
+    "map_limit": "You can show up to 50 devices at once.",
+    "map_waiting": "Waiting for a position",
+    "map_stale": "No recent position",
+    "map_insufficient": "Too few scanners",
+    "map_available": "Position available",
+    "map_select": "Select a device to see its position and scanner distances.",
+    "map_position": "Position",
+    "map_accuracy": "Accuracy",
+    "map_anchors": "Anchors",
+    "map_no_positions": "Set scanner positions in Bermuda options to see them here.",
+    "map_online": "Online",
+    "map_offline": "Offline",
+    "map_scanners": "Scanners",
+    "map_metres": "Metres",
+    "map_feet": "Feet",
+    "map_fit": "Fit to floor",
+    "map_zoom_in": "Zoom in",
+    "map_zoom_out": "Zoom out"
   },
   "config": {
     "step": {
@@ -180,11 +215,13 @@
         "description": "{override}Experimental. Bermuda can estimate a rough x/y position for each tracked device from its distances to scanners whose positions you enter here. Expect errors of a few metres: it is meant for a dot on a floorplan, not better room tracking. Calibrate your RSSI offsets first.\n\nUse one set of coordinates in metres for the whole home (the same origin on every floor). Only scanners on the same floor as a device's current Area are used, so each floor needs at least 3 placed scanners. Give each placed scanner an `x` and a `y` in metres (as indented `x: 1.5` and `y: 4` lines under its name), and set unplaced scanners to `null`. Click Submit to preview, and tick Save and Close to save.\n\n{suffix}",
         "data": {
           "trilat_enabled": "Enable trilateration",
+          "map_panel": "Show Bermuda map in the sidebar",
           "scanner_positions": "Scanner positions (metres)",
           "save_and_close": "Save and Close"
         },
         "data_description": {
           "trilat_enabled": "Estimate positions for tracked devices. Off by default; when off nothing else changes.",
+          "map_panel": "When trilateration is on, administrators can view rooms, scanners and live device positions by floor. Edit the layout in Bermuda options.",
           "scanner_positions": "One row per scanner, by name. Scanners that are offline keep their saved position. Set a row to `null` to remove a position.",
           "save_and_close": "Leave unticked to preview your changes; tick and Submit to save them."
         }
@@ -432,6 +469,12 @@
     }
   },
   "exceptions": {
+    "map_not_enabled": {
+      "message": "The Bermuda map is not enabled."
+    },
+    "map_invalid_devices": {
+      "message": "Choose between 1 and 50 distinct tracked devices from the Bermuda map."
+    },
     "history_off": {
       "message": "Position history is off. Turn it on in Bermuda's options (Position history) first."
     },

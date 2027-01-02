@@ -10,7 +10,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from homeassistant.core import ServiceCall, callback
@@ -20,7 +20,7 @@ from homeassistant.helpers.entity_registry import async_migrate_entries
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.loader import BASE_PRELOAD_PLATFORMS
 
-from . import history
+from . import history, map_panel
 from .calibration_capture import async_remove_store
 from .const import _LOGGER, CONF_DEVICES, DOMAIN, PLATFORMS, STARTUP_MESSAGE
 from .coordinator import BermudaDataUpdateCoordinator
@@ -28,6 +28,8 @@ from .neonplan_sync import LayoutSync
 from .util import mac_math_offset, mac_norm
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.device_registry import DeviceEntry
@@ -41,6 +43,7 @@ class BermudaData:
 
     coordinator: BermudaDataUpdateCoordinator
     layout_sync: LayoutSync
+    map_subscriptions: set[Callable[[], None]] = field(default_factory=set)
 
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -140,6 +143,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: BermudaConfigEntry) -> b
     await coordinator.async_start_history()
 
     try:
+        await map_panel.async_setup_panel(hass, entry)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     except BaseException:
         # A failed setup is never unloaded, so stop the recorder here.

@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bermuda map preview</title>
+<style>
+  html, body { margin: 0; height: 100%; }
+  .dark {
+    color-scheme: dark;
+    --primary-color: #83b6ff;
+    --primary-text-color: #e7edf5;
+    --secondary-text-color: #acb9c9;
+    --primary-background-color: #101720;
+    --card-background-color: #1b2533;
+    --divider-color: #334152;
+    --success-color: #2db297;
+    --error-color: #e46b55;
+  }
+</style>
+<body>
+<bermuda-map-panel></bermuda-map-panel>
+<!-- Open this file with Chrome --allow-file-access-from-files so local ES modules can load.
+     Add ?dark for night mode, ?empty for no selection, or ?error to exercise the retry state. -->
+<script type="module">
+  import "../../custom_components/bermuda/frontend/bermuda-map-panel.js";
+
+  const params = new URLSearchParams(location.search);
+  document.body.classList.toggle("dark", params.has("dark"));
+  const { common } = await (await fetch("../../custom_components/bermuda/translations/en.json")).json();
+  const strings = Object.fromEntries(Object.entries(common).map(([k, text]) => [k.slice(4), text]));
+  const floors = ["Ground", "Upper"].map((name, level) => ({ name, level, floor_id: name }));
+  const rooms = [
+    [[0,0], [6,0], [6,5], [0,5]],
+    [[6,0], [14,0], [14,4], [10,4], [10,5], [6,5]],
+    [[0,5], [6,5], [6,9], [0,9]],
+    [[6,5], [10,5], [10,4], [13,4], [13,9], [6,9]],
+    [[0,0], [7,0], [7,8], [0,8]],
+    [[7,0], [13,0], [13,8], [7,8]],
+  ].map((points, i) => ({
+    points, area_id: String(i), name: "Room " + "ABCDEF"[i], floor_id: i < 4 ? "Ground" : "Upper",
+  }));
+  const scanners = [
+    [0.6,0.6], [5.4,4.4], [13.4,0.6], [12.4,8.4], [0.6,8.4], [0.5,0.5], [6.4,7.4], [12.5,0.5],
+  ].map(([x, y], i) => ({
+    name: `Scanner ${i + 1}`, address: `scanner-${i}`, floor_id: i < 5 ? "Ground" : "Upper", online: i !== 4, x, y,
+  }));
+  const devices = ["Demo Phone", "Demo Watch", "Demo Tag"].map((name, i) => ({
+    name, address: `demo-${i}`, published: true,
+  }));
+  const layout = { floors, rooms, scanners, devices, units: "m", version: "preview" };
+  const connection = {
+    async sendMessagePromise() {
+      if (params.has("error")) throw { code: "not_enabled" };
+      return layout;
+    },
+    async subscribeMessage(cb, { addresses }) {
+      const update = () => {
+        const t = performance.now() / 4400;
+        const positions = [
+          [8.5 + 1.25 * Math.cos(t), 2.5 + Math.sin(t), 1.18, rooms[1]],
+          [2.4 + Math.cos(t + 2), 6.6 + Math.sin(t + 2), 0.95, rooms[2]],
+          [4 + Math.cos(t), 4 + Math.sin(t), 1.3, rooms[4]],
+        ];
+        const fixes = addresses.map(address => {
+          const [x, y, accuracy, room] = positions[devices.findIndex(d => d.address === address)];
+          const { floor_id, name: area } = room;
+          const anchors = scanners.filter(s => s.online && floor_id === s.floor_id).map(s => ({
+            address: s.address, distance: Math.hypot(s.x - x, s.y - y),
+          }));
+          return { address, x, y, accuracy, area, floor_id, anchors, status: "ok" };
+        });
+        cb({ devices: fixes });
+      };
+      update();
+      const timer = setInterval(update, 500);
+      return () => clearInterval(timer);
+    },
+  };
+  const panel = document.querySelector("bermuda-map-panel");
+  localStorage.setItem("bermuda-map:preview", JSON.stringify(params.has("empty") ? [] : devices.map(d => d.address)));
+  panel.panel = { config: { strings } };
+  panel.narrow = innerWidth <= 820;
+  panel.hass = { connection, user: { id: "preview" } };
+</script>
+</body>
+</html>

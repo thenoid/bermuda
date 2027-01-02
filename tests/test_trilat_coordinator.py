@@ -30,6 +30,7 @@ from custom_components.bermuda.const import (
     CONF_GEO_LATITUDE,
     CONF_GEO_LONGITUDE,
     CONF_HISTORY_DEVICES,
+    CONF_MAP_PANEL,
     CONF_MAX_RADIUS,
     CONF_MAX_VELOCITY,
     CONF_ROOM_POLYGONS,
@@ -76,8 +77,17 @@ async def test_trilat_options_reach_the_coordinator(hass: HomeAssistant):
 async def test_trilat_options_default_off(hass: HomeAssistant):
     coordinator = await _setup(hass)
     assert coordinator.options[CONF_TRILAT_ENABLED] is False
+    assert coordinator.options[CONF_MAP_PANEL] is False
     assert coordinator.options[CONF_SCANNER_POSITIONS] == {}
     assert coordinator._trilat_anchors == {}
+
+
+async def test_map_panel_option_reaches_coordinator_only(hass: HomeAssistant):
+    """Retain the sidebar setting without adding it to trilateration diagnostics."""
+    coordinator = await _setup(hass, {CONF_MAP_PANEL: True})
+    assert coordinator.options[CONF_MAP_PANEL] is True
+    diagnostics = await async_get_config_entry_diagnostics(hass, coordinator.config_entry)
+    assert not any(key.startswith("map_") for key in diagnostics["trilateration"])
 
 
 # --- the update loop hook --------------------------------------------------------
