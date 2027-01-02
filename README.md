@@ -96,7 +96,9 @@ for any person/user.
 > - Saved RSSI offsets now follow a scanner whose address changes (see
 >   [Scanner identity](#scanner-identity-addresses-that-change)).
 > - Saving **Calibration 2: Scanner RSSI Offsets** keeps the offsets of
->   scanners that are offline, instead of dropping them.
+>   scanners that are offline, instead of dropping them. A bad (non-numeric)
+>   value is now a form error, and a deleted or renamed row no longer breaks
+>   the save: that scanner keeps its saved offset.
 > - The per-scanner distance sensors (filtered and raw) now have their `area_id`,
 >   `area_name`, `area_scanner_mac` and `area_scanner_name` attributes (they
 >   were always missing before).

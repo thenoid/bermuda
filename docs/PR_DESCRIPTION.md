@@ -24,12 +24,19 @@ Optional extras, each off by default and each built on the position:
   HA's map, leaving the existing tracker untouched (#761).
 - **Position history**: an SQLite file or InfluxDB, with a `record_marker`
   action and an offline evaluation script for measuring accuracy.
+- **NeonPlan 3D layout source**: read the scanner positions and room shapes
+  from a [NeonPlan 3D](https://github.com/Mastershort/neonplan3d) plan in the
+  same HA install, read-only, instead of typing them in.
+- **Bermuda map**: an admin-only, read-only sidebar panel that draws each
+  floor's scanners, room shapes and the live position of chosen devices.
 
-Three smaller changes affect every user (see [Behaviour changes](#behaviour-changes-for-existing-users)):
+A few smaller changes affect every user (see [Behaviour changes](#behaviour-changes-for-existing-users)):
 per-scanner RSSI offsets now follow a scanner whose address changes, the
-Calibration 2 save no longer drops offsets of offline scanners, and the
+Calibration 2 save no longer drops offsets of offline scanners, the
 per-scanner distance sensors now carry their `area_id`, `area_name`,
-`area_scanner_mac` and `area_scanner_name` attributes.
+`area_scanner_mac` and `area_scanner_name` attributes, and
+`bermuda.dump_devices` gains a description and UI selectors (its
+`configured_devices` form default now matches the code's `false`).
 
 ## Why
 
@@ -51,10 +58,14 @@ scanner, through room shapes.
 
 - Every new option defaults to off or empty: `trilat_enabled` False,
   `scanner_positions` {}, `room_polygons` {}, `floor_vote` False,
-  `history_backend` "off", `history_devices` [], `geo_enabled` False.
+  `history_backend` "off", `history_devices` [], `geo_enabled` False,
+  `layout_source` "manual", `map_panel` False.
 - With trilateration off, the position step does not run, no Position,
   Position area or Map position entities are created, and entities created
   earlier are removed from the registry when the option is turned off again.
+  The Bermuda map panel is registered only while both `trilat_enabled` and
+  `map_panel` are on, and NeonPlan's files are read only while
+  `layout_source` is "neonplan".
 - The area race was extracted into `area_selection.py` as a pure refactor,
   pinned first by characterization tests
   (`tests/test_area_selection.py`), before the floor vote was added behind its
@@ -71,6 +82,13 @@ scanner, through room shapes.
 `sqlite3`, `dataclasses`, ...). InfluxDB is written with line protocol over
 HA's shared aiohttp session; there is no client library. numpy is not used,
 so nothing heavy is imported on the event loop.
+
+The only manifest change is `after_dependencies`
+`["frontend", "http", "panel_custom", "websocket_api"]`, for the map panel
+(all four are part of HA's default setup; none is a new requirement). The
+NeonPlan source needs no manifest entry: it only reads NeonPlan's files. The
+map panel is plain ES modules in `frontend/`, with no build step and nothing
+downloaded.
 
 ## Architecture
 
@@ -95,6 +113,9 @@ Pure modules (no Home Assistant imports, importable by the offline script):
   consecutive fixes).
 - `geo.py`: local metres to latitude/longitude on a tangent plane (anchor,
   rotation, y-down; positions are always metres, so there is no scale).
+- `neonplan.py`: reads the layout fields of a NeonPlan 3D plan (scanner pins,
+  room and outdoor-area outlines, floor links), with NeonPlan's own size
+  limits. NeonPlan `x`/`z` become Bermuda `x`/`y`.
 
 Home Assistant side:
 
@@ -134,6 +155,22 @@ Home Assistant side:
 - `calibration_capture.py`: the calibration actions and their persistent
   store (an HA `Store`, removed with the config entry).
 - `config_flow.py`: the new options steps; the Calibration 2 save now merges.
+- `neonplan_sync.py`: the NeonPlan layout source. Reads NeonPlan's stores in
+  the executor (never writes them), matches rooms to HA areas and pins to
+  scanners through HA's floor, area, device and entity registries, and merges
+  the result into `scanner_positions` and `room_polygons`. It records which
+  entries it owns (`neonplan_owned`), so manual entries are left alone and a
+  removed pin or room removes only its own entry. The options step previews
+  the same merge; a one-minute check and `bermuda.sync_layout` apply it
+  without a reload.
+- `map_panel.py`, `map_websocket.py`, `frontend/`: the Bermuda map. An
+  admin-only custom panel (`panel_custom`, `require_admin`) served from a
+  static path, and two admin-only websocket commands: `bermuda/map/layout`
+  (placed scanners, room shapes and tracked devices) and
+  `bermuda/map/subscribe` (an initial snapshot, then one event per
+  coordinator update, for up to 50 chosen devices). A subscription marks its
+  devices as used, so they are solved while the page is open, and releases
+  them when it closes. Only published fixes are sent.
 - `scripts/trilat_eval.py`: offline evaluation of a history file against the
   markers, with `--replay` to re-solve with other settings.
 
@@ -147,10 +184,14 @@ Home Assistant side:
 | Trilateration: scanner positions | `trilat_enabled` (False), `scanner_positions` ({}) |
 | Room shapes (Position area) | `room_polygons` ({}) |
 | Position history | `history_backend` ("off"), `history_devices` ([]), `history_retention_days` (7), `history_max_size_mb` (256), `history_influx_url`, `history_influx_org`, `history_influx_bucket`, `history_influx_token`, `history_influx_verify_ssl` (True) |
+| Layout source | `layout_source` ("manual"; or "neonplan"), `neonplan_plan` ("main") |
+| Trilateration: scanner positions | `map_panel` (False): show the Bermuda map in the sidebar |
 | Map output (latitude/longitude) | `geo_enabled` (False), `geo_latitude` / `geo_longitude` (None: HA's home location), `geo_rotation` (0), `geo_y_down` (True) |
 
-Plus `scanner_identities` ({}), written alongside `rssi_offsets`. All keys are
-in the coordinator's defaults and its options whitelist.
+Plus `scanner_identities` ({}), written alongside `rssi_offsets`, and
+`neonplan_owned` (the scanner positions and room shapes the NeonPlan source
+manages), written by the sync. All keys are in the coordinator's defaults and
+its options whitelist.
 
 **Entities** (all disabled by default, all per tracked device):
 
@@ -170,6 +211,13 @@ coordinator while they are added to HA, so the set is not rebuilt per cycle.
 - `bermuda.record_marker`: a ground-truth marker in the position history.
 - `bermuda.calibration_capture`, `bermuda.calibration_status`,
   `bermuda.calibration_solve` (`apply: true` saves), `bermuda.calibration_clear`.
+- `bermuda.sync_layout`: read the NeonPlan plan now (an optional response
+  lists counts and problems, without coordinates; manual mode changes
+  nothing).
+
+**Sidebar panel**: **Bermuda map**, admin-only and read-only, while
+`trilat_enabled` and `map_panel` are on. Its websocket commands
+(`bermuda/map/layout`, `bermuda/map/subscribe`) are admin-only too.
 
 **Diagnostics** gain `trilateration` (counts only) and `position_history`
 (backend kind and counters, no URL, token or positions).
@@ -193,8 +241,15 @@ These apply whether or not trilateration is enabled:
   suggesting a re-save.
 - **Calibration 2 save merges** into the saved offsets instead of rebuilding
   them from the scanners that are online: offline scanners keep their
-  offsets, a deleted or renamed row no longer raises `KeyError`, and a
-  non-numeric value is a form error instead of an exception.
+  offsets, a deleted or renamed row no longer raises `KeyError` (that
+  scanner keeps its saved offset), and a non-numeric value is a form error
+  instead of an exception.
+- **`bermuda.dump_devices`** gains a description and UI selectors for its
+  fields (text for `addresses`, booleans for `configured_devices` and
+  `redact`), and the `configured_devices` form default in `services.yaml`
+  changes from `true` to `false`. The code always defaulted to `false`, so a
+  call that leaves the field out behaves as before; only the pre-filled value
+  in **Developer tools > Actions** changes to match it.
 - **Per-scanner distance sensors** (filtered and raw) now return their
   `area_id`, `area_name`, `area_scanner_mac` and `area_scanner_name` attributes. The old `hasattr(advert, "source")` check was
   always false.
@@ -204,6 +259,10 @@ These apply whether or not trilateration is enabled:
   `position_*` and floor vote fields (plus each scanner's resolved
   `rssi_offset`), and the options menu and Global Options gain the new (off)
   entries.
+- **`bermuda.calibration_solve` no longer accepts `same_floor_only`**
+  (earlier builds of this branch only; the action is new in this PR). Only
+  pairs on the same floor are ever used, so the field was removed; a script
+  or automation that still passes it now fails validation.
 - CI: test requirements are re-resolved against HA's
   `package_constraints.txt` (upstream CI failed because a newer habluetooth
   dropped a function the pytest fixtures patch), and the workflow can be run
@@ -221,6 +280,9 @@ These apply whether or not trilateration is enabled:
   and deleted when the entry is removed.
 - The SQLite history lives at `<config>/bermuda/position_history.sqlite`
   (schema version 1); it is only created when the SQLite backend is chosen.
+- NeonPlan is never written to. Switching `layout_source` back to "manual"
+  stops syncing and keeps the current layout as manual entries; if the plan
+  is missing or unreadable, the last saved layout stays in use.
 
 ## Testing
 
@@ -244,7 +306,10 @@ These apply whether or not trilateration is enabled:
   exist) for: the options and config flow steps and form fields, as shown by
   HA's flow manager (and that each step's placeholders are filled); flow error
   codes and abort reasons read from the source (`errors[...] = ...`,
-  `errors = {...}`, `errors={...}` and `async_abort(reason=...)`, per flow);
+  `errors = {...}` (plain, annotated or `|=`), `errors.update(...)`,
+  `errors={...}`, `async_abort(reason=...)`, and the reasons HA's helpers
+  abort with on their own, such as `already_configured` and
+  `already_in_progress`, per flow);
   `translation_key=` arguments (exceptions, repair issues, selectors); entity
   translation keys, whether a class attribute or set in a method such as
   `__init__`; and the services, against `services.yaml`. Strings already
@@ -262,6 +327,16 @@ These apply whether or not trilateration is enabled:
 - `tests/test_services_yaml.py` compares `services.yaml` with the registered
   service schemas and `en.json`; `tests/test_position_consistency.py` pins
   one stale rule and one rate limit across the position entities.
+- NeonPlan: the reader on made-up plans (per-floor size limits, floor links,
+  outdoor areas, malformed, corrupt and oversize stores), the merge and
+  ownership rules (manual entries kept, relinked and removed rooms, scanners
+  that change address), the options preview, the periodic check and
+  `sync_layout`.
+- Bermuda map: the panel's registration and removal with the options and on
+  unload, the admin-only websocket commands (the layout, subscriptions and
+  their address checks, losing admin access, releasing devices on close),
+  and the frontend's geometry and SVG modules with
+  `node --test tests/frontend/*.test.mjs` (run by `tests/test_frontend_js.py`).
 - Not yet done: the field walkthrough below on a real install.
 
 ## Known limitations
@@ -336,6 +411,11 @@ Before promoting anything out of "experimental", on at least one real install:
       InfluxDB URL, organisation or bucket.
 - [ ] With SQLite history on, make an HA backup and check the log shows no
       history errors and recording carries on afterwards.
+- [ ] If NeonPlan 3D is installed: switch the layout source to NeonPlan,
+      check the preview's room and scanner counts, then move a pin and check
+      the position follows within a minute (or after `sync_layout`).
+- [ ] Open the Bermuda map as an admin and check the dots match the Position
+      sensors, and that a non-admin user does not get the panel.
 
 ## Suggested PR split
 
@@ -352,5 +432,10 @@ Before promoting anything out of "experimental", on at least one real install:
 7. Calibration helper.
 8. Room shapes and the Position area sensor.
 9. Map position tracker.
+10. NeonPlan 3D layout source and `bermuda.sync_layout` (needs 4 and 8: it
+    fills `scanner_positions` and `room_polygons`).
+11. The Bermuda map panel and its websocket commands, with the
+    `after_dependencies` manifest change (needs 4; shows room shapes when 8
+    is in).
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
