@@ -11,8 +11,11 @@ Each check goes both ways (everything used has text, and every text is used):
   never shows.
 - Flow errors and aborts, read from the source (ast): in config_flow.py,
   ``errors[...] = ...`` and ``self._errors[...] = ...``, ``errors = {...}``
-  dict literals, ``errors={...}`` keyword arguments and
-  ``async_abort(reason=...)``, each counted for the config flow when inside
+  dict literals (plain, annotated or ``|=``), ``errors.update(...)``,
+  ``errors={...}`` keyword arguments, ``async_abort(reason=...)`` and the
+  reasons HA's helpers abort with on their own (``already_configured`` from
+  ``_abort_if_unique_id_configured``, ``already_in_progress`` from
+  ``async_set_unique_id``), each counted for the config flow when inside
   the ConfigFlow class and for the options flow otherwise, plus the
   ``ERROR_*`` codes of rooms.py and history_influx.py (options flow).
 - ``translation_key=`` arguments (exceptions, repair issues and selector
@@ -70,6 +73,12 @@ UPSTREAM_CONFIG_ERRORS = {"auth"}
 # so there is no en.json key for it; the frontend shows a code it cannot translate as it is.
 UPSTREAM_LITERAL_ERRORS = {"The selected scanner hasn't (yet) seen this device."}
 PLACEHOLDER = re.compile(r"\{(\w+)\}")
+# Home Assistant's own flow helpers that abort with a fixed reason, which the integration must translate.
+IMPLICIT_ABORTS = {
+    "_abort_if_unique_id_configured": {"already_configured"},
+    "_async_abort_entries_match": {"already_configured"},
+    "async_set_unique_id": {"already_in_progress"},  # another flow with the same unique id is running
+}
 
 
 async def _open_step(hass: HomeAssistant, entry: MockConfigEntry, step: str, *then: dict):
@@ -213,8 +222,10 @@ def _flow_codes_in_code(trees=None) -> dict[str, dict[str, set[str]]]:
     Every error code and abort reason each flow can show, by flow ("config", "options") and kind ("error", "abort").
 
     Errors: ``errors[...] = ...`` (also ``self._errors``), ``errors = {...}``
-    and ``errors={...}`` in config_flow.py, plus the error modules' ``ERROR_*``
-    codes. Aborts: ``async_abort(reason=...)`` in config_flow.py.
+    (also annotated, or ``|=``), ``errors.update(...)`` and ``errors={...}`` in
+    config_flow.py, plus the error modules' ``ERROR_*`` codes. Aborts:
+    ``async_abort(reason=...)`` in config_flow.py, and the fixed reasons of
+    HA's helpers that abort on their own (``IMPLICIT_ABORTS``).
     """
     trees = list(_source_trees() if trees is None else trees)
     constants: dict[str, str] = {}
@@ -236,22 +247,41 @@ def _flow_codes_in_code(trees=None) -> dict[str, dict[str, set[str]]]:
                 seen.add(id(node))
                 values: list[ast.AST] = []
                 kind = "error"
-                if isinstance(node, ast.Assign):
-                    for target in node.targets:
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                    # errors[...] = x, errors = {...}, errors: dict[str, str] = {...}, errors |= {...}
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for target in targets:
                         if isinstance(target, ast.Subscript) and _is_errors_target(target.value):
                             values.append(node.value)
                         elif _is_errors_target(target) and isinstance(node.value, ast.Dict):
                             values.extend(node.value.values)
                 elif isinstance(node, ast.Call):
+                    method = getattr(node.func, "attr", None)
+                    if method == "update" and _is_errors_target(node.func.value):
+                        # errors.update({...}) and errors.update(key=code)
+                        values.extend(v for arg in node.args if isinstance(arg, ast.Dict) for v in arg.values)
+                        values.extend(keyword.value for keyword in node.keywords if keyword.arg is not None)
+                    if method in IMPLICIT_ABORTS and not _disabled_by_keyword(node, method):
+                        codes[flow]["abort"] |= IMPLICIT_ABORTS[method]
                     for keyword in node.keywords:
                         if keyword.arg == "errors" and isinstance(keyword.value, ast.Dict):
                             values.extend(keyword.value.values)
-                        elif keyword.arg == "reason" and getattr(node.func, "attr", None) == "async_abort":
+                        elif keyword.arg == "reason" and method == "async_abort":
                             kind = "abort"
                             values.append(keyword.value)
                 for value in values:
                     codes[flow][kind] |= _resolve(value, tree, func, constants)
     return codes
+
+
+def _disabled_by_keyword(call: ast.Call, method: str) -> bool:
+    """``async_set_unique_id(..., raise_on_progress=False)`` never aborts."""
+    if method != "async_set_unique_id":
+        return False
+    return any(
+        keyword.arg == "raise_on_progress" and isinstance(keyword.value, ast.Constant) and keyword.value.value is False
+        for keyword in call.keywords
+    )
 
 
 def _instance_attr_strings(tree: ast.Module, attr: str, constants: dict[str, str] | None = None) -> dict[str, set[str]]:
@@ -341,6 +371,19 @@ async def test_config_flow_steps_errors_and_aborts(hass: HomeAssistant):
     aborted = await manager.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
     assert aborted["type"] == FlowResultType.ABORT
     assert aborted["reason"] in EN["config"]["abort"]
+
+
+async def test_implicit_aborts_are_translated(hass: HomeAssistant):
+    """A second Bluetooth discovery while the first is open aborts (already_in_progress) with text."""
+    manager = hass.config_entries.flow
+    context = {"source": config_entries.SOURCE_BLUETOOTH}
+    first = await manager.async_init(DOMAIN, context=context, data=None)
+    assert first["type"] == FlowResultType.FORM, first
+    second = await manager.async_init(DOMAIN, context=context, data=None)
+    assert second["type"] == FlowResultType.ABORT
+    assert second["reason"] == "already_in_progress"
+    assert EN["config"]["abort"][second["reason"]]
+    manager.async_abort(first["flow_id"])
 
 
 def test_options_errors_have_text_and_none_are_orphaned():
@@ -435,12 +478,18 @@ def test_the_source_scanners_find_every_form_they_look_for():
             class Flow(config_entries.ConfigFlow, domain="x"):
                 async def async_step_user(self, user_input=None):
                     self._errors["base"] = "config_subscript"
+                    errors: dict[str, str] = {"base": "annotated_dict"}
+                    errors.update({"a": "update_dict"}, b="update_keyword")
+                    errors |= {"c": "augmented_dict"}
+                    await self.async_set_unique_id("x")
+                    self._abort_if_unique_id_configured()
                     return self.async_abort(reason="config_abort")
 
             class Options(OptionsFlowWithConfigEntry):
                 async def async_step_init(self, user_input=None):
                     errors = {"base": "dict_assignment"}
                     errors["field"] = MADE_UP_CODE
+                    await self.async_set_unique_id("x", raise_on_progress=False)
                     if user_input:
                         return self.async_abort(reason="options_abort")
                     return self.async_show_form(step_id="init", errors={"other": "dict_keyword"})
@@ -454,7 +503,10 @@ def test_the_source_scanners_find_every_form_they_look_for():
         )
     )
     assert _flow_codes_in_code([("config_flow.py", tree)]) == {
-        "config": {"error": {"config_subscript"}, "abort": {"config_abort"}},
+        "config": {
+            "error": {"config_subscript", "annotated_dict", "update_dict", "update_keyword", "augmented_dict"},
+            "abort": {"config_abort", "already_configured", "already_in_progress"},
+        },
         "options": {"error": {"dict_assignment", "from_a_constant", "dict_keyword"}, "abort": {"options_abort"}},
     }
     assert _instance_attr_strings(tree, "translation_key") == {"Sensor": {"instance_key", "other_instance_key"}}

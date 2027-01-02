@@ -96,7 +96,9 @@ for any person/user.
 > - Saved RSSI offsets now follow a scanner whose address changes (see
 >   [Scanner identity](#scanner-identity-addresses-that-change)).
 > - Saving **Calibration 2: Scanner RSSI Offsets** keeps the offsets of
->   scanners that are offline, instead of dropping them.
+>   scanners that are offline, instead of dropping them. A bad (non-numeric)
+>   value is now a form error, and a deleted or renamed row no longer breaks
+>   the save: that scanner keeps its saved offset.
 > - The per-scanner distance sensors (filtered and raw) now have their `area_id`,
 >   `area_name`, `area_scanner_mac` and `area_scanner_name` attributes (they
 >   were always missing before).
@@ -154,7 +156,7 @@ The parts, in the order you would set them up:
 - There is no z (height). Each floor is solved on its own, in the same x/y
   frame, using only the placed scanners on the floor of the device's current
   Area. A scanner whose Area has no Floor is only used for devices whose Area
-  has no Floor either (a garage or outdoor area, say). In a home with no
+  has no Floor either (an outbuilding or outdoor area, say). In a home with no
   Floors at all, every placed scanner is used.
 
 **Enter the positions.** If you already use [NeonPlan 3D](#using-a-neonplan-3d-floor-plan),
@@ -171,7 +173,7 @@ Kitchen Proxy:
 Lounge Proxy:
   x: 2
   y: 4.5
-Garage Proxy: null   # not placed
+Annex Proxy: null   # not placed
 ```
 
 Submit shows a preview (placed scanners per floor, with a warning for floors
@@ -314,7 +316,7 @@ several scanners in the room the device is really in. **Floor vote
 - Bermuda first scores each floor by its nearest few heard scanners together
   (the nearest 3, weighted towards the nearest). Two floors are compared on as
   many scanners as the smaller one has, so a floor with only one or two
-  scanners (a garage, a shed) is neither penalised nor favoured for its size.
+  scanners (an annex, a shed) is neither penalised nor favoured for its size.
 - It starts from the floor of the nearest scanner (or the current floor) and
   only moves to another floor when that floor scores clearly better (by 10 %)
   and no floor scores clearly better than it, and, once it has a floor, only

@@ -21,7 +21,7 @@
 9. **Reference install:**
    - HA Container on x86_64, a current HA release and Python 3.14.
    - Some hundreds of active devices.
-   - A three-level house with about three scanners per room, plus a garage and outdoor scanners. Only the garage falls below the 3-anchor minimum.
+   - A three-level house with about three scanners per room, plus a small room with two scanners and outdoor scanners. Only that small room falls below the 3-anchor minimum.
    - Performance budget is not a concern on this hardware, but keep the 50 ms step warning for slower hosts.
 
 ### 0.1 Implementation notes (deviations made during the build)

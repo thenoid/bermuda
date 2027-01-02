@@ -9,6 +9,7 @@ import statistics
 import pytest
 
 from custom_components.bermuda import calibration as cal
+from custom_components.bermuda import trilateration as tri
 from custom_components.bermuda.util import rssi_to_metres
 
 REF_POWER = -59.0
@@ -343,6 +344,41 @@ def test_evaluate_uses_same_floor_scanners_and_max_radius_only():
     error = cal.evaluate_point(point, 0, own, attenuation=n, offsets={}, max_radius=5)
     assert error.anchors == 3
     assert error.error_m is not None
+
+
+def test_evaluation_solves_with_the_given_solver_params():
+    """The position check uses the SolverParams it is given, the same ones the live solve uses."""
+    rng = random.Random(41)
+    placements = _layout(rng, count=6)
+    truth = _true_offsets(rng, placements)
+    points = _spots(rng, placements, truth, count=4)
+    kwargs = {"attenuation": TRUE_N, "offsets": truth, "max_radius": 40.0}
+
+    default = cal.evaluate_point(points[0], 0, placements, **kwargs)
+    assert default.status in {"ok", "not_converged"}
+    assert default.anchors == 6
+    # More anchors needed than the spot has: no fix, where the default solver has one.
+    strict = cal.evaluate_point(points[0], 0, placements, **kwargs, params=tri.SolverParams(min_anchors=7))
+    assert strict.error_m is None
+    assert strict.status == "insufficient_anchors"
+    # The centroid alone (no LM refinement) lands somewhere else.
+    centroid = cal.evaluate_point(points[0], 0, placements, **kwargs, params=tri.SolverParams(use_lsq=False))
+    assert centroid.error_m is not None
+    assert centroid.error_m != pytest.approx(default.error_m, abs=1e-6)
+
+    # calibrate() hands its params to the current, proposed and held-out solves alike.
+    report = cal.calibrate(
+        points,
+        placements,
+        current_attenuation=3.5,
+        max_radius=40.0,
+        params=tri.SolverParams(min_anchors=7),
+    )
+    for errors in (report.current, report.proposed, report.cross_validated):
+        assert len(errors) == len(points)
+        assert {e.status for e in errors} == {"insufficient_anchors"}
+    default_report = cal.calibrate(points, placements, current_attenuation=3.5, max_radius=40.0)
+    assert cal.summarize(default_report.proposed).fixed == len(points)
 
 
 def test_calibrate_cross_validation_reports_spots_it_cannot_refit():

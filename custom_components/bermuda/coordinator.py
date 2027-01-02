@@ -386,6 +386,9 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
         # on BermudaDevice so it never reaches dump_devices.
         self._trilat_anchors: dict[str, positioning.Anchor] = {}
         self._trilat_state: dict[str, positioning.TrilatState] = {}
+        # The one set of solver parameters for this entry: the live solve and the
+        # calibration's position check (calibration_solve) both use it.
+        self.solver_params: positioning.SolverParams = positioning.DEFAULT_PARAMS
         self.trilat_last_step_duration: float | None = None  # seconds
         # Only devices whose position is used are solved (see _refresh_positions):
         # count enabled position entities and live map subscriptions per device,
@@ -1674,7 +1677,7 @@ class BermudaDataUpdateCoordinator(DataUpdateCoordinator):
                 state = state_by_device[address] = positioning.TrilatState()
             if anchors and (newest := positioning.newest_advert_stamp(device)) > state.advert_stamp:
                 state.advert_stamp = newest
-                positioning.solve_device(device, anchors, nowstamp, self.options, state)
+                positioning.solve_device(device, anchors, nowstamp, self.options, state, params=self.solver_params)
                 solved += 1
             elif device.position_status != positioning.STATUS_STALE and positioning.fix_is_stale(
                 device.position_stamp, nowstamp

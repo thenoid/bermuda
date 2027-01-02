@@ -35,6 +35,8 @@ from custom_components.bermuda.const import (
     NAME,
 )
 
+from custom_components.bermuda.trilateration import DEFAULT_PARAMS, SolverParams
+
 from .const import MOCK_CONFIG
 
 TRACKED = "11:22:33:44:55:66"
@@ -517,6 +519,25 @@ async def test_solve_returns_a_proposal_and_apply_merges_options(hass: HomeAssis
     new_coordinator = entry.runtime_data.coordinator
     assert new_coordinator is not coordinator
     assert new_coordinator.options[CONF_ATTENUATION] == options[CONF_ATTENUATION]
+
+
+async def test_solve_uses_the_coordinators_solver_params(hass: HomeAssistant, hass_storage, quiet_update_loop):
+    """calibration_solve predicts the error of the solver the live pipeline runs (coordinator.solver_params)."""
+    rng = random.Random(43)
+    _seed_storage(hass_storage, [_stored_capture(i, spot, rng) for i, spot in enumerate(SPOTS)])
+    _entry, coordinator = await _setup(hass)
+    assert coordinator.solver_params is DEFAULT_PARAMS
+
+    result = await _call(hass, "calibration_solve")
+    assert result["position_error"]["proposed"]["fixed"] == len(SPOTS)
+
+    # A solver that needs more anchors than any spot has: the same fit, but no spot gets a fix.
+    coordinator.solver_params = SolverParams(min_anchors=len(SCANNERS) + 1)
+    strict = await _call(hass, "calibration_solve")
+    assert strict["attenuation"] == result["attenuation"]
+    for key in ("current", "proposed", "proposed_cross_validated"):
+        assert strict["position_error"][key]["fixed"] == 0
+    assert all(p["proposed_error_m"] is None for p in strict["position_error"]["points"])
 
 
 async def test_solve_with_fixed_attenuation_and_fit_errors(hass: HomeAssistant, hass_storage, quiet_update_loop):

@@ -282,7 +282,7 @@ def test_eval_loads_recorded_rooms(ev, rooms_db):
     assert len(rooms) == 3
     assert rooms.has_scanner("Pantry") is False
     assert rooms.has_scanner("living_room") is True
-    assert rooms.has_scanner("garage") is None
+    assert rooms.has_scanner("unknown_room") is None
     assert [r.area_id for r in rooms.rooms_at(T0)["ground"]] == ["dining_room", "living_room", "pantry"]
 
 

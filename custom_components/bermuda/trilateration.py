@@ -29,7 +29,9 @@ base noise, the warm-start age limit and the display EMA) is a field of
 applies them. The live pipeline (``positioning.solve_device``), the
 calibration's position check (``calibration.evaluate_point``) and the offline
 replay (``scripts/trilat_eval.py``) all call it with :data:`DEFAULT_PARAMS`,
-so what the tools measure is what runs live.
+so what the tools measure is what runs live. The coordinator holds the live
+set as ``solver_params`` and hands it to both the live solve and the
+``calibration_solve`` service, so the two can never drift apart.
 
 All per-solve work is O(N) in the number of anchors with a handful of small
 lists; the 2x2 normal equations are solved in closed form. :func:`solve` never

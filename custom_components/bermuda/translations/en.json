@@ -87,6 +87,8 @@
       "auth": "Username/Password is wrong."
     },
     "abort": {
+      "already_configured": "Bermuda is already set up.",
+      "already_in_progress": "Bermuda is already being set up. Finish or cancel that setup first.",
       "single_instance_allowed": "Only a single instance is allowed."
     }
   },

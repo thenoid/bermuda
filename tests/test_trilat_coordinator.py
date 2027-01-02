@@ -185,6 +185,7 @@ def _stand_in_coordinator(devices, scanners, positions):
         options=OPTIONS | {CONF_SCANNER_POSITIONS: positions},
         get_scanners=scanners,
         _trilat_state={},
+        solver_params=positioning.DEFAULT_PARAMS,
         trilat_last_step_duration=None,
         # Every device's position is wanted (as if each had an enabled Position entity).
         _positions_wanted=frozenset(devices),
@@ -199,6 +200,18 @@ def _corner_scanners():
 
 def _adverts_for(point, scanners, stamp):
     return [_advert(s, math.dist(point, CORNERS[s.address]), stamp) for s in scanners]
+
+
+def test_refresh_positions_solves_with_the_coordinators_solver_params():
+    """The live solve uses coordinator.solver_params (which calibration_solve also uses)."""
+    now = 1000.0
+    scanners = _corner_scanners()
+    tracked = _stand_in_device(TRACKED, _adverts_for((3, 3), scanners, now - 1), scanners[0])
+    coordinator = _stand_in_coordinator({TRACKED: tracked}, scanners, POSITIONS)
+    coordinator.solver_params = positioning.SolverParams(min_anchors=len(scanners) + 1)
+
+    BermudaDataUpdateCoordinator._refresh_positions(coordinator, now)
+    assert tracked.position_status == "insufficient_anchors"
 
 
 def test_refresh_positions_solves_only_tracked_devices_with_new_adverts():
