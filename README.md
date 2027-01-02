@@ -490,7 +490,7 @@ The open page asks Bermuda to calculate positions for your selected devices.
 Closing it releases those requests. You can leave the Position entities, map
 output and history disabled. Trails stay in memory in the page.
 
-For development, run `node --test tests/frontend/` from the repository root.
+For development, run `node --test tests/frontend/*.test.mjs` from the repository root.
 The [standalone preview](tests/frontend/preview.html) uses invented data.
 Open the local file in Chrome with `--allow-file-access-from-files` for ES
 modules, and append `?dark` to preview the dark theme.
