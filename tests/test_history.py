@@ -10,6 +10,7 @@ import math
 import sqlite3
 import sys
 import threading
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -18,7 +19,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
-from custom_components.bermuda import history
+from custom_components.bermuda import history, history_wiring, positioning
+from custom_components.bermuda.const import CONF_ATTENUATION, CONF_MAX_VELOCITY
 from custom_components.bermuda.history import (
     MARKER_FAILED,
     MARKER_QUEUED,
@@ -36,6 +38,8 @@ from custom_components.bermuda.history import (
     ranges_from_json,
     ranges_to_json,
 )
+
+from . import test_positioning as tp
 
 T0 = 1_800_000_000.0  # a fixed wall-clock epoch for deterministic samples
 DAY = 86400.0
@@ -426,6 +430,35 @@ async def test_marker_written_just_before_stop_answers_saved(hass: HomeAssistant
     assert backend.markers == [marker]
     assert rec.stats["markers_written"] == 1
     assert rec.stats["markers_dropped"] == 0
+
+
+async def test_marker_whose_write_failed_just_before_stop_answers_queued(hass: HomeAssistant):
+    """
+    Stop settles a marker write that just failed transiently, before async_record_marker resumes.
+
+    Stop queues the marker and its final flush writes it, so the caller hears
+    "queued" (it used to hear "failed" for a marker that was then saved).
+    """
+    backend = FakeBackend()
+    backend.marker_gate = asyncio.Event()
+    backend.marker_fail_next = 1
+    rec, _ = await _recorder(hass, backend)
+    marker = Marker(T0, None, "sofa", None, 1.0, 1.0)
+    answer = hass.async_create_task(rec.async_record_marker(marker))
+    while backend.marker_calls == 0:
+        await asyncio.sleep(0)
+    (write,) = rec._marker_tasks
+    stops = []
+    # As in the "saved" case above: stop runs before async_record_marker resumes.
+    write.add_done_callback(lambda _task: stops.append(hass.async_create_task(rec.async_stop(), eager_start=True)))
+    backend.marker_gate.set()
+    assert await answer == MARKER_QUEUED
+    await stops[0]
+    assert backend.markers == [marker], "the final flush wrote it"
+    assert backend.marker_calls == 2
+    assert rec.stats["markers_written"] == 1
+    assert rec.stats["markers_dropped"] == 0
+    assert rec._stop_outcomes == {}
 
 
 async def test_stop_writes_a_marker_whose_slow_write_failed(hass: HomeAssistant):
@@ -938,6 +971,156 @@ async def test_sqlite_retention(hass: HomeAssistant, tmp_path):
     assert _rows(path, "SELECT COUNT(*) FROM samples") == [(4,)]
 
 
+async def test_sqlite_pre_backup_waits_for_a_write_already_running(hass: HomeAssistant, tmp_path, monkeypatch):
+    """
+    A backup that starts while a write runs in the executor waits for it before checkpointing.
+
+    The write is held (outside the store's lock, so only the backend's own
+    count of running jobs can make pre_backup wait) until the test lets it go.
+    """
+    backend = SqliteHistoryBackend(hass, tmp_path / "hist.sqlite")
+    assert await backend.async_start()
+    store = backend._store
+    started, release = threading.Event(), threading.Event()
+    order: list[str] = []
+    insert_marker, checkpoint = store.insert_marker, store.checkpoint
+
+    def held_insert(marker):
+        started.set()
+        assert release.wait(5), "the test never released the write"
+        insert_marker(marker)
+        order.append("written")
+
+    def noted_checkpoint():
+        order.append("checkpoint")
+        return checkpoint()
+
+    monkeypatch.setattr(store, "insert_marker", held_insert)
+    monkeypatch.setattr(store, "checkpoint", noted_checkpoint)
+    write = hass.async_create_task(backend.async_record_marker(Marker(T0, None, "sofa", None, 1.0, 1.0)))
+    assert await hass.async_add_executor_job(started.wait, 5)
+    pre = hass.async_create_task(backend.async_pre_backup())
+    try:
+        done, _ = await asyncio.wait([pre], timeout=0.1)
+        assert not done, "pre_backup returned while a write was still running"
+        assert order == []
+        assert backend.paused
+    finally:
+        release.set()
+    await pre
+    assert await write is True
+    assert order == ["written", "checkpoint"]
+    assert _rows(backend.path, "SELECT label FROM markers") == [("sofa",)]
+    backend.resume()
+    await backend.async_stop()
+
+
+def _hold_open(store, monkeypatch):
+    """Hold ``store.open`` in the executor (outside the store's lock) until the test sets the returned event."""
+    started, release = threading.Event(), threading.Event()
+    real_open = store.open
+
+    def held_open():
+        started.set()
+        assert release.wait(5), "the test never released the open"
+        real_open()
+
+    monkeypatch.setattr(store, "open", held_open)
+    return started, release
+
+
+async def _deferred_backend(hass: HomeAssistant, path) -> SqliteHistoryBackend:
+    """A backend started during a backup that is over again: it opens its file with its first write."""
+    history.begin_backup(hass)
+    backend = SqliteHistoryBackend(hass, path)
+    assert await backend.async_start()
+    history.end_backup(hass)
+    assert backend._open_deferred
+    assert not backend._store.is_open
+    return backend
+
+
+@pytest.mark.parametrize("stop_waits", [True, False], ids=["stop-waits-for-the-open", "stop-closes-before-the-open"])
+async def test_sqlite_deferred_open_racing_stop_writes_nothing_and_closes(
+    hass: HomeAssistant, tmp_path, monkeypatch, stop_waits
+):
+    """
+    async_stop while the deferred open runs in the executor: no write after the stop, the file ends up closed.
+
+    Normally the stop waits for the open and closes the file after it. If it
+    does not (its wait is cut to 0 here), its close finds nothing to close and
+    the open completes after the stop: the backend must see that and close
+    the file again instead of carrying on with the write.
+    """
+    if not stop_waits:
+        monkeypatch.setattr(history, "BACKUP_OPEN_WAIT", 0.0)
+    backend = await _deferred_backend(hass, tmp_path / "hist.sqlite")
+    store = backend._store
+    started, release = _hold_open(store, monkeypatch)
+    inserts: list[Marker] = []
+    insert_marker = store.insert_marker
+    monkeypatch.setattr(store, "insert_marker", lambda marker: (inserts.append(marker), insert_marker(marker)))
+
+    write = hass.async_create_task(backend.async_record_marker(Marker(T0, None, "sofa", None, 1.0, 1.0)))
+    assert await hass.async_add_executor_job(started.wait, 5)
+    stop = hass.async_create_task(backend.async_stop())
+    try:
+        done, _ = await asyncio.wait([stop], timeout=0.05)
+        assert bool(done) is not stop_waits
+    finally:
+        release.set()
+    await stop
+    assert await write is False
+    assert not store.is_open, "the file is not left open after the stop"
+    assert inserts == [], "nothing written after the stop"
+    assert _rows(backend.path, "SELECT COUNT(*) FROM markers") == [(0,)]
+    assert history._OPENING not in hass.data
+    assert backend._opening is None
+
+
+async def test_sqlite_deferred_open_racing_a_backup_writes_nothing_until_it_ends(
+    hass: HomeAssistant, tmp_path, monkeypatch
+):
+    """
+    A backup that starts while the deferred open runs: the open completes, but its write waits for the backup's end.
+
+    Both kinds of pause are covered: the backend's own (its pre_backup, which
+    also waits for the open before it checkpoints) and that of the whole hass
+    (a backend the backup did not prepare).
+    """
+    backend = await _deferred_backend(hass, tmp_path / "hist.sqlite")
+    store = backend._store
+    started, release = _hold_open(store, monkeypatch)
+    order: list[str] = []
+    insert_marker, checkpoint = store.insert_marker, store.checkpoint
+    monkeypatch.setattr(store, "insert_marker", lambda marker: (order.append("written"), insert_marker(marker)))
+    monkeypatch.setattr(store, "checkpoint", lambda: (order.append("checkpoint"), checkpoint())[1])
+
+    write = hass.async_create_task(backend.async_record_marker(Marker(T0, None, "sofa", None, 1.0, 1.0)))
+    assert await hass.async_add_executor_job(started.wait, 5)
+    history.begin_backup(hass)
+    pre = hass.async_create_task(backend.async_pre_backup())
+    try:
+        done, _ = await asyncio.wait([pre], timeout=0.05)
+        assert not done, "pre_backup did not wait for the open"
+    finally:
+        release.set()
+    await pre
+    assert await write is False, "transient: the recorder keeps the marker for after the backup"
+    assert store.is_open, "the open itself went ahead"
+    assert order == ["checkpoint"], "no write after the open, then the checkpoint"
+    assert await backend.async_record_marker(Marker(T0 + 1, None, "sofa", None, 1.0, 1.0)) is False
+
+    backend.resume()
+    assert backend.paused, "the backup of this hass still runs"
+    assert await backend.async_record_marker(Marker(T0 + 2, None, "sofa", None, 1.0, 1.0)) is False
+    history.end_backup(hass)
+    assert await backend.async_record_marker(Marker(T0 + 3, None, "sofa", None, 1.0, 1.0)) is True
+    assert order == ["checkpoint", "written"]
+    assert _rows(backend.path, "SELECT ts_start FROM markers") == [(T0 + 3,)]
+    await backend.async_stop()
+
+
 async def test_sqlite_stop_is_idempotent_and_refuses_writes(hass: HomeAssistant, tmp_path):
     backend = SqliteHistoryBackend(hass, tmp_path / "hist.sqlite")
     assert await backend.async_start()
@@ -1172,6 +1355,111 @@ def test_eval_replay_compares_centroid_and_lsq(ev, synth_db):
     assert gated[0].status == "insufficient_anchors"
     ungated = ev.replay(samples[:1], upstairs, trilat, use_lsq=False, floor_gate=False, smooth=True, min_anchors=3)
     assert ungated[0].status == "ok"
+
+
+def _live_walk(ev, walk, params=positioning.DEFAULT_PARAMS):
+    """
+    Solve a walk live, as Bermuda does each cycle, and record it as the history would.
+
+    ``walk``: (timestamp, spot) pairs. Live is positioning.solve_device with
+    ``params`` (solver, warm start and display EMA), recorded as a sample with
+    history_wiring.sample_ranges. Returns the displayed positions, the
+    samples and the scanner layout.
+    """
+    scanners, anchors = tp._corner_setup()
+    options = tp.OPTIONS | {CONF_ATTENUATION: ev.DEFAULT_N_ATT, CONF_MAX_VELOCITY: ev.DEFAULT_V_MAX}
+    state = positioning.TrilatState()
+    live, samples = [], []
+    for i, (ts, spot) in enumerate(walk):
+        adverts = [
+            # Deterministic range errors of a few per cent, so the fixes are not exact.
+            tp._advert(s, d * (1.0 + 0.04 * math.sin(3 * i + k)), stamp=ts - 0.5)
+            for k, (s, d) in enumerate(zip(scanners, tp._ranges_to(spot, scanners).values(), strict=True))
+        ]
+        device = tp._tracked_device(adverts, scanners[0])
+        positioning.solve_device(device, anchors, ts, options, state, params=params)
+        live.append((device.position_x, device.position_y))
+        ranges = history_wiring.sample_ranges(device, ts, anchors, options)
+        samples.append(
+            ev.Sample(ts, "aa:bb", "Demo Phone", device.position_floor_id, None, *live[-1], None, None, None, 0, ranges)
+        )
+    layout = ev.Layout()
+    for address, (x, y) in tp.CORNERS.items():
+        layout.add(address, T0 - 10, x, y, "ground")
+    return live, samples, layout
+
+
+def _assert_same_fixes(replayed, live):
+    for fix, (x, y) in zip(replayed, live, strict=True):
+        assert fix.status == "ok"
+        assert (fix.x, fix.y) == (pytest.approx(x, abs=1e-9), pytest.approx(y, abs=1e-9))
+
+
+def _max_miss(replayed, live) -> float:
+    return max(math.dist((r.x, r.y), xy) for r, xy in zip(replayed, live, strict=True))
+
+
+def test_eval_smoothed_replay_matches_the_live_solve(ev):
+    """
+    ``replay(smooth=True)`` of a recorded walk gives the positions Bermuda displayed live.
+
+    The replay must apply the same smoothing as the live solve (the solver's
+    ema_alpha and reset); without it the fixes differ, so a wrong alpha in the
+    replay shows up here. The reset is covered by the next test.
+    """
+    walk = [(T0 + 2.0 * i, (2.0 + 0.5 * i, 2.0 + 0.35 * i)) for i in range(12)]  # across the room
+    live, samples, layout = _live_walk(ev, walk)
+    trilat = ev.load_trilateration()
+    use_lsq = trilat.DEFAULT_PARAMS.use_lsq
+
+    _assert_same_fixes(ev.replay(samples, layout, trilat, use_lsq=use_lsq, smooth=True), live)
+    raw = ev.replay(samples, layout, trilat, use_lsq=use_lsq, smooth=False)
+    assert _max_miss(raw, live) > 0.3, "smoothing matters here"
+
+
+def test_eval_smoothed_replay_resets_after_a_gap_as_live(ev, monkeypatch):
+    """
+    The replay restarts the display EMA after a gap exactly as live does: with the solver's ``ema_reset_after``.
+
+    The walk has a 20 s gap (the device reappears across the room) between
+    2 s steps. With ``ema_reset_after`` at 10 s (set in the solver's params,
+    live and in the replay) live restarts at the first fix after the gap. A
+    replay that leaves reset_after out (smooth's own default is 30 s), passes
+    a larger one (blends across the gap) or a smaller one (restarts at every
+    fix) gives other positions, which this test checks it would catch.
+    """
+    walk = [(T0 + 2.0 * i, (2.0 + 0.4 * i, 2.0 + 0.3 * i)) for i in range(6)]
+    gap_end = walk[-1][0] + 20.0
+    walk += [(gap_end + 2.0 * i, (8.0 - 0.3 * i, 6.0 - 0.2 * i)) for i in range(6)]
+    first_after_gap = 6
+    reset_after = 10.0
+    assert 2.0 < reset_after < 20.0 < positioning.DEFAULT_PARAMS.ema_reset_after
+
+    live, samples, layout = _live_walk(ev, walk, replace(positioning.DEFAULT_PARAMS, ema_reset_after=reset_after))
+    trilat = ev.load_trilateration()
+    monkeypatch.setattr(trilat, "DEFAULT_PARAMS", replace(trilat.DEFAULT_PARAMS, ema_reset_after=reset_after))
+    use_lsq = trilat.DEFAULT_PARAMS.use_lsq
+
+    _assert_same_fixes(ev.replay(samples, layout, trilat, use_lsq=use_lsq, smooth=True), live)
+    raw = ev.replay(samples, layout, trilat, use_lsq=use_lsq, smooth=False)
+    assert (raw[first_after_gap].x, raw[first_after_gap].y) == (
+        pytest.approx(live[first_after_gap][0], abs=1e-9),
+        pytest.approx(live[first_after_gap][1], abs=1e-9),
+    ), "live restarted the EMA after the gap"
+
+    # A replay that gets the reset wrong does not match: reset_after left out, too large, too small.
+    real_smooth = trilat.smooth
+    for wrong in (None, 1e9, 1.0):
+
+        def wrong_smooth(*args, reset_after=None, _wrong=wrong, **kwargs):
+            if _wrong is not None:
+                kwargs["reset_after"] = _wrong
+            return real_smooth(*args, **kwargs)
+
+        monkeypatch.setattr(trilat, "smooth", wrong_smooth)
+        wrong_replay = ev.replay(samples, layout, trilat, use_lsq=use_lsq, smooth=True)
+        assert _max_miss(wrong_replay, live) > 0.3, f"a replay with reset_after={wrong} would pass"
+    monkeypatch.setattr(trilat, "smooth", real_smooth)
 
 
 def test_eval_layout_snapshots_drop_removed_scanners(ev):
