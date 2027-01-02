@@ -66,7 +66,8 @@ jobs:
         uses: "hacs/action@22.5.0"
         with:
           category: "integration"
-          ignore: brands
+          # Forks have no topics and often no issues; check those only upstream.
+          ignore: ${{ github.repository == 'agittins/bermuda' && 'brands' || 'brands topics issues' }}
 
   hassfest:
     runs-on: "ubuntu-latest"
